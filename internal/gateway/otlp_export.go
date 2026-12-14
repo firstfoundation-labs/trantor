@@ -192,7 +192,7 @@ func (e *otlpExporter) export(s otlpSpan) error {
 		}
 	}
 	attrs = append(attrs, s.OpenInference.attrs()...)
-	payload := map[string]any{"resourceSpans": []any{map[string]any{"resource": map[string]any{"attributes": []any{map[string]any{"key": "service.name", "value": map[string]any{"stringValue": "trantor-gateway"}}}}, "scopeSpans": []any{map[string]any{"scope": map[string]any{"name": "github.com/anthony-chaudhary/trantor/internal/gateway"}, "spans": []any{map[string]any{"traceId": s.TraceID, "spanId": s.SpanID, "parentSpanId": s.ParentSpanID, "name": name, "kind": 2, "startTimeUnixNano": fmt.Sprint(s.Start.UnixNano()), "endTimeUnixNano": fmt.Sprint(s.End.UnixNano()), "attributes": attrs, "status": map[string]any{"code": map[bool]int{true: 2, false: 1}[s.Status >= 500]}}}}}}}}
+	payload := map[string]any{"resourceSpans": []any{map[string]any{"resource": map[string]any{"attributes": []any{map[string]any{"key": "service.name", "value": map[string]any{"stringValue": "trantor-gateway"}}}}, "scopeSpans": []any{map[string]any{"scope": map[string]any{"name": "firstfoundation.si/trantor/internal/gateway"}, "spans": []any{map[string]any{"traceId": s.TraceID, "spanId": s.SpanID, "parentSpanId": s.ParentSpanID, "name": name, "kind": 2, "startTimeUnixNano": fmt.Sprint(s.Start.UnixNano()), "endTimeUnixNano": fmt.Sprint(s.End.UnixNano()), "attributes": attrs, "status": map[string]any{"code": map[bool]int{true: 2, false: 1}[s.Status >= 500]}}}}}}}}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, e.endpoint, bytes.NewReader(body))
 	if err != nil {

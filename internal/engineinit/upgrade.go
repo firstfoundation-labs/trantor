@@ -318,7 +318,7 @@ func moduleFromDirOrLock(root string, lock enginekit.Lockfile) string {
 }
 
 func updateGoModVersion(raw []byte, toVersion string) []byte {
-	const fakMod = "github.com/anthony-chaudhary/trantor"
+	const fakMod = "firstfoundation.si/trantor"
 	lines := strings.Split(string(raw), "\n")
 	replaced := false
 	for i, line := range lines {

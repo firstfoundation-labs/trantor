@@ -11,9 +11,7 @@ import (
 	"regexp"
 )
 
-// CUDAArchiveStampFile is the generated, git-ignored compute file that carries the
-// libtrantorcuda.a digest into Go's build inputs. Go keys a build on source content but not on
-// cgo link inputs, so without it a kernel-only change reuses the previously linked binary.
+// CUDAArchiveStampFile carries the libtrantorcuda.a digest into Go's build inputs.
 const CUDAArchiveStampFile = "cuda_archive_stamp_gen.go"
 
 // ErrCUDAArchiveStamp refuses a stamp that cannot name the archive it was derived from.
@@ -57,8 +55,6 @@ func CUDAArchiveStampSource(digest string) ([]byte, error) {
 	return fmt.Appendf(nil, cudaArchiveStampTemplate, digest), nil
 }
 
-// WriteCUDAArchiveStamp stamps pkgDir with the digest of its libtrantorcuda.a and reports whether
-// the stamp changed. An unchanged digest leaves the file untouched, so Go's cache still hits.
 func WriteCUDAArchiveStamp(pkgDir, archive string) (string, bool, error) {
 	digest, err := CUDAArchiveDigest(archive)
 	if err != nil {

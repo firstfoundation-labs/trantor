@@ -24,7 +24,7 @@ import (
 // OWN packages (as opposed to the standard library or a third-party module). A
 // module-local import is decidable against the self-index; an external import is not
 // the index's to judge (see GroundingExternal).
-const ModulePath = "github.com/anthony-chaudhary/trantor"
+const ModulePath = "firstfoundation.si/trantor"
 
 // GroundingVerdict classifies one extracted reference against the self-index.
 type GroundingVerdict string

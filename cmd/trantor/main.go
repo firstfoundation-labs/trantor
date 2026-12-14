@@ -370,8 +370,31 @@ func runServe(stdout, stderr io.Writer, argv []string, unified bool) int {
 	backend := fs.String("backend", engine.EnvFirst("TRANTOR_BACKEND", "TRANTOR_BACKEND"), "compute backend name")
 	posture := fs.String("posture", defaultGuardMode, "guard posture (fail_closed|default_open)")
 	requireKeyEnv := fs.String("require-key-env", "", "env var holding bearer API key")
+	dryRun := fs.Bool("dry-run", false, "print memory probe and model plan without downloading weights or serving")
+	jsonOut := fs.Bool("json", false, "emit dry-run plan as JSON")
+	memoryGiB := fs.Float64("memory-gib", 0, "override detected memory capacity in GiB")
+	modelOverride := fs.String("model", "", "override auto-selected model tier or ref (e.g. 3B, 7B, 27B, 70B)")
+	contextOverride := fs.Uint64("context", 0, "override auto-selected context budget tokens")
+	kvPrecision := fs.String("kv-precision", "", "KV cache precision (fp32, fp16, bf16, q8_0, q4_0, nvfp4)")
 	if err := fs.Parse(argv); err != nil {
 		return 2
+	}
+	if *dryRun {
+		if fs.NArg() > 0 {
+			fmt.Fprintf(stderr, "%s: unexpected positional arguments: %s\n", name, strings.Join(fs.Args(), " "))
+			return 2
+		}
+		return runServeDryRun(stdout, stderr, dryRunConfig{
+			Command:         name,
+			Addr:            *addr,
+			Backend:         *backend,
+			Posture:         *posture,
+			JSON:            *jsonOut,
+			MemoryGiB:       *memoryGiB,
+			ModelOverride:   *modelOverride,
+			ContextOverride: *contextOverride,
+			KVPrecision:     *kvPrecision,
+		})
 	}
 	var apiKey string
 	if envName := strings.TrimSpace(*requireKeyEnv); envName != "" {

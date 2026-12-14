@@ -17,7 +17,7 @@ import (
 	"firstfoundation.si/trantor/internal/windowgate"
 )
 
-const InternalImportPrefix = "github.com/anthony-chaudhary/trantor/internal/"
+const InternalImportPrefix = "firstfoundation.si/trantor/internal/"
 
 // Violation records one architectural rule infraction.
 type Violation struct {

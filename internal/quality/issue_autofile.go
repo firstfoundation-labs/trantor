@@ -725,7 +725,7 @@ func DemoFilingCase(revision string) QualityCase {
 		Model:     Revision{Name: "demo-1b", Revision: "sha256:m-demo"},
 		Tokenizer: Revision{Name: "demo-bpe", Revision: "sha256:t-demo"},
 		Engine:    EngineSpec{Name: "trantor", Backend: "cpu", Flags: map[string]string{"mode": "eager"}},
-		Code:      Revision{Name: "github.com/anthony-chaudhary/trantor", Revision: revision},
+		Code:      Revision{Name: "firstfoundation.si/trantor", Revision: revision},
 		Oracle:    OracleEvidence{Kind: "exact-greedy-trace", Revision: "sha256:o-demo"},
 		Tolerance: ToleranceSpec{Metric: "exact-token", Revision: "policy:v1"},
 		Baseline:  BaselineSpec{ID: "spine-demo-baseline", Revision: "sha256:b-demo"},

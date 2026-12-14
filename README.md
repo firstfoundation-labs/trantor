@@ -45,7 +45,7 @@ curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/downl
 
 ## Where Trantor wins
 
-- **128K context on one 16 GB GPU**: Opt-in `nvfp4` KV cache keeps a full 128K-token context resident on a 16 GB RTX 5080 with `0 GiB` host-memory spill (`docs/benchmarks/README.md`).
+- **128K context on one 16 GB GPU**: Opt-in `nvfp4` KV cache keeps a full 128K-token context resident on a 16 GB RTX 5080 with `0 GiB` host-memory spill (reproducible via `trantor serve` with `nvfp4` KV).
 - **Configurable tool-call policy floors**: Runs `default_open` out of the box for zero-friction local serving; switch to `--posture fail_closed` or pin invariants (`zero_egress`, `tenant_isolation`, tool allowlists) in `policy.json` so any attempt to weaken a pinned floor returns `HTTP 403 policy_violation`.
 - **Regression-gated hot reload (`--experimental-live-dev`)**: Hot-swap engine components in-process with automatic rollback whenever token-parity or latency checks regress.
 

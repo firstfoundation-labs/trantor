@@ -10,7 +10,7 @@ import (
 // build must resolve instead of a sibling checkout's working tree.
 const PublicDependencyRootEnv = "TRANTOR_LAND_PUBLIC_DEPENDENCY_ROOT"
 
-const publicModulePath = "github.com/anthony-chaudhary/trantor"
+const publicModulePath = "firstfoundation.si/trantor"
 
 // PinnedGoWork rewrites the go.work of dir so every use of the public module
 // resolves to the pinned root in environ. It returns the temp go.work path and a

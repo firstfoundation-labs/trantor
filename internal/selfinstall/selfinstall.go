@@ -642,11 +642,11 @@ func versionLDFlags(repoRoot, commit string) string {
 	var flags []string
 	if b, err := os.ReadFile(filepath.Join(repoRoot, "VERSION")); err == nil {
 		if v := strings.TrimSpace(string(b)); v != "" {
-			flags = append(flags, "-X github.com/anthony-chaudhary/trantor/internal/appversion.BuildVersion="+v)
+			flags = append(flags, "-X firstfoundation.si/trantor/internal/appversion.BuildVersion="+v)
 		}
 	}
 	if validCommit(commit) {
-		flags = append(flags, "-X github.com/anthony-chaudhary/trantor/internal/appversion.BuildCommit="+commit)
+		flags = append(flags, "-X firstfoundation.si/trantor/internal/appversion.BuildCommit="+commit)
 	}
 	return strings.Join(flags, " ")
 }

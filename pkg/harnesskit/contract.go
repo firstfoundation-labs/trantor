@@ -58,8 +58,8 @@ func PublicCompatibilityContract() CompatibilityContract {
 func PublicContract() Contract {
 	return Contract{
 		SchemaVersion: ContractVersion,
-		GoImport:      "github.com/anthony-chaudhary/trantor/pkg/harnesskit",
-		InternalRoot:  "github.com/anthony-chaudhary/trantor/internal/",
+		GoImport:      "firstfoundation.si/trantor/pkg/harnesskit",
+		InternalRoot:  "firstfoundation.si/trantor/internal/",
 		Planes:        SupportedPlanes(),
 		Lifecycle:     []LifecycleState{StateDeclared, StateStarting, StateRunning, StateDraining, StateClosed, StateFailed},
 		Cancellation:  "every blocking operation accepts context.Context and returns its cause",

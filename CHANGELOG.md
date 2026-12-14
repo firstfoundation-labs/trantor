@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release preparation.
 
+## [v0.1.3] - 2026-12-14
+
+### Added
+- Implemented `trantor serve --dry-run` and `trantor up --dry-run` hardware memory probe and turnkey model-tier planning (`--json`, `--memory-gib`, `--model`, `--context`, `--kv-precision`) with zero weight downloads.
+
 ## [v0.1.2] - 2026-12-14
 
 ### Fixed
@@ -28,4 +33,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Single-binary Go+CUDA/Metal local inference runtime (`firstfoundation.si/trantor/cmd/trantor`).
 - Fail-closed tool-call policy floors (`policy.json`).
-- Measured benchmark suite (`docs/benchmarks/README.md`).
+- Measured benchmark suite and reproducible local hardware receipts.

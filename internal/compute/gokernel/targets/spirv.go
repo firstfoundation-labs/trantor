@@ -381,7 +381,7 @@ func EmitCPUFallback(k *gokernel.KernelIR) (string, error) {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "package %s\n\n", pkgName)
-	b.WriteString("import \"github.com/anthony-chaudhary/trantor/internal/compute/gokernel\"\n\n")
+	b.WriteString("import \"firstfoundation.si/trantor/internal/compute/gokernel\"\n\n")
 
 	if k.File != nil {
 		for _, decl := range k.File.Decls {

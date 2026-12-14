@@ -199,7 +199,7 @@ func verifyRepoModule(root string) error {
 	if err != nil {
 		return fmt.Errorf("read repository go.mod: %w", err)
 	}
-	if !bytes.Contains(raw, []byte("module github.com/anthony-chaudhary/trantor")) {
+	if !bytes.Contains(raw, []byte("module firstfoundation.si/trantor")) {
 		return fmt.Errorf("%s is not the trantor module root", root)
 	}
 	return nil
@@ -211,7 +211,7 @@ func addLocalModuleReplacement(productDir, repoRoot string) error {
 	if err != nil {
 		return err
 	}
-	replacement := "\nreplace github.com/anthony-chaudhary/trantor => " + strconv.Quote(filepath.ToSlash(repoRoot)) + "\n"
+	replacement := "\nreplace firstfoundation.si/trantor => " + strconv.Quote(filepath.ToSlash(repoRoot)) + "\n"
 	return os.WriteFile(path, append(raw, replacement...), 0o644)
 }
 

@@ -16,7 +16,7 @@ import (
 const (
 	V41EPOwnerBuildSupplementSchemaV1 = "trantor.v41-ep-owner.build-supplement/v1"
 	V41EPOwnerBuildProfile            = "linux-amd64-v1-cgo-vulkan-owner/v1"
-	V41EPOwnerBuildPinSymbol          = "github.com/anthony-chaudhary/trantor/internal/localbench.v41EPOwnerGuardBinarySHA256"
+	V41EPOwnerBuildPinSymbol          = "firstfoundation.si/trantor/internal/localbench.v41EPOwnerGuardBinarySHA256"
 	V41EPOwnerBuildPinPolicy          = "elf64le-x86_64-et_exec-go-string/v1"
 	V41EPOwnerBuildSupplementMaxSize  = 64 << 10
 	V41EPOwnerBuildImageMaxSize       = 512 << 20

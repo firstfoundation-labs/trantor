@@ -20,10 +20,10 @@ import (
 // FLEET_IMPORT_WITNESS_GUARD=block to hard-enforce it, or ALLOW_UNCOMMITTED_IMPORT=1
 // to skip it once.
 
-const modulePkgPrefix = "github.com/anthony-chaudhary/trantor/"
+const modulePkgPrefix = "firstfoundation.si/trantor/"
 
 var acceptedModulePkgPrefixes = []string{
-	"github.com/anthony-chaudhary/trantor/",
+	"firstfoundation.si/trantor/",
 	"firstfoundation.si/trantor/",
 	"github.com/firstfoundation-labs/trantor/",
 }

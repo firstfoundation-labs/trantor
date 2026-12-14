@@ -14,7 +14,8 @@ import (
 func main() {
 	root, err := repoRoot()
 	must(err)
-	goCmd := filepath.Join(root, "cmd", "trantor")
+	cli, err := resolveKernelCLI(root)
+	must(err)
 	demo := filepath.Join(root, "examples", "security-fleet-governance")
 	floor := filepath.Join(demo, "central-floor.json")
 	narrow := filepath.Join(demo, "identity-narrowing.json")
@@ -26,22 +27,22 @@ func main() {
 	active := filepath.Join(tmp, "active-policy.json")
 	must(copyFile(floor, active))
 
-	run(root, "go", "run", goCmd, "policy", "--check", floor)
-	run(root, "go", "run", goCmd, "attest", "--policy", floor, "--quiet")
-	want(root, "ALLOW", "go", "run", goCmd, "preflight", "--policy", floor, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/identity/runbook"}`)
-	want(root, "DENY", "go", "run", goCmd, "preflight", "--policy", floor, "--tool", "read_corp_kb", "--args", `{"uri":"https://unapproved.example/runbook"}`)
-	want(root, "DENY", "go", "run", goCmd, "preflight", "--policy", floor, "--tool", "rotate_credentials", "--args", `{}`)
+	cli.run("policy", "--check", floor)
+	cli.run("attest", "--policy", floor, "--quiet")
+	cli.want("ALLOW", "preflight", "--policy", floor, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/identity/runbook"}`)
+	cli.want("DENY", "preflight", "--policy", floor, "--tool", "read_corp_kb", "--args", `{"uri":"https://unapproved.example/runbook"}`)
+	cli.want("DENY", "preflight", "--policy", floor, "--tool", "rotate_credentials", "--args", `{}`)
 
-	preview := run(root, "go", "run", goCmd, "policy", "land-rule", "--policy", active, "--candidate", narrow)
+	preview := cli.run("policy", "land-rule", "--policy", active, "--candidate", narrow)
 	contains(preview, `"allow_glob": "corp://security/identity/**"`)
-	landed := run(root, "go", "run", goCmd, "policy", "land-rule", "--policy", active, "--candidate", narrow, "--land", "--reload-url", reload.URL)
+	landed := cli.run("policy", "land-rule", "--policy", active, "--candidate", narrow, "--land", "--reload-url", reload.URL)
 	contains(landed, "landed")
-	want(root, "ALLOW", "go", "run", goCmd, "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/identity/runbook"}`)
-	want(root, "DENY", "go", "run", goCmd, "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/payments/runbook"}`)
+	cli.want("ALLOW", "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/identity/runbook"}`)
+	cli.want("DENY", "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/payments/runbook"}`)
 
-	rolled := run(root, "go", "run", goCmd, "policy", "land-rule", "--policy", active, "--rollback", "--reload-url", reload.URL)
+	rolled := cli.run("policy", "land-rule", "--policy", active, "--rollback", "--reload-url", reload.URL)
 	contains(rolled, "restored")
-	want(root, "ALLOW", "go", "run", goCmd, "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/payments/runbook"}`)
+	cli.want("ALLOW", "preflight", "--policy", active, "--tool", "read_corp_kb", "--args", `{"uri":"corp://security/payments/runbook"}`)
 	fmt.Println("PASS security-fleet-governance: floor, attestation, canonical references, narrowing, read-back, and rollback")
 }
 
@@ -60,10 +61,46 @@ func repoRoot() (string, error) {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("no trantor checkout above the working directory; run from inside the repo")
+			return "", fmt.Errorf("no trantor-deploy checkout above the working directory; run from inside the repo")
 		}
 		dir = parent
 	}
+}
+
+type kernelCLI struct {
+	dir        string
+	name       string
+	prefixArgs []string
+}
+
+func resolveKernelCLI(root string) (kernelCLI, error) {
+	if bin := strings.TrimSpace(os.Getenv("TRANTOR_CLI_BIN")); bin != "" {
+		return kernelCLI{dir: root, name: bin}, nil
+	}
+	if bin := strings.TrimSpace(os.Getenv("TRANTOR_CLI_BIN")); bin != "" {
+		return kernelCLI{dir: root, name: bin}, nil
+	}
+	inTree := filepath.Join(root, "cmd", "trantor")
+	if _, err := os.Stat(inTree); err == nil {
+		return kernelCLI{dir: root, name: "go", prefixArgs: []string{"run", inTree}}, nil
+	}
+	siblingDir := filepath.Join(filepath.Dir(root), "trantor-lab")
+	if _, err := os.Stat(filepath.Join(siblingDir, "cmd", "trantor")); err == nil {
+		return kernelCLI{dir: siblingDir, name: "go", prefixArgs: []string{"run", "./cmd/trantor"}}, nil
+	}
+	if bin, err := exec.LookPath("trantor"); err == nil {
+		return kernelCLI{dir: root, name: bin}, nil
+	}
+	return kernelCLI{}, fmt.Errorf("unable to locate kernel CLI: set TRANTOR_CLI_BIN, install trantor on PATH, or place a sibling ../trantor-lab checkout next to %s", root)
+}
+
+func (k kernelCLI) run(args ...string) string {
+	return run(k.dir, k.name, append(append([]string{}, k.prefixArgs...), args...)...)
+}
+
+func (k kernelCLI) want(verdict string, args ...string) {
+	out := k.run(args...)
+	contains(out, verdict)
 }
 
 func run(dir, name string, args ...string) string {

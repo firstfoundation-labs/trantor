@@ -727,6 +727,7 @@ func ArchiveCUDALib(ctx context.Context, tc *Toolchain, pkgDir string, objs []st
 	}
 	defer unlock()
 	libOut := filepath.Join(pkgDir, "libtrantorcuda.a")
+	compatOut := filepath.Join(pkgDir, "libtrantorcuda.a")
 	// Updating an existing archive retains omitted members, including old NCCL
 	// objects. Build a fresh sibling and publish only a successful complete result.
 	tmp, err := os.CreateTemp(pkgDir, ".cuda-archive-*.a")
@@ -772,6 +773,9 @@ func ArchiveCUDALib(ctx context.Context, tc *Toolchain, pkgDir string, objs []st
 	if err := os.Rename(archiveTemp, libOut); err != nil {
 		return nil, err
 	}
+	if err := publishRegularCompatFile(libOut, compatOut); err != nil {
+		return nil, fmt.Errorf("publishing %s compat archive: %w", filepath.Base(compatOut), err)
+	}
 
 	if stdout != nil {
 		fmt.Fprintf(stdout, "[cuda] built %s (%d bytes)\n", libOut, fi.Size())
@@ -782,7 +786,33 @@ func ArchiveCUDALib(ctx context.Context, tc *Toolchain, pkgDir string, objs []st
 	}, nil
 }
 
-// BuildCUDALib compiles cuda_kernels.cu (and optional NCCL files) and archives them into libtrantorcuda.a.
+func publishRegularCompatFile(src, dst string) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".cuda-archive-compat-*.a")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	defer os.Remove(tmpPath)
+	if err := os.Remove(tmpPath); err != nil {
+		return err
+	}
+	if err := os.Link(src, tmpPath); err != nil {
+		data, readErr := os.ReadFile(src)
+		if readErr != nil {
+			return readErr
+		}
+		if writeErr := os.WriteFile(tmpPath, data, 0o644); writeErr != nil {
+			return writeErr
+		}
+	}
+	return os.Rename(tmpPath, dst)
+}
+
 func BuildCUDALib(ctx context.Context, tc *Toolchain, repoRoot string, arch string, enableNCCL bool, stdout io.Writer) (artifact *BuildArtifact, result error) {
 	ctx, unlock, err := lockCUDABuild(ctx, filepath.Join(repoRoot, "internal", "compute"))
 	if err != nil {
