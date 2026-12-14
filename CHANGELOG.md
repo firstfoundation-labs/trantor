@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.1.5] - 2026-12-14
+
+### Changed
+- Redesigned public `README.md` around Trantor's perpetual live-dev hot-reload platform, 8-plane `pkg/enginekit` architecture, and refreshed RTX 5080 hardware receipts with three visual diagrams (`assets/`).
+
 ## [v0.1.4] - 2026-12-14
 
 ### Added
