@@ -15,13 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 
 	"firstfoundation.si/trantor/internal/adjudicator"
+	"firstfoundation.si/trantor/internal/agent"
 	"firstfoundation.si/trantor/internal/compute"
 	"firstfoundation.si/trantor/internal/cybermask"
 	"firstfoundation.si/trantor/internal/engine"
 	"firstfoundation.si/trantor/internal/guard"
+	"firstfoundation.si/trantor/internal/macfit"
 	"firstfoundation.si/trantor/internal/policy"
 	"firstfoundation.si/trantor/pkg/abi"
 	"firstfoundation.si/trantor/pkg/enginekit"
@@ -33,7 +34,7 @@ import (
 const (
 	projectRepo        = "firstfoundation-labs/trantor"
 	disambiguationNote = "This binary is Trantor Agent Kernel (firstfoundation-labs/trantor), not sashabogi/trantor."
-	defaultGuardMode   = "fail_closed"
+	defaultGuardMode   = "default_open"
 )
 
 var (
@@ -46,6 +47,7 @@ type pathCollisionReport struct {
 	MatchesOnPath     []string `json:"matches_on_path"`
 	Collision         bool     `json:"collision"`
 	Warning           string   `json:"warning,omitempty"`
+	Remediation       string   `json:"remediation,omitempty"`
 }
 
 type doctorReport struct {
@@ -66,16 +68,25 @@ type doctorReport struct {
 }
 
 type trantorServer struct {
-	adj         *adjudicator.Adjudicator
-	vault       *cybermask.SpanVault
-	apiKey      string
-	posture     string
-	backendName string
+	adj          *adjudicator.Adjudicator
+	vault        *cybermask.SpanVault
+	apiKey       string
+	posture      string
+	backendName  string
+	guardEnabled bool
+	mock         bool
+	modelID      string
+	plan         macfit.TurnkeyProfile
+	planner      agent.Planner
+	closer       func() error
 
 	mu         sync.Mutex
 	changes    []trantorclient.ChangeEvent
 	seq        atomic.Uint64
 	trustEpoch atomic.Uint64
+	ready      atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func main() {
@@ -109,27 +120,104 @@ func run(stdout, stderr io.Writer, argv []string) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: trantor <up|serve|guard|version|doctor> [flags]")
+	fmt.Fprintln(w, "usage: trantor <serve|up|guard|version|doctor> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Trantor — single-binary local AI inference runtime (default_open; opt-in --posture fail_closed).")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Commands:")
+	fmt.Fprintln(w, "  serve     Start local OpenAI-compatible inference server (--dry-run probes hardware without downloading)")
+	fmt.Fprintln(w, "  up        Start local inference + optional guard stack (--dry-run previews plan; default_open)")
+	fmt.Fprintln(w, "  version   Print build version and check PATH for duplicate trantor binaries")
+	fmt.Fprintln(w, "  doctor    Inspect runtime backend, single-binary PATH hygiene, and guard defaults")
+	fmt.Fprintln(w, "  guard     Optional tool-call guard (default: default_open; --posture fail_closed for strict allowlist)")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Install rule: keep a single trantor binary on PATH in Go's bin dir ($(go env GOPATH)/bin).")
 }
 
 func newTrantorServer(backendName, apiKey, posture string) *trantorServer {
+	return newTrantorServerWithConfig(serveServerConfig{
+		BackendName:  backendName,
+		APIKey:       apiKey,
+		Posture:      posture,
+		GuardEnabled: true,
+		Mock:         true,
+		ModelID:      "trantor-local",
+	})
+}
+
+func newTrantorServerWithConfig(cfg serveServerConfig) *trantorServer {
+	posture := cfg.Posture
 	if posture == "" {
 		posture = defaultGuardMode
 	}
-	p := defaultPolicy()
+	backendName := cfg.BackendName
+	if backendName == "" {
+		backendName = activeBackendName("")
+	}
+	modelID := strings.TrimSpace(cfg.ModelID)
+	if modelID == "" {
+		modelID = "trantor-local"
+	}
+	planner := cfg.Planner
+	if planner == nil {
+		planner = newTrantorMockPlanner(modelID, backendName, posture, cfg.Plan)
+	}
+	adj := cfg.Adjudicator
+	if adj == nil {
+		adj = adjudicator.New(defaultPolicyForPosture(posture))
+	}
 	s := &trantorServer{
-		adj:         adjudicator.New(p),
-		vault:       cybermask.NewSpanVault(),
-		apiKey:      apiKey,
-		posture:     posture,
-		backendName: activeBackendName(backendName),
+		adj:          adj,
+		vault:        cybermask.NewSpanVault(),
+		apiKey:       cfg.APIKey,
+		posture:      posture,
+		backendName:  backendName,
+		guardEnabled: cfg.GuardEnabled,
+		mock:         cfg.Mock,
+		modelID:      modelID,
+		plan:         cfg.Plan,
+		planner:      planner,
+		closer:       cfg.Closer,
 	}
 	s.trustEpoch.Store(1)
+	s.ready.Store(true)
 	return s
 }
 
-func defaultPolicy() adjudicator.Policy {
+func (s *trantorServer) servedModelID() string {
+	if s != nil && strings.TrimSpace(s.modelID) != "" {
+		return s.modelID
+	}
+	return "trantor-local"
+}
+
+func (s *trantorServer) modeName() string {
+	if s != nil && s.guardEnabled {
+		return "up"
+	}
+	return "serve"
+}
+
+func (s *trantorServer) close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		if s.closer != nil {
+			s.closeErr = s.closer()
+		}
+	})
+	return s.closeErr
+}
+
+func defaultPolicyForPosture(posture string) adjudicator.Policy {
 	var p adjudicator.Policy
+	if posture == "default_open" {
+		p = adjudicator.DefaultPolicy()
+		p.Posture = adjudicator.PostureDefaultOpen
+	} else {
+		p.Posture = adjudicator.PostureFailClosed
+	}
 	_ = policy.ComputeContentDigest([]byte("trantor-default"))
 	return p
 }
@@ -222,13 +310,19 @@ func (s *trantorServer) handler() http.Handler {
 		gatewayauth.WriteHealthProof(w, r, s.apiKey)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":      true,
-			"binary":  "trantor",
-			"project": projectRepo,
-			"backend": s.backendName,
-			"posture": s.posture,
+			"ok":            s.ready.Load(),
+			"ready":         s.ready.Load(),
+			"binary":        "trantor",
+			"project":       projectRepo,
+			"mode":          s.modeName(),
+			"backend":       s.backendName,
+			"model":         s.servedModelID(),
+			"mock":          s.mock,
+			"guard_enabled": s.guardEnabled,
+			"posture":       s.posture,
 		})
 	})
+	mux.HandleFunc("/readyz", s.handleReadyz)
 	keyProof := func(w http.ResponseWriter, r *http.Request) {
 		gatewayauth.ServeKeyProof(w, r, s.apiKey)
 	}
@@ -237,103 +331,100 @@ func (s *trantorServer) handler() http.Handler {
 		mux.HandleFunc(gatewayauth.KeyProofPath, keyProof)
 	}
 
-	adjudicateHandler := func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorize(w, r) {
-			return
+	if s.guardEnabled {
+		adjudicateHandler := func(w http.ResponseWriter, r *http.Request) {
+			if !s.authorize(w, r) {
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+				return
+			}
+			var req trantorclient.SyscallRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			resp := s.evaluateCall(r.Context(), req, s.posture)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
 		}
-		if r.Method != http.MethodPost {
-			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
-			return
-		}
-		var req trantorclient.SyscallRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		resp := s.evaluateCall(r.Context(), req, s.posture)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	}
-	mux.HandleFunc("/v1/trantor/adjudicate", adjudicateHandler)
+		mux.HandleFunc("/v1/trantor/adjudicate", adjudicateHandler)
 
-	admitHandler := func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorize(w, r) {
-			return
+		admitHandler := func(w http.ResponseWriter, r *http.Request) {
+			if !s.authorize(w, r) {
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+				return
+			}
+			var req trantorclient.AdmitRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			dist := cybermask.DistillToolOutput(s.vault, req.Tool, string(req.Result), cybermask.DefaultMaxInlineBytes, false)
+			seq := s.seq.Add(1)
+			s.mu.Lock()
+			s.changes = append(s.changes, trantorclient.ChangeEvent{
+				Kind:       "admit",
+				Seq:        seq,
+				Tool:       req.Tool,
+				Witness:    req.Witness,
+				WorldVer:   seq,
+				TrustEpoch: s.trustEpoch.Load(),
+			})
+			s.mu.Unlock()
+			resp := trantorclient.SyscallResponse{
+				Verdict: trantorclient.Verdict{Kind: "ALLOW", By: "trantor.cybermask"},
+				Result:  &trantorclient.ResultEnvelope{Status: "ok", Content: dist.AdmittedText},
+				TraceID: req.TraceID,
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
 		}
-		if r.Method != http.MethodPost {
-			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
-			return
-		}
-		var req trantorclient.AdmitRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		dist := cybermask.DistillToolOutput(s.vault, req.Tool, string(req.Result), cybermask.DefaultMaxInlineBytes, false)
-		seq := s.seq.Add(1)
-		s.mu.Lock()
-		s.changes = append(s.changes, trantorclient.ChangeEvent{
-			Kind:       "admit",
-			Seq:        seq,
-			Tool:       req.Tool,
-			Witness:    req.Witness,
-			WorldVer:   seq,
-			TrustEpoch: s.trustEpoch.Load(),
-		})
-		s.mu.Unlock()
-		resp := trantorclient.SyscallResponse{
-			Verdict: trantorclient.Verdict{Kind: "ALLOW", By: "trantor.cybermask"},
-			Result:  &trantorclient.ResultEnvelope{Status: "ok", Content: dist.AdmittedText},
-			TraceID: req.TraceID,
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	}
-	mux.HandleFunc("/v1/trantor/admit", admitHandler)
+		mux.HandleFunc("/v1/trantor/admit", admitHandler)
 
-	changesHandler := func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorize(w, r) {
-			return
+		changesHandler := func(w http.ResponseWriter, r *http.Request) {
+			if !s.authorize(w, r) {
+				return
+			}
+			s.mu.Lock()
+			events := append([]trantorclient.ChangeEvent(nil), s.changes...)
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(trantorclient.ChangesResponse{
+				Events: events,
+				Cursor: s.seq.Load(),
+			})
 		}
-		s.mu.Lock()
-		events := append([]trantorclient.ChangeEvent(nil), s.changes...)
-		s.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(trantorclient.ChangesResponse{
-			Events: events,
-			Cursor: s.seq.Load(),
-		})
-	}
-	mux.HandleFunc("/v1/trantor/changes", changesHandler)
+		mux.HandleFunc("/v1/trantor/changes", changesHandler)
 
-	revokeHandler := func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorize(w, r) {
-			return
+		revokeHandler := func(w http.ResponseWriter, r *http.Request) {
+			if !s.authorize(w, r) {
+				return
+			}
+			var body struct {
+				Witness string `json:"witness"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			epoch := s.trustEpoch.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(trantorclient.RevokeResponse{
+				Witness:    body.Witness,
+				Evicted:    0,
+				TrustEpoch: epoch,
+			})
 		}
-		var body struct {
-			Witness string `json:"witness"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		epoch := s.trustEpoch.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(trantorclient.RevokeResponse{
-			Witness:    body.Witness,
-			Evicted:    0,
-			TrustEpoch: epoch,
-		})
+		mux.HandleFunc("/v1/trantor/revoke", revokeHandler)
 	}
-	mux.HandleFunc("/v1/trantor/revoke", revokeHandler)
 
-	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(trantorclient.ModelsResponse{
-			Object: "list",
-			Data:   []trantorclient.Model{{ID: "trantor-local", Object: "model", OwnedBy: "trantor"}},
-		})
-	})
+	mux.HandleFunc("/v1/models", s.handleModels)
+	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	return mux
 }
 
@@ -367,31 +458,58 @@ func runServe(stdout, stderr io.Writer, argv []string, unified bool) int {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
+	stdio := fs.Bool("stdio", false, "serve MCP over stdin/stdout (newline-delimited JSON-RPC) instead of HTTP")
+	policyPath := fs.String("policy", "", "policy JSON path for adjudication (optional)")
+	sessionState := fs.String("session-state", "", "Trantor session-state snapshot path (default: user config dir/trantor/session-state.snap; \"off\" disables)")
 	backend := fs.String("backend", engine.EnvFirst("TRANTOR_BACKEND", "TRANTOR_BACKEND"), "compute backend name")
-	posture := fs.String("posture", defaultGuardMode, "guard posture (fail_closed|default_open)")
+	posture := fs.String("posture", defaultGuardMode, "optional guard posture (default_open|fail_closed)")
 	requireKeyEnv := fs.String("require-key-env", "", "env var holding bearer API key")
 	dryRun := fs.Bool("dry-run", false, "print memory probe and model plan without downloading weights or serving")
+	mock := fs.Bool("mock", false, "serve offline deterministic completions without downloading weights or loading a model")
 	jsonOut := fs.Bool("json", false, "emit dry-run plan as JSON")
 	memoryGiB := fs.Float64("memory-gib", 0, "override detected memory capacity in GiB")
 	modelOverride := fs.String("model", "", "override auto-selected model tier or ref (e.g. 3B, 7B, 27B, 70B)")
+	ggufPath := fs.String("gguf", "", "alias for --model pointing to a local GGUF file")
 	contextOverride := fs.Uint64("context", 0, "override auto-selected context budget tokens")
 	kvPrecision := fs.String("kv-precision", "", "KV cache precision (fp32, fp16, bf16, q8_0, q4_0, nvfp4)")
 	if err := fs.Parse(argv); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "%s: unexpected positional arguments: %s\n", name, strings.Join(fs.Args(), " "))
+		return 2
+	}
+	postureMode := strings.TrimSpace(*posture)
+	if postureMode == "" {
+		postureMode = defaultGuardMode
+	}
+	if postureMode != "fail_closed" && postureMode != "default_open" {
+		fmt.Fprintf(stderr, "%s: invalid --posture %q (want fail_closed or default_open)\n", name, postureMode)
+		return 2
+	}
+	if *stdio {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runServeStdio(ctx, os.Stdin, stdout, stderr, *policyPath, postureMode, *sessionState, true)
+	}
+	resolvedModel := strings.TrimSpace(*modelOverride)
+	resolvedGGUF := strings.TrimSpace(*ggufPath)
+	if resolvedModel != "" && resolvedGGUF != "" && resolvedModel != resolvedGGUF {
+		fmt.Fprintf(stderr, "%s: cannot specify both --model and --gguf with different values\n", name)
+		return 2
+	}
+	if resolvedModel == "" && resolvedGGUF != "" {
+		resolvedModel = resolvedGGUF
+	}
 	if *dryRun {
-		if fs.NArg() > 0 {
-			fmt.Fprintf(stderr, "%s: unexpected positional arguments: %s\n", name, strings.Join(fs.Args(), " "))
-			return 2
-		}
 		return runServeDryRun(stdout, stderr, dryRunConfig{
 			Command:         name,
 			Addr:            *addr,
 			Backend:         *backend,
-			Posture:         *posture,
+			Posture:         postureMode,
 			JSON:            *jsonOut,
 			MemoryGiB:       *memoryGiB,
-			ModelOverride:   *modelOverride,
+			ModelOverride:   resolvedModel,
 			ContextOverride: *contextOverride,
 			KVPrecision:     *kvPrecision,
 		})
@@ -404,32 +522,26 @@ func runServe(stdout, stderr io.Writer, argv []string, unified bool) int {
 			return 2
 		}
 	}
-	ts := newTrantorServer(*backend, apiKey, *posture)
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           ts.handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-	}()
-	fmt.Fprintf(stdout, "%s listening on %s (backend=%s posture=%s)\n", name, *addr, ts.backendName, ts.posture)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintf(stderr, "%s: %v\n", name, err)
-		return 1
-	}
-	return 0
+	return runServeLive(stdout, stderr, serveRunConfig{
+		Command:         name,
+		Unified:         unified,
+		Mock:            *mock,
+		Addr:            *addr,
+		Backend:         *backend,
+		Posture:         postureMode,
+		PolicyPath:      *policyPath,
+		APIKey:          apiKey,
+		MemoryGiB:       *memoryGiB,
+		ModelOverride:   resolvedModel,
+		ContextOverride: *contextOverride,
+		KVPrecision:     *kvPrecision,
+	})
 }
 
 func runGuard(stdout, stderr io.Writer, argv []string) int {
 	fs := flag.NewFlagSet("trantor guard", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	posture := fs.String("posture", defaultGuardMode, "guard posture (fail_closed|default_open)")
+	posture := fs.String("posture", defaultGuardMode, "guard posture: default_open (default) or fail_closed")
 	tool := fs.String("tool", "", "tool name to adjudicate")
 	rawArgs := fs.String("args", "{}", "JSON arguments for the tool call")
 	gatewayURL := fs.String("url", "", "optional remote Trantor gateway URL")
@@ -532,6 +644,7 @@ func checkPathCollisions(pathEnv, selfPath string) pathCollisionReport {
 	if len(rep.MatchesOnPath) > 1 {
 		rep.Collision = true
 		rep.Warning = fmt.Sprintf("multiple trantor binaries found on PATH (%d); verify none belong to sashabogi/trantor", len(rep.MatchesOnPath))
+		rep.Remediation = pathCollisionRemediation(rep.MatchesOnPath)
 	} else if len(rep.MatchesOnPath) == 1 && selfPath != "" {
 		a := filepath.Clean(rep.MatchesOnPath[0])
 		b := filepath.Clean(selfPath)
@@ -542,9 +655,31 @@ func checkPathCollisions(pathEnv, selfPath string) pathCollisionReport {
 		if a != b && strings.HasPrefix(strings.ToLower(filepath.Base(b)), "trantor") {
 			rep.Collision = true
 			rep.Warning = fmt.Sprintf("PATH resolves trantor to %s instead of current binary %s; verify no sashabogi/trantor collision", rep.MatchesOnPath[0], selfPath)
+			rep.Remediation = fmt.Sprintf("invoke the installed binary at %s or reinstall cleanly via make install-trantor", rep.MatchesOnPath[0])
 		}
 	}
 	return rep
+}
+
+func pathCollisionRemediation(matches []string) string {
+	if len(matches) <= 1 {
+		return ""
+	}
+	keep := matches[0]
+	for _, m := range matches {
+		norm := filepath.ToSlash(strings.ToLower(filepath.Dir(m)))
+		if strings.HasSuffix(norm, "/go/bin") {
+			keep = m
+			break
+		}
+	}
+	var dups []string
+	for _, m := range matches {
+		if m != keep {
+			dups = append(dups, m)
+		}
+	}
+	return fmt.Sprintf("keep single Go-installed binary %s and remove duplicate(s): %s", keep, strings.Join(dups, ", "))
 }
 
 func runVersion(stdout, stderr io.Writer, argv []string) int {
@@ -572,6 +707,9 @@ func runVersion(stdout, stderr io.Writer, argv []string) int {
 	fmt.Fprintf(stdout, "trantor %s (%s) — %s\n", version, commit, disambiguationNote)
 	if pathCheck.Collision {
 		fmt.Fprintf(stdout, "warning: %s\n", pathCheck.Warning)
+		if pathCheck.Remediation != "" {
+			fmt.Fprintf(stdout, "remediation: %s\n", pathCheck.Remediation)
+		}
 	}
 	return 0
 }
@@ -618,6 +756,9 @@ func runDoctor(stdout, stderr io.Writer, argv []string) int {
 	fmt.Fprintf(stdout, "disambiguation: %s\n", rep.Disambiguation)
 	if rep.PathCheck.Collision {
 		fmt.Fprintf(stdout, "PATH collision: %s\n", rep.PathCheck.Warning)
+		if rep.PathCheck.Remediation != "" {
+			fmt.Fprintf(stdout, "PATH remediation: %s\n", rep.PathCheck.Remediation)
+		}
 	} else {
 		fmt.Fprintf(stdout, "PATH check: OK (matches=%d)\n", len(rep.PathCheck.MatchesOnPath))
 	}

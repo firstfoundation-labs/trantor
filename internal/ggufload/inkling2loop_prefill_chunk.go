@@ -281,7 +281,7 @@ func (s *inkling2Resident) admitWideChunk(ctx int) error {
 		if err = s.admitWide(ctx, c); err != nil {
 			return false
 		}
-		other := inkling2ResidentOtherBytes(s.hp, s.arenaFloats, c, s.maxPadK())
+		other := inkling2ResidentOtherBytesFor(s.hp, s.arenaFloats, c, s.maxPadK(), s.prefillFP8)
 		_, err = inkling2FitResidentKVForLocal(s.be, s.hp, ctx, s.batched, c, s.kvDType(), s.localKVDtype, other)
 		return err == nil
 	})

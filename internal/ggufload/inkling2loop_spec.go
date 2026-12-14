@@ -165,7 +165,7 @@ func inkling2BackendSupportsSpecKV(be compute.Backend, dtype Inkling2KVDType) bo
 		}
 		return inkling2BackendNVFP4KVErr(be) == nil
 	case Inkling2KVAsym:
-		if _, ok := be.(compute.Inkling2AsymKVDevice); !ok {
+		if _, ok := be.(compute.Inkling2VerifyAsymKVDevice); !ok {
 			return false
 		}
 		return inkling2BackendAsymKVErr(be) == nil
@@ -285,6 +285,7 @@ func (s *inkling2Resident) verify(tokens []int) ([]int, error) {
 	vhalf, _ := s.be.(compute.Inkling2VerifyHalfKVDevice)
 	vfp8, _ := s.be.(compute.Inkling2VerifyFP8KVDevice)
 	vnvfp4, _ := s.be.(compute.Inkling2VerifyNVFP4KVDevice)
+	vasym, _ := s.be.(compute.Inkling2VerifyAsymKVDevice)
 	rows := make([]float32, T*hp.Hidden)
 	for i, tok := range tokens {
 		s.w.TokEmbd.Row(tok, rows[i*hp.Hidden:(i+1)*hp.Hidden])
@@ -294,7 +295,7 @@ func (s *inkling2Resident) verify(tokens []int) ([]int, error) {
 	build := func() {
 		// at verify widths the decode expert GEMV over the T*k pairs beats the
 		// tensor-core grouped GEMM (11.4 vs 17.5 ms at T=1 on an RTX 5080)
-		p := &ink2Prefill{s: s, pd: pd, vd: vd, vhalf: vhalf, vfp8: vfp8, vnvfp4: vnvfp4, grouped: inkling2VerifyGrouped(), verify: true}
+		p := &ink2Prefill{s: s, pd: pd, vd: vd, vhalf: vhalf, vfp8: vfp8, vnvfp4: vnvfp4, vasym: vasym, grouped: inkling2VerifyGrouped(), verify: true}
 		p.keepFloats, p.scrFloats = s.prefillArenas(s.prefillCap)
 		p.keep, p.scr = s.prefillKeep, s.prefillScr
 		p.T, p.pos0 = T, s.pos
@@ -347,7 +348,7 @@ func (s *inkling2Resident) verify(tokens []int) ([]int, error) {
 	if overflow, oerr := s.checkKVOverflow(); oerr != nil {
 		return nil, oerr
 	} else if overflow {
-		if s.kvNVFP4 {
+		if s.kvNVFP4 || s.kvAsym {
 			return nil, ErrInkling2NVFP4ScaleOverflow
 		}
 		return nil, ErrInkling2FP8ScaleOverflow

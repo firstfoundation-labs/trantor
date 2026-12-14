@@ -42,7 +42,10 @@ const reversibilityConfirmArg = "_trantor_confirm"
 // it, then returns the honored outcome — the approved re-dispatch's real
 // content/event, or the typed abort receipt. Every other call returns content/ev
 // unchanged.
-func (c runConfig) parkEscalatedDeny(ctx context.Context, k *kernel.Kernel, tool, rawArgs, engine, content string, ev traceEvent) (string, traceEvent) {
+func (c *runConfig) parkEscalatedDeny(ctx context.Context, k *kernel.Kernel, tool, rawArgs, engine, content string, ev traceEvent) (string, traceEvent) {
+	if c == nil {
+		return content, ev
+	}
 	if c.trace == "" || ev.Verdict != "DENY" || ev.Disposition != "ESCALATE" || !sessionctl.GateParkingEnabled(c.trace) {
 		return content, ev
 	}

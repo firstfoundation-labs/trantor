@@ -226,3 +226,9 @@ type Inkling2AsymKVDevice interface {
 	Ink2PQKVPostAsym(q, r, k, v, qclip, rclip, kcache, vcache, kscale, vscale, overflow Ink2Ref, p Ink2AttnParams, cap, pos0, T int) error
 	Ink2PAttendAsym(q, r, sinks, relBias, kcache, vcache, kscale, vscale, out Ink2Ref, p Ink2AttnParams, extent, window, cap, pos0, T int) error
 }
+
+// Inkling2VerifyAsymKVDevice is the device-position verify QKV post and attend over fp8k_nvfp4v global-slot caches.
+type Inkling2VerifyAsymKVDevice interface {
+	Ink2PQKVPostAsymDev(q, r, k, v, qclip, rclip, kcache, vcache, kscale, vscale, overflow, posDev Ink2Ref, p Ink2AttnParams, cap, T int) error
+	Ink2PAttendAsymDev(q, r, sinks, relBias, kcache, vcache, kscale, vscale, out, posDev Ink2Ref, p Ink2AttnParams, extent, window, cap, T int) error
+}

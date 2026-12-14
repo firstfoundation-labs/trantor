@@ -1200,6 +1200,14 @@ int fcuda_ink2p_attend_v2_nvfp4_dev(const float *q, const float *r, const float 
     const uint8_t *kcache, const uint8_t *vcache, const uint8_t *kscale, const uint8_t *vscale, float *out,
     int heads, int kvHeads, int headDim, int relLen, int extent, int window, int cap, float scale,
     const int *posDev, int T);
+int fcuda_ink2p_qkv_post_asym_dev(float *q, float *r, const float *k, const float *v, const float *qclip,
+    const float *rclip, uint8_t *kcache, uint8_t *vcache, uint8_t *kscale, uint8_t *vscale, int *overflow,
+    int heads, int kvHeads, int headDim, int relLen, float qkClip, float relClip, float eps, int global,
+    float alpha, float floorTok, int cap, const int *posDev, int T);
+int fcuda_ink2p_attend_v2_asym_dev(const float *q, const float *r, const float *sinks, const float *relBias,
+    const uint8_t *kcache, const uint8_t *vcache, const uint8_t *kscale, const uint8_t *vscale, float *out,
+    int heads, int kvHeads, int headDim, int relLen, int extent, int window, int cap, float scale,
+    const int *posDev, int T);
 /* Asymmetric global KV cache ops (K = block-16 FP8 E4M3FN with uint8_t E4M3FN block scales,
  * V = block-16 NVFP4 E2M1 with uint8_t E4M3FN block scales). */
 int fcuda_ink2_qkv_post_asym(float *q, float *r, const float *k, const float *v, const float *qclip,

@@ -7,20 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.1.4] - 2026-12-14
+
 ### Added
-- Initial public release preparation.
+- Live `trantor serve` and `trantor up` local inference runtime (shared hardware tier planner, verified model download and local GGUF cache reuse, in-kernel engine loading, OpenAI-compatible `/v1/models` and streaming/non-streaming `/v1/chat/completions`, `--mock` offline mode, `--policy` JSON loading, and `--stdio` MCP serving).
+- Automated cross-platform release asset pipeline (`.github/workflows/release-assets.yml`) publishing `install.sh`, `SHA256SUMS`, and Linux/macOS/Windows archives on `v*` tag pushes.
+
+### Fixed
+- Restored `default_open` as the default posture per `POLICY.md` (`--posture fail_closed` and `policy.json` remain strictly opt-in secondary levers) with serving-first CLI help, aligned `README.md`/`SECURITY.md`, and single-binary `PATH` hygiene checks.
 
 ## [v0.1.3] - 2026-12-14
 
 ### Added
-- Implemented `trantor serve --dry-run` and `trantor up --dry-run` hardware memory probe and turnkey model-tier planning (`--json`, `--memory-gib`, `--model`, `--context`, `--kv-precision`) with zero weight downloads.
+- `trantor serve --dry-run` and `trantor up --dry-run` hardware memory probe and model tier planner (zero weight downloads).
 
 ## [v0.1.2] - 2026-12-14
 
-### Fixed
-- Updated `deploy/install.sh`, `deploy/Dockerfile`, `deploy/Dockerfile.cuda`, and `go.mod` comments to point exclusively at `firstfoundation-labs/trantor` and `firstfoundation-labs/tap`.
-- Replaced the legacy Homebrew formula with `deploy/formula/trantor.rb` targeting `firstfoundation-labs/trantor` `v0.1.2`.
-- Documented that `release` and `nightly` are airlock-only published branches.
+### Changed
+- Added airlock-only release branch guidance to `CONTRIBUTING.md` and `README.md`.
 
 ## [v0.1.1] - 2026-12-14
 

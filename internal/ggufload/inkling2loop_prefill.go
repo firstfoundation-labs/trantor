@@ -76,6 +76,7 @@ type ink2Prefill struct {
 	vhalf  compute.Inkling2VerifyHalfKVDevice
 	vfp8   compute.Inkling2VerifyFP8KVDevice
 	vnvfp4 compute.Inkling2VerifyNVFP4KVDevice
+	vasym  compute.Inkling2VerifyAsymKVDevice
 	// rows, when set, pins 2..127-row Q8_0 matmuls to the row-tile panel GEMM
 	rows compute.Inkling2BatchMemory
 	// fewRows runs dense matmuls, mixes and experts on vd's few-row kernels as a
@@ -871,6 +872,8 @@ func (p *ink2Prefill) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, msgs [
 	}
 	if s.err == nil && p.verify {
 		switch {
+		case s.kvAsymSlot(slot):
+			p.fail(p.vasym.Ink2PQKVPostAsymDev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, s.verifyPos, ap, cap, p.T))
 		case s.kvNVFP4Slot(slot):
 			p.fail(p.vnvfp4.Ink2PQKVPostNVFP4Dev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, s.verifyPos, ap, cap, p.T))
 		case s.kvFP8Slot(slot):
@@ -896,6 +899,8 @@ func (p *ink2Prefill) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, msgs [
 		p.cohort.attend(p, slot, l, q, r, k, v, sinks, attn, ap, extent, window)
 	} else if s.err == nil && p.verify {
 		switch {
+		case s.kvAsymSlot(slot):
+			p.fail(p.vasym.Ink2PAttendAsymDev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
 		case s.kvNVFP4Slot(slot):
 			p.fail(p.vnvfp4.Ink2PAttendNVFP4Dev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
 		case s.kvFP8Slot(slot):

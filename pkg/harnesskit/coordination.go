@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -594,4 +595,282 @@ type WorkerDispatcher interface {
 // ReceiptFoldHandler processes worker receipts and compacts them into manager context.
 type ReceiptFoldHandler interface {
 	Fold(ctx context.Context, receipt WorkerReceipt) (ContextSavings, error)
+}
+
+func NarrowBudget(parent, child WorkerBudget) WorkerBudget {
+	return WorkerBudget{
+		MaxTurns:        narrowPositiveInt(parent.MaxTurns, child.MaxTurns),
+		MaxInputTokens:  narrowPositiveInt(parent.MaxInputTokens, child.MaxInputTokens),
+		MaxOutputTokens: narrowPositiveInt(parent.MaxOutputTokens, child.MaxOutputTokens),
+		Timeout:         narrowPositiveDuration(parent.Timeout, child.Timeout),
+	}
+}
+
+func IntersectToolScopes(parent, child ToolScope) ToolScope {
+	out := ToolScope{
+		WorkspacePaths: intersectPathScopes(parent.WorkspacePaths, child.WorkspacePaths),
+		PathScopes:     intersectPathScopes(parent.PathScopes, child.PathScopes),
+		ReadOnly:       parent.ReadOnly || child.ReadOnly,
+		NetworkAllowed: parent.NetworkAllowed && child.NetworkAllowed,
+		AllowNetwork:   parent.AllowNetwork && child.AllowNetwork,
+		AllowWorktree:  parent.AllowWorktree && child.AllowWorktree,
+		MaxTurns:       narrowPositiveInt(parent.MaxTurns, child.MaxTurns),
+		Mutability:     narrowMutability(parent.Mutability, child.Mutability),
+		NetworkScopes:  intersectStringSets(parent.NetworkScopes, child.NetworkScopes),
+		RateLimit: RateLimit{
+			MaxPerTurn:    narrowPositiveInt(parent.RateLimit.MaxPerTurn, child.RateLimit.MaxPerTurn),
+			MaxPerSession: narrowPositiveInt(parent.RateLimit.MaxPerSession, child.RateLimit.MaxPerSession),
+			Timeout:       narrowPositiveDuration(parent.RateLimit.Timeout, child.RateLimit.Timeout),
+		},
+		RequiredCapabilities: unionCapabilities(parent.RequiredCapabilities, child.RequiredCapabilities),
+		DeniedTools:          unionStrings(parent.DeniedTools, child.DeniedTools),
+		MaxMutations:         narrowPositiveInt(parent.MaxMutations, child.MaxMutations),
+	}
+
+	if out.ReadOnly {
+		out.Mutability = MutabilityReadOnly
+	}
+	if out.Mutability == MutabilityReadOnly {
+		out.ReadOnly = true
+		out.AllowWorktree = false
+		out.MaxMutations = 0
+	}
+
+	allowed := intersectStringSets(parent.AllowedTools, child.AllowedTools)
+	out.AllowedTools = subtractStrings(allowed, out.DeniedTools)
+	return out
+}
+
+// Narrow returns a copy of s monotonically narrowed against parent without escalating AccessModeObserve.
+func (s WorkerSpec) Narrow(parent WorkerSpec) WorkerSpec {
+	out := s
+	if s.Metadata != nil {
+		out.Metadata = make(map[string]string, len(s.Metadata))
+		for k, v := range s.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+
+	if parent.AccessMode == AccessModeObserve || s.AccessMode == AccessModeObserve {
+		out.AccessMode = AccessModeObserve
+	} else if out.AccessMode == "" {
+		out.AccessMode = parent.AccessMode
+	}
+
+	out.ToolScope = IntersectToolScopes(parent.ToolScope, s.ToolScope)
+	if out.AccessMode == AccessModeObserve {
+		out.ToolScope.ReadOnly = true
+		out.ToolScope.AllowWorktree = false
+		out.ToolScope.MaxMutations = 0
+		out.ToolScope.Mutability = MutabilityReadOnly
+	}
+
+	out.Budget = NarrowBudget(parent.Budget, s.Budget)
+	return out
+}
+
+func narrowPositiveInt(parent, child int) int {
+	if parent < 0 {
+		parent = 0
+	}
+	if child < 0 {
+		child = 0
+	}
+	switch {
+	case parent == 0:
+		return child
+	case child == 0:
+		return parent
+	case child < parent:
+		return child
+	default:
+		return parent
+	}
+}
+
+func narrowPositiveDuration(parent, child time.Duration) time.Duration {
+	if parent < 0 {
+		parent = 0
+	}
+	if child < 0 {
+		child = 0
+	}
+	switch {
+	case parent == 0:
+		return child
+	case child == 0:
+		return parent
+	case child < parent:
+		return child
+	default:
+		return parent
+	}
+}
+
+func mutabilityRank(m Mutability) int {
+	switch m {
+	case MutabilityReadOnly:
+		return 1
+	case MutabilityMutating:
+		return 2
+	case MutabilityDestructive:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func narrowMutability(parent, child Mutability) Mutability {
+	pr, cr := mutabilityRank(parent), mutabilityRank(child)
+	switch {
+	case pr == 0 && cr == 0:
+		return ""
+	case pr == 0:
+		return child
+	case cr == 0:
+		return parent
+	case pr <= cr:
+		return parent
+	default:
+		return child
+	}
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func unionStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	combined := make([]string, 0, len(a)+len(b))
+	combined = append(combined, a...)
+	combined = append(combined, b...)
+	return dedupeStrings(combined)
+}
+
+func intersectStringSets(parent, child []string) []string {
+	if len(parent) == 0 {
+		return dedupeStrings(child)
+	}
+	if len(child) == 0 {
+		return dedupeStrings(parent)
+	}
+	parentSet := make(map[string]struct{}, len(parent))
+	for _, s := range parent {
+		parentSet[s] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(child))
+	out := make([]string, 0, len(child))
+	for _, s := range child {
+		if _, ok := parentSet[s]; !ok {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func subtractStrings(in, deny []string) []string {
+	if len(in) == 0 || len(deny) == 0 {
+		return in
+	}
+	denySet := make(map[string]struct{}, len(deny))
+	for _, s := range deny {
+		denySet[s] = struct{}{}
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, denied := denySet[s]; !denied {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func unionCapabilities(a, b []Capability) []Capability {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[Capability]struct{}, len(a)+len(b))
+	out := make([]Capability, 0, len(a)+len(b))
+	for _, list := range [][]Capability{a, b} {
+		for _, c := range list {
+			if _, ok := seen[c]; ok {
+				continue
+			}
+			seen[c] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func intersectPathScopes(parent, child []string) []string {
+	if len(parent) == 0 {
+		return dedupeStrings(child)
+	}
+	if len(child) == 0 {
+		return dedupeStrings(parent)
+	}
+	seen := make(map[string]struct{}, len(child))
+	out := make([]string, 0, len(child))
+	for _, cp := range child {
+		if _, dup := seen[cp]; dup {
+			continue
+		}
+		for _, pp := range parent {
+			if pathWithinScope(pp, cp) {
+				seen[cp] = struct{}{}
+				out = append(out, cp)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func pathWithinScope(root, requested string) bool {
+	root = filepath.Clean(strings.TrimSpace(root))
+	requested = filepath.Clean(strings.TrimSpace(requested))
+	if root == "." || root == "*" || root == "**" || root == requested {
+		return true
+	}
+
+	rootNorm := filepath.ToSlash(root)
+	reqNorm := filepath.ToSlash(requested)
+
+	rootTrim := strings.TrimSuffix(rootNorm, "/**")
+	rootTrim = strings.TrimSuffix(rootTrim, "/*")
+	rootTrim = strings.TrimSuffix(rootTrim, "/")
+	if rootTrim == "" || rootTrim == "." {
+		return true
+	}
+
+	if reqNorm == rootTrim || strings.HasPrefix(reqNorm, rootTrim+"/") {
+		return true
+	}
+
+	rel, err := filepath.Rel(filepath.FromSlash(rootTrim), filepath.FromSlash(reqNorm))
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -235,8 +235,11 @@ func BuildRelease(product Product, payload any, prov Provenance) (Bundle, error)
 // if a release with the same ID exists with different content, or if the bundle
 // payload contains forbidden secret keywords.
 func (s *Store) Publish(b Bundle) (Receipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	if err := verifyBundle(b); err != nil {
 		return Receipt{}, err
 	}
@@ -257,8 +260,11 @@ func (s *Store) Publish(b Bundle) (Receipt, error) {
 // Install creates a new named installation pointing at the specified release,
 // executing an optional health check before activating the initial generation.
 func (s *Store) Install(id InstallationID, release ReleaseID, health Health) (Receipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	if id == "" {
 		return Receipt{}, errors.New("managed harness: installation id required")
 	}
@@ -273,8 +279,11 @@ func (s *Store) Install(id InstallationID, release ReleaseID, health Health) (Re
 // to the previous generation if health fails, and records the previous generation
 // as the last known good.
 func (s *Store) Update(id InstallationID, release ReleaseID, health Health) (Receipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	return s.activate(id, release, health, false)
 }
 func (s *Store) activate(id InstallationID, release ReleaseID, health Health, create bool) (Receipt, error) {
@@ -356,8 +365,11 @@ func (s *Store) Inspect(id InstallationID) (Installation, error) {
 // Pin retains a staged candidate, open-session generation, or checkpoint
 // generation until the corresponding reference is released.
 func (s *Store) Pin(id InstallationID, pin GenerationPin) (Receipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	if err := validatePin(pin); err != nil {
 		return Receipt{}, err
 	}
@@ -398,8 +410,11 @@ func (s *Store) Pin(id InstallationID, pin GenerationPin) (Receipt, error) {
 
 // Unpin releases one staged, session, or checkpoint reference.
 func (s *Store) Unpin(id InstallationID, kind PinKind, reference string) (Receipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer unlock()
 	if err := validatePinKey(kind, reference); err != nil {
 		return Receipt{}, err
 	}
@@ -430,9 +445,14 @@ func (s *Store) Unpin(id InstallationID, kind PinKind, reference string) (Receip
 // installation. Release bundles are intentionally untouched because they may
 // be shared by other installations.
 func (s *Store) GarbageCollect(id InstallationID) (GCReceipt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	receipt := GCReceipt{Schema: Schema, Installation: id, Action: "gc", Status: "completed"}
+	unlock, err := s.lock()
+	if err != nil {
+		receipt.Status = "failed"
+		receipt.Reason = err.Error()
+		return receipt, err
+	}
+	defer unlock()
 	inst, err := s.readInstallation(id)
 	if err != nil {
 		return receipt, err
@@ -658,4 +678,88 @@ func atomicWrite(path string, b []byte) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+const (
+	storeLockFileName    = ".store.lock"
+	storeLockStaleAfter  = 30 * time.Second
+	storeLockWaitTimeout = 10 * time.Second
+	storeLockPollDelay   = 5 * time.Millisecond
+)
+
+type storeLockMetadata struct {
+	PID       int       `json:"pid"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (s *Store) lock() (func(), error) {
+	s.mu.Lock()
+	releaseFile, err := s.acquireFileLock()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		releaseFile()
+		s.mu.Unlock()
+	}, nil
+}
+
+func (s *Store) acquireFileLock() (func(), error) {
+	lockPath := filepath.Join(s.root, storeLockFileName)
+	deadline := time.Now().Add(storeLockWaitTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			meta := storeLockMetadata{PID: os.Getpid(), CreatedAt: time.Now().UTC()}
+			if blob, mErr := json.Marshal(meta); mErr == nil {
+				_, _ = f.Write(blob)
+			}
+			_ = f.Close()
+			return func() { removeLockFile(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("managed harness: acquire store lock: %w", err)
+		}
+		if isStaleLockFile(lockPath, time.Now().UTC(), storeLockStaleAfter) {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("managed harness: timed out waiting for store lock")
+		}
+		time.Sleep(storeLockPollDelay)
+	}
+}
+
+func isStaleLockFile(lockPath string, now time.Time, staleAfter time.Duration) bool {
+	info, err := os.Stat(lockPath)
+	if err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	var meta storeLockMetadata
+	if err := json.Unmarshal(raw, &meta); err == nil {
+		if meta.PID > 0 && meta.PID != os.Getpid() && !processAlive(meta.PID) {
+			return true
+		}
+		if !meta.CreatedAt.IsZero() && now.Sub(meta.CreatedAt) > staleAfter {
+			return true
+		}
+		return false
+	}
+	return now.Sub(info.ModTime()) > staleAfter
+}
+
+func removeLockFile(lockPath string) {
+	for i := 0; i < 25; i++ {
+		err := os.Remove(lockPath)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }

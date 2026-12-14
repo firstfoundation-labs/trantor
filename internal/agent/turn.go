@@ -134,6 +134,23 @@ func (s *specState) resolve(ctx context.Context, authoritative *abi.ToolCall, m 
 	s.pending = nil
 }
 
+func (s *specState) resolveBatch(ctx context.Context, calls []ToolCall, m *ArmMetrics) {
+	if s == nil || s.pending == nil || len(calls) == 0 {
+		return
+	}
+	authoritative := authoritativeCall(calls[0])
+	if s.pending.predicted != nil {
+		for _, tc := range calls {
+			cand := authoritativeCall(tc)
+			if abi.PredictionMatches(s.pending.predicted, cand) {
+				authoritative = cand
+				break
+			}
+		}
+	}
+	s.resolve(ctx, authoritative, m)
+}
+
 // barWrite reports whether a write-shaped call must be BARRED from dispatch — the
 // before-consumption write barrier (#1319). A write that follows a SQUASHED speculation
 // (a write behind an unconfirmed speculative read) is not committed: it never reaches the

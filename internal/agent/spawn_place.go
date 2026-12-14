@@ -210,7 +210,10 @@ func (c runConfig) placeSpawn(tool, rawArgs string) (modelroute.SpawnPlacement, 
 //
 // Both arms resolve to a residency-honest engine id BEFORE the ToolCall is built, which
 // is the ordering the residency floor depends on.
-func (c runConfig) resolveCallEngine(tool, rawArgs string, callMeta ...map[string]string) (string, error) {
+func (c *runConfig) resolveCallEngine(tool, rawArgs string, callMeta ...map[string]string) (string, error) {
+	if c == nil {
+		return "", nil
+	}
 	engine, placed, err := c.resolveSpawnEngine(tool, rawArgs)
 	if err != nil {
 		return "", err

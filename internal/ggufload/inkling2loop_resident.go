@@ -1242,13 +1242,13 @@ func newInkling2ResidentRingForLookup(m *Inkling2LoopModel, be compute.Backend, 
 			autoChunk = max(s.chunkMax, inkling2PrefillChunkBase)
 		}
 		fit := func(chunk int) int {
-			other := inkling2ResidentOtherBytes(hp, arenaFloats, chunk, s.maxPadK())
+			other := inkling2ResidentOtherBytesFor(hp, arenaFloats, chunk, s.maxPadK(), s.prefillFP8)
 			return inkling2AutoCtxFitForLocal(be, hp, s.batched, chunk, other, s.kvDType(), s.localKVDtype)
 		}
 		if c := inkling2AutoCtxChunk(autoChunk, fit); c != autoChunk {
 			s.chunkMax, autoChunk = c, c
 		}
-		other := inkling2ResidentOtherBytes(hp, arenaFloats, autoChunk, s.maxPadK())
+		other := inkling2ResidentOtherBytesFor(hp, arenaFloats, autoChunk, s.maxPadK(), s.prefillFP8)
 		resolved, err := inkling2ResolveAutoCtxForLocal(be, hp, s.batched, autoChunk, other, s.kvDType(), s.localKVDtype)
 		if err != nil {
 			s.close()
@@ -1282,7 +1282,7 @@ func newInkling2ResidentRingForLookup(m *Inkling2LoopModel, be compute.Backend, 
 		if s.batched {
 			prefillChunk = s.chunkMax
 		}
-		other := inkling2ResidentOtherBytes(hp, arenaFloats, prefillChunk, s.maxPadK())
+		other := inkling2ResidentOtherBytesFor(hp, arenaFloats, prefillChunk, s.maxPadK(), s.prefillFP8)
 		var err error
 		if kvBytes, err = inkling2FitResidentKVForLocal(be, hp, ctx, s.batched, s.chunkMax, s.kvDType(), s.localKVDtype, other); err != nil {
 			s.close()

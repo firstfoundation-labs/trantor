@@ -317,8 +317,8 @@ func (c runConfig) applyMidflightBudget(boundaryTurn int) {
 
 // dropMidflightCall reports whether the operator named this queued call to be
 // skipped before dispatch, consuming and journaling the drop.
-func (c runConfig) dropMidflightCall(callID string, boundaryTurn int) bool {
-	return c.midflight != nil && c.midflight.takeDrop(callID, boundaryTurn)
+func (c *runConfig) dropMidflightCall(callID string, boundaryTurn int) bool {
+	return c != nil && c.midflight != nil && c.midflight.takeDrop(callID, boundaryTurn)
 }
 
 // sealMidflightVerbs seals the mailbox when the arm returns.

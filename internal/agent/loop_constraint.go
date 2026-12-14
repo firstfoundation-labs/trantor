@@ -40,8 +40,8 @@ func (c runConfig) applyConstraints() string {
 // args here (the loop cannot know every tool's argument shape); path-shaped
 // deny rules and the lane bind at callers that know their target — tool-name
 // tightening is what the loop enforces live.
-func (c runConfig) constraintDenied(tool string, content *string, ev *traceEvent) bool {
-	if c.trace == "" {
+func (c *runConfig) constraintDenied(tool string, content *string, ev *traceEvent) bool {
+	if c == nil || c.trace == "" {
 		return false
 	}
 	ref := sessionctl.ConstraintDenies(c.trace, tool, "")

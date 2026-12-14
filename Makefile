@@ -62,6 +62,15 @@ build:
 build-all:
 	go build ./...
 
+.PHONY: install-trantor
+# Install single canonical trantor binaries into $(GO env GOBIN) or $(GO env GOPATH)/bin
+# and verify single-binary PATH hygiene with `trantor doctor`.
+install-trantor:
+	$(GO) install ./cmd/trantor ./cmd/trantor-engine
+	@GOBIN_DIR="$$($(GO) env GOBIN)"; \
+	if [ -z "$$GOBIN_DIR" ]; then GOBIN_DIR="$$($(GO) env GOPATH)/bin"; fi; \
+	"$$GOBIN_DIR/trantor" doctor
+
 .PHONY: release
 # The release binary, built through the ONE canonical recipe every shipping consumer
 # uses (scripts/build.sh, #3709) — so `make release` locally exercises the exact

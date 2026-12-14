@@ -25,6 +25,35 @@ type toolExecResult struct {
 	abiRes        *abi.Result
 	verdict       *abi.Verdict
 	suppressTrace bool
+	specCommitted bool
+	specSquashed  bool
+}
+
+func selectStreamingFSMCallIndex(fsm *StreamingToolFSM, calls []ToolCall) int {
+	if fsm == nil || !fsm.IsDispatched() {
+		return -1
+	}
+	toolName := fsm.ToolName()
+	firstToolMatch := -1
+	for i, tc := range calls {
+		if fsm.MatchesDispatched(tc.Function.Name, tc.Function.Arguments) {
+			return i
+		}
+		if firstToolMatch < 0 && tc.Function.Name == toolName {
+			firstToolMatch = i
+		}
+	}
+	return firstToolMatch
+}
+
+func envelopeCallID(callID, tool string, turn, index, total int) string {
+	if callID != "" {
+		return callID
+	}
+	if total > 1 {
+		return fmt.Sprintf("call-%s-%d-%d", tool, turn+1, index+1)
+	}
+	return fmt.Sprintf("call-%s-%d", tool, turn+1)
 }
 
 func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Message) (bool, error) {
@@ -41,7 +70,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 		return true, ErrToolCatalogClosed
 	}
 	r.cfg.primeNextTurn(ctx, r.messages, r.activeTools())
-	r.speculation.resolve(ctx, authoritativeCall(asst.ToolCalls[0]), r.metrics)
+	r.speculation.resolveBatch(ctx, asst.ToolCalls, r.metrics)
 	if intent := r.toolIntent(); intent != nil {
 		defer intent.publish(ctx, r.streamingFSM != nil && r.streamingFSM.IsDispatched())()
 		defer r.publishContinuation(ctx, intent, asst.ToolCalls)()
@@ -57,10 +86,13 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 	scheduled := make([]scheduledToolCall, 0, len(asst.ToolCalls))
 	executed := make([]toolExecResult, len(asst.ToolCalls))
 	stopped := false
+	streamingFSMIndex := selectStreamingFSMCallIndex(r.streamingFSM, asst.ToolCalls)
+	totalCalls := len(asst.ToolCalls)
 	for _, tc := range asst.ToolCalls {
 		effect := toolEffectFor(tc.Function.Name)
 		index := len(scheduled)
 		call := tc
+		useStreamingFSM := index == streamingFSMIndex
 		if r.codeReads == nil {
 			r.codeReads = newCodeReadObservations()
 		}
@@ -92,10 +124,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 			start: func() {
 				r.cfg.emitProgress(ProgressEvent{Kind: ProgressToolStarted, Turn: turn + 1, CallID: call.ID, Tool: call.Function.Name})
 				if r.envelopeSink != nil {
-					callID := call.ID
-					if callID == "" {
-						callID = fmt.Sprintf("call-%s-%d", call.Function.Name, turn+1)
-					}
+					callID := envelopeCallID(call.ID, call.Function.Name, turn, index, totalCalls)
 					r.emitEnvelope(harnesskit.EventToolStarted, harnesskit.ToolPayload{
 						CallID: callID,
 						Name:   call.Function.Name,
@@ -107,7 +136,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 				boundCall := call
 				boundCall.Function.Arguments = r.codeReads.bind(boundCall.Function.Name, boundCall.Function.Arguments)
 				execStart := time.Now()
-				res := r.execOneToolCall(ctx, turn, boundCall)
+				res := r.execOneToolCall(ctx, turn, boundCall, useStreamingFSM)
 				if len(asst.ToolCalls) == 1 && ctx.Err() == nil && continuationWaitMeasurable(res.isErr, res.verdict, res.ev, res.content) {
 					r.cont.recordWait(boundCall.Function.Name, time.Since(execStart))
 				}
@@ -135,7 +164,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 				}
 				allResults = append(allResults, res)
 				r.finish.observe(res.tc.Function.Name, res.tc.Function.Arguments, res.content, finishSucceeded(res.isErr, res.verdict, res.ev.Verdict, res.content), r.hasTool(codetools.ToolBash))
-				return r.commitOneToolResult(ctx, turn, res, &turnResults, &repeatedEndRun)
+				return r.commitOneToolResult(ctx, turn, index, totalCalls, res, &turnResults, &repeatedEndRun)
 			},
 		})
 	}
@@ -162,7 +191,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 	return false, nil
 }
 
-func (r *armRunner) execOneToolCall(ctx context.Context, turn int, tc ToolCall) toolExecResult {
+func (r *armRunner) execOneToolCall(ctx context.Context, turn int, tc ToolCall, useStreamingFSM bool) toolExecResult {
 	execCtx := ctx
 	if r.progressive != nil {
 		execCtx = WithProgressiveSurfaceContext(ctx, r.progressive)
@@ -172,6 +201,7 @@ func (r *armRunner) execOneToolCall(ctx context.Context, turn int, tc ToolCall) 
 	var content string
 	ev := traceEvent{Turn: turn + 1, Arm: r.metrics.Arm, Tool: tool, RawArgs: rawArgs}
 	var isErr bool
+	var specCommitted, specSquashed bool
 	var abiCall *abi.ToolCall
 	var abiRes *abi.Result
 	var verdict *abi.Verdict
@@ -206,24 +236,19 @@ func (r *armRunner) execOneToolCall(ctx context.Context, turn int, tc ToolCall) 
 		abiCall = &abi.ToolCall{Tool: tool, TraceID: r.cfg.trace, Args: putBytes(ctx, []byte(rawArgs))}
 		v := abi.Verdict{Kind: abi.VerdictDeny, By: "write-barrier", Reason: abi.ReasonPolicyBlock}
 		verdict, isErr = &v, true
-	case r.streamingFSM != nil && r.streamingFSM.IsDispatched() && r.streamingFSM.ToolName() == tool:
+	case useStreamingFSM && r.streamingFSM != nil && r.streamingFSM.IsDispatched() && r.streamingFSM.ToolName() == tool:
 		specRes, err := r.streamingFSM.Commit(tool, rawArgs)
 		if err == nil {
 			content = specRes
 			ev.Verdict, ev.By = "ALLOW", "streaming-fsm-speculative"
 			ev.Note = "COMMITTED from StreamingToolFSM pre-computed speculative execution"
-			if r.metrics != nil {
-				r.metrics.SpecCommitted++
-				r.metrics.SpecServed++
-			}
+			specCommitted = true
 			abiCall = &abi.ToolCall{Tool: tool, TraceID: r.cfg.trace, Args: putBytes(ctx, []byte(rawArgs))}
 			abiRes = &abi.Result{Call: abiCall, Payload: putBytes(ctx, []byte(content))}
 			v := abi.Verdict{Kind: abi.VerdictAllow, By: "streaming-fsm-speculative"}
 			verdict = &v
 		} else {
-			if r.metrics != nil {
-				r.metrics.SpecSquashed++
-			}
+			specSquashed = true
 			content, ev, abiCall, abiRes, verdict, isErr = r.execUncommittedToolCall(execCtx, tool, rawArgs, ev, false)
 		}
 	case r.progressive != nil && !r.hasTool(tool) && func() bool { _, ok := r.progressive.AutoFault(tool); return ok }():
@@ -244,7 +269,11 @@ func (r *armRunner) execOneToolCall(ctx context.Context, turn int, tc ToolCall) 
 	default:
 		content, ev, abiCall, abiRes, verdict, isErr = r.execUncommittedToolCall(execCtx, tool, rawArgs, ev, false)
 	}
-	return toolExecResult{tc: tc, content: content, ev: ev, isErr: isErr, abiCall: abiCall, abiRes: abiRes, verdict: verdict}
+	return toolExecResult{
+		tc: tc, content: content, ev: ev, isErr: isErr,
+		abiCall: abiCall, abiRes: abiRes, verdict: verdict,
+		specCommitted: specCommitted, specSquashed: specSquashed,
+	}
 }
 
 func (r *armRunner) execUncommittedToolCall(ctx context.Context, tool, rawArgs string, ev traceEvent, jsonRouteReceipt bool) (string, traceEvent, *abi.ToolCall, *abi.Result, *abi.Verdict, bool) {
@@ -280,12 +309,21 @@ func (r *armRunner) execUncommittedToolCall(ctx context.Context, tool, rawArgs s
 	return content, ev, abiCall, abiRes, &verdictVal, isErr
 }
 
-func (r *armRunner) commitOneToolResult(ctx context.Context, turn int, res toolExecResult, turnResults *[]*abi.Result, repeatedEndRun *bool) error {
+func (r *armRunner) commitOneToolResult(ctx context.Context, turn, index, totalCalls int, res toolExecResult, turnResults *[]*abi.Result, repeatedEndRun *bool) error {
 	tc := res.tc
 	tool := tc.Function.Name
 	rawArgs := tc.Function.Arguments
 	content := res.content
 	ev := res.ev
+	if r.metrics != nil {
+		if res.specCommitted {
+			r.metrics.SpecCommitted++
+			r.metrics.SpecServed++
+		}
+		if res.specSquashed {
+			r.metrics.SpecSquashed++
+		}
+	}
 
 	if r.cfg != nil && r.cfg.auditJournal != nil {
 		r.emitToolAuditEvent(ctx, res)
@@ -333,10 +371,7 @@ func (r *armRunner) commitOneToolResult(ctx context.Context, turn int, res toolE
 		Taint: admittedTaint(ev, content), Summary: progressResultSummary(tool, content),
 	})
 	if r.envelopeSink != nil {
-		callID := tc.ID
-		if callID == "" {
-			callID = fmt.Sprintf("call-%s-%d", tool, turn+1)
-		}
+		callID := envelopeCallID(tc.ID, tool, turn, index, totalCalls)
 		status := "ok"
 		if isDenied {
 			status = "denied"

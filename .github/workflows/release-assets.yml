@@ -1,0 +1,100 @@
+name: Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing vX.Y.Z tag to build and attach release assets for"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-assets-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-assets:
+    name: Build and Publish Release Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build, checksum, and publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p dist stage
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            rm -f stage/trantor
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" -o stage/trantor ./cmd/trantor
+            chmod +x stage/trantor
+            tar -C stage -czf "dist/trantor_${VERSION}_${goos}_${goarch}.tar.gz" trantor
+          done
+
+          rm -f stage/trantor.exe
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o stage/trantor.exe ./cmd/trantor
+          zip -j "dist/trantor_${VERSION}_windows_amd64.zip" stage/trantor.exe
+
+          cp deploy/install.sh dist/install.sh
+          chmod +x dist/install.sh
+
+          (
+            cd dist
+            sha256sum trantor_* install.sh > SHA256SUMS
+            for f in trantor_*.tar.gz trantor_*.zip; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+          )
+
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="${TAG}" -v ver="${VERSION}" '
+              $0 ~ "^## \\[(" tag "|v?" ver ")\\]" { found=1 }
+              found && /^## \[/ && NR > start && start > 0 { exit }
+              found {
+                if (start == 0) start = NR
+                print
+              }
+            ' CHANGELOG.md > release-notes.md
+          fi
+          if [ ! -s release-notes.md ]; then
+            cat > release-notes.md <<EOF
+          Trantor ${TAG} prebuilt release archives and SHA-256 checksums.
+
+          Verify downloads with \`sha256sum -c SHA256SUMS\`.
+          EOF
+          fi
+
+          RELEASE_FLAG="--latest"
+          case "${TAG}" in
+            *-*) RELEASE_FLAG="--prerelease" ;;
+          esac
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAG}"
+          else
+            gh release create "${TAG}" dist/* --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAG}"
+          fi

@@ -12,6 +12,7 @@ import (
 
 const (
 	deletedPathRefGate        = "DELETED_PATH_REF"
+	deletedPathRefEscapeEnv   = "ALLOW_DELETED_PATH_REF"
 	deletedPathRefMaxFindings = 20
 	deletedPathRefMaxRefs     = 5
 	deletedPathRefMinBase     = 8
@@ -32,6 +33,9 @@ type deletedPathRefRef struct {
 
 func CheckDeletedPathRef(d *StagedDiff) ([]Finding, error) {
 	if d == nil {
+		return nil, nil
+	}
+	if gateEnvTruthy(deletedPathRefEscapeEnv) {
 		return nil, nil
 	}
 	removed := deletedPathRefRemoved(d)
@@ -90,11 +94,23 @@ func deletedPathRefNeedles(d *StagedDiff, removed []string) []deletedPathRefNeed
 			out = append(out, deletedPathRefNeedle{text: strings.ReplaceAll(p, "/", `\`), owner: p, full: true})
 		}
 		b := path.Base(p)
-		if len(b) >= deletedPathRefMinBase && len(path.Ext(b)) > 1 && !indexBase[b] && removedBase[b] == 1 {
+		if len(b) >= deletedPathRefMinBase && len(path.Ext(b)) > 1 && !indexBase[b] && removedBase[b] == 1 && !deletedPathRefGenericManifestBase(b) {
 			out = append(out, deletedPathRefNeedle{text: b, owner: p})
 		}
 	}
 	return out
+}
+
+func deletedPathRefGenericManifestBase(b string) bool {
+	switch b {
+	case "Cargo.lock", "Cargo.toml", "package.json", "package-lock.json",
+		"yarn.lock", "pnpm-lock.yaml", "poetry.lock", "pyproject.toml",
+		"requirements.txt", "Gemfile.lock", "composer.lock",
+		"go.mod", "go.sum", "go.work", "go.work.sum":
+		return true
+	default:
+		return false
+	}
 }
 
 func deletedPathRefSearch(d *StagedDiff, removed []string, needles []deletedPathRefNeedle) (map[string][]deletedPathRefRef, error) {

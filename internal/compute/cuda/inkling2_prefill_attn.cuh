@@ -673,3 +673,16 @@ extern "C" int fcuda_ink2p_attend_v2_asym(const float *q, const float *r, const 
                                                                            heads, kvHeads, extent, window, cap, scale,
                                                                            pos0, T, kscale, vscale);
 }
+
+extern "C" int fcuda_ink2p_attend_v2_asym_dev(const float *q, const float *r, const float *sinks,
+                                              const float *relBias, const uint8_t *kcache, const uint8_t *vcache,
+                                              const uint8_t *kscale, const uint8_t *vscale, float *out, int heads,
+                                              int kvHeads, int headDim, int relLen, int extent, int window, int cap,
+                                              float scale, const int *posDev, int T) {
+  if (headDim != ink2pa::kHD || relLen != ink2pa::kRL || kvHeads < 1 || !ink2pa::ink2p_group_ok(heads, kvHeads) || T < 1 ||
+      cap < 1)
+    return (int)cudaErrorInvalidValue;
+  return ink2pa::ink2p_attend_v2_run<2, 16, 1, 1, uint8_t, false, true>(q, r, sinks, relBias, kcache, vcache, out,
+                                                                           heads, kvHeads, extent, window, cap, scale,
+                                                                           0, T, kscale, vscale, posDev);
+}

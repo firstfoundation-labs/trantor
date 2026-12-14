@@ -740,6 +740,32 @@ func (c *cudaBackend) Ink2PAttendAsym(q, r, sinks, relBias, kcache, vcache, ksca
 		C.float(p.Scale), C.int(pos0), C.int(T)))
 }
 
+func (c *cudaBackend) Ink2PQKVPostAsymDev(q, r, k, v, qclip, rclip, kcache, vcache, kscale, vscale, overflow, posDev Ink2Ref, p Ink2AttnParams, cap, T int) error {
+	if err := c.Ink2PAsymKVReady(); err != nil {
+		return err
+	}
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	return ink2Status("verify qkv post asym", C.fcuda_ink2p_qkv_post_asym_dev(c.ink2F(q), c.ink2F(r), c.ink2F(k), c.ink2F(v),
+		c.ink2F(qclip), c.ink2F(rclip), (*C.uint8_t)(c.ink2Ptr(kcache)), (*C.uint8_t)(c.ink2Ptr(vcache)),
+		(*C.uint8_t)(c.ink2Ptr(kscale)), (*C.uint8_t)(c.ink2Ptr(vscale)), c.ink2I(overflow), C.int(p.Heads),
+		C.int(p.KVHeads), C.int(p.HeadDim), C.int(p.RelLen), C.float(p.QKClip), C.float(p.RelClip), C.float(p.Eps),
+		ink2Bool(p.Global), C.float(p.Alpha), C.float(p.Floor), C.int(cap), c.ink2I(posDev), C.int(T)))
+}
+
+func (c *cudaBackend) Ink2PAttendAsymDev(q, r, sinks, relBias, kcache, vcache, kscale, vscale, out, posDev Ink2Ref, p Ink2AttnParams, extent, window, cap, T int) error {
+	if err := c.Ink2PAsymKVReady(); err != nil {
+		return err
+	}
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	return ink2Status("verify attend asym", C.fcuda_ink2p_attend_v2_asym_dev(c.ink2F(q), c.ink2F(r), c.ink2F(sinks),
+		c.ink2F(relBias), (*C.uint8_t)(c.ink2Ptr(kcache)), (*C.uint8_t)(c.ink2Ptr(vcache)),
+		(*C.uint8_t)(c.ink2Ptr(kscale)), (*C.uint8_t)(c.ink2Ptr(vscale)), c.ink2F(out), C.int(p.Heads),
+		C.int(p.KVHeads), C.int(p.HeadDim), C.int(p.RelLen), C.int(extent), C.int(window), C.int(cap),
+		C.float(p.Scale), c.ink2I(posDev), C.int(T)))
+}
+
 func (c *cudaBackend) Ink2SigmoidMul(x, gate Ink2Ref, n int) error {
 	cudaMu.Lock()
 	defer cudaMu.Unlock()

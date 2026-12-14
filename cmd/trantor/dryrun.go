@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -218,6 +219,26 @@ func resolveDryRunModelRef(ref string) string {
 	return trimmed
 }
 
+func lookupDryRunModelTier(override string) (macfit.ModelTier, bool) {
+	if tier, ok := macfit.LookupModelTier(override); ok {
+		return tier, true
+	}
+	switch resolveDryRunModelRef(override) {
+	case "qwen38:3b-q4_k_m":
+		return macfit.LookupModelTier("3B")
+	case "qwen38:7b-q4_k_m":
+		return macfit.LookupModelTier("7B")
+	case "qwen38:27b-q4_k_m":
+		return macfit.LookupModelTier("27B")
+	case "qwen38:70b-q4_k_m":
+		return macfit.LookupModelTier("70B")
+	case "inkling2-mini":
+		return macfit.LookupModelTier("inkling2-mini")
+	default:
+		return macfit.ModelTier{}, false
+	}
+}
+
 func probeDryRunLocalArtifact(resolvedURI string) (bool, string) {
 	if resolvedURI == "" {
 		return false, ""
@@ -230,6 +251,32 @@ func probeDryRunLocalArtifact(resolvedURI string) (bool, string) {
 		p := hfhub.NewClient().CachePath(parsed)
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
 			return true, p
+		}
+		if local, ok := modelreg.LocalMacDefaultArtifact(resolvedURI); ok {
+			if fi, err := os.Stat(local); err == nil && !fi.IsDir() && fi.Size() > 0 {
+				return true, local
+			}
+		}
+		base := filepath.Base(parsed.File)
+		pin, pinned := modelreg.PinnedArtifact(resolvedURI)
+		sizeMatchesPin := func(fi os.FileInfo) bool {
+			return !pinned || pin.Bytes <= 0 || fi.Size() == pin.Bytes
+		}
+		if modelsDir := strings.TrimSpace(os.Getenv("TRANTOR_MODELS_DIR")); modelsDir != "" {
+			for _, candidate := range []string{
+				filepath.Join(modelsDir, "gguf", base),
+				filepath.Join(modelsDir, base),
+			} {
+				if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() && fi.Size() > 0 && sizeMatchesPin(fi) {
+					return true, candidate
+				}
+			}
+			return false, ""
+		}
+		if candidate, ok := modelreg.FindLocalModel(base); ok {
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() && fi.Size() > 0 && sizeMatchesPin(fi) {
+				return true, candidate
+			}
 		}
 		return false, ""
 	}
@@ -288,7 +335,7 @@ func buildServeDryRunReport(cfg dryRunConfig) (serveDryRunReport, int, error) {
 		if tier, ok := macfit.MacDefaultTier(dryRunGOOS(), dryRunGOARCH(), probe.EffectiveBytes, dryRunInkling2Servable() == nil); ok {
 			opts.Tier = &tier
 		}
-	} else if tier, ok := macfit.LookupModelTier(modelOverride); ok {
+	} else if tier, ok := lookupDryRunModelTier(modelOverride); ok {
 		opts.Tier = &tier
 	} else {
 		nonTierOverride = modelOverride

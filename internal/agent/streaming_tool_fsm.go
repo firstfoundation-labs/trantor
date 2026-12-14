@@ -221,6 +221,15 @@ func (fsm *StreamingToolFSM) IsDispatched() bool {
 	return fsm.dispatched
 }
 
+func (fsm *StreamingToolFSM) MatchesDispatched(finalToolName, finalArgs string) bool {
+	fsm.mu.Lock()
+	defer fsm.mu.Unlock()
+	if !fsm.dispatched || fsm.state == StateSquashed {
+		return false
+	}
+	return fsm.specTool == finalToolName && argsMatch(fsm.specArgs, finalArgs)
+}
+
 // SquashReason returns the reason speculative execution was squashed, if any.
 func (fsm *StreamingToolFSM) SquashReason() string {
 	fsm.mu.Lock()

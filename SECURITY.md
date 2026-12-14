@@ -23,6 +23,6 @@ Security fixes are applied to the latest milestone on the `release` branch (`v0.
 
 In-scope reports include:
 
-- Policy floor bypasses (`--posture fail_closed`, pinned `policy.json` invariants).
+- Policy floor bypasses (structural safety floor under `default_open`, opt-in `--posture fail_closed`, pinned `policy.json` invariants).
 - Sandbox, filesystem, or network egress escapes in tool execution.
 - Remote code execution or memory corruption in the inference server or GGUF/model loader.
