@@ -3,8 +3,8 @@
 package procguard
 
 import (
-	"fmt"
 	"firstfoundation.si/trantor/internal/processalive"
+	"fmt"
 	"sort"
 	"strings"
 	"syscall"

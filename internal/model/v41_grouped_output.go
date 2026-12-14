@@ -3,9 +3,9 @@ package model
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
 	"firstfoundation.si/trantor/internal/mathx"
+	"fmt"
 )
 
 type v41GroupedOutputFunc func(layer int, o []float32, heads, headDim, groups, rank, dim int) ([]float32, v41DenseProjectionOutcome, error)

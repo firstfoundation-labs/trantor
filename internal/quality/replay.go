@@ -2,8 +2,8 @@ package quality
 
 import (
 	"encoding/json"
-	"fmt"
 	"firstfoundation.si/trantor/internal/strictjson"
+	"fmt"
 	"strings"
 )
 

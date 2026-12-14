@@ -38,7 +38,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 # this image is published as an `oci` package in server.json, the registry verifies the
 # publisher by matching this label to the server name in the io.github.* namespace it
 # already authenticated via GitHub. See docs/trantor/mcp-registry.md.
-LABEL io.modelcontextprotocol.server.name="io.github.anthony-chaudhary/trantor"
+LABEL io.modelcontextprotocol.server.name="io.github.firstfoundation-labs/trantor"
 COPY --from=build /out/trantor /usr/local/bin/trantor
 # Notice files ship inside the image so redistributors can satisfy the
 # license notice terms (#14447).

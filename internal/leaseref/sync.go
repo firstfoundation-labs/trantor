@@ -40,8 +40,8 @@ package leaseref
 
 import (
 	"context"
-	"fmt"
 	"firstfoundation.si/trantor/internal/sessionref"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"

@@ -2,10 +2,10 @@
 // proves trantor's ABI is importable by an OUT-OF-TREE driver via pkg/abi. The
 // replace directive points trantor at this checkout so the example builds against
 // the local source; a real consumer would `require` a tagged version instead.
-module github.com/anthony-chaudhary/trantor/examples/extdriver
+module firstfoundation.si/trantor/examples/extdriver
 
 go 1.26.0
 
-require github.com/anthony-chaudhary/trantor v0.0.0
+require firstfoundation.si/trantor v0.0.0
 
-replace github.com/anthony-chaudhary/trantor => ../..
+replace firstfoundation.si/trantor => ../..

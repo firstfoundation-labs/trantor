@@ -3,8 +3,8 @@ package supervisionpolicy
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"firstfoundation.si/trantor/internal/flock"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"

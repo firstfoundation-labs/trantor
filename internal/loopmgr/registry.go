@@ -3,9 +3,9 @@ package loopmgr
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"firstfoundation.si/trantor/internal/bgloop"
 	"firstfoundation.si/trantor/internal/parentdir"
+	"fmt"
 	"os"
 	"sort"
 	"strings"

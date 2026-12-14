@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release preparation.
 
+## [v0.1.2] - 2026-12-14
+
+### Fixed
+- Updated `deploy/install.sh`, `deploy/Dockerfile`, `deploy/Dockerfile.cuda`, and `go.mod` comments to point exclusively at `firstfoundation-labs/trantor` and `firstfoundation-labs/tap`.
+- Replaced the legacy Homebrew formula with `deploy/formula/trantor.rb` targeting `firstfoundation-labs/trantor` `v0.1.2`.
+- Documented that `release` and `nightly` are airlock-only published branches.
+
 ## [v0.1.1] - 2026-12-14
 
 ### Fixed

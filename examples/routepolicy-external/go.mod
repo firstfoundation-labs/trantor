@@ -6,6 +6,6 @@ module example.com/routepolicy-external
 
 go 1.26.0
 
-require github.com/anthony-chaudhary/trantor v0.0.0
+require firstfoundation.si/trantor v0.0.0
 
-replace github.com/anthony-chaudhary/trantor => ../..
+replace firstfoundation.si/trantor => ../..

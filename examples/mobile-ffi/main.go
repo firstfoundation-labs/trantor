@@ -2,8 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"firstfoundation.si/trantor/internal/demoassert"
+	"fmt"
 	"os"
 
 	"firstfoundation.si/trantor/pkg/abi"

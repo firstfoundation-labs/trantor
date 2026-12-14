@@ -2,8 +2,8 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
+	"fmt"
 )
 
 type v41EngramProjectionFunc func(layer int, row []float32, out, in int) ([]float32, v41DenseProjectionOutcome, error)

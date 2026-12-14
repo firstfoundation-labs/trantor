@@ -5,8 +5,8 @@ package sessionref
 
 import (
 	"context"
-	"fmt"
 	"firstfoundation.si/trantor/internal/refid"
+	"fmt"
 	"strings"
 	"time"
 )

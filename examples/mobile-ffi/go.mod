@@ -7,10 +7,10 @@
 //
 // The replace directive points trantor at this checkout so the example builds
 // against local source; a real consumer would `require` a tagged version.
-module github.com/anthony-chaudhary/trantor/examples/mobile-ffi
+module firstfoundation.si/trantor/examples/mobile-ffi
 
 go 1.26.0
 
-require github.com/anthony-chaudhary/trantor v0.0.0
+require firstfoundation.si/trantor v0.0.0
 
-replace github.com/anthony-chaudhary/trantor => ../..
+replace firstfoundation.si/trantor => ../..

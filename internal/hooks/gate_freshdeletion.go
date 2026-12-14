@@ -2,8 +2,8 @@ package hooks
 
 import (
 	"context"
-	"fmt"
 	"firstfoundation.si/trantor/internal/stringlist"
+	"fmt"
 	"path"
 	"strconv"
 	"strings"

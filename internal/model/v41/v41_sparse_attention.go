@@ -24,8 +24,8 @@ package v41
 
 import (
 	"errors"
-	"fmt"
 	model "firstfoundation.si/trantor/internal/model"
+	"fmt"
 	"math"
 )
 

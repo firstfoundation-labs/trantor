@@ -51,9 +51,9 @@ void fvk_batch_hazards_reset(void);
 import "C"
 
 import (
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute/strix"
 	"firstfoundation.si/trantor/internal/computetrace"
+	"fmt"
 	"log"
 	"math"
 	"os"

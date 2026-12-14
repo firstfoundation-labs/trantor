@@ -2,8 +2,8 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
+	"fmt"
 )
 
 // Ordinary callback replacement removes authority to combine device operations.

@@ -3,7 +3,7 @@
 // OpenAI-compatible engine.
 //
 // The module is the repository root, so it installs directly:
-//   go install github.com/anthony-chaudhary/trantor/cmd/trantor@latest
+//   go install firstfoundation.si/trantor/cmd/trantor@latest
 // The entire external dependency set is four pinned golang.org/x
 // extended-standard-library modules — x/image, x/sys, x/term, and x/text —
 // pinned by an 8-line go.sum.

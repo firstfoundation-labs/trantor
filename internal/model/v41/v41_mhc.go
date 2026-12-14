@@ -22,8 +22,8 @@ package v41
 // SOFTWARE.
 
 import (
-	"fmt"
 	model "firstfoundation.si/trantor/internal/model"
+	"fmt"
 	"math"
 )
 

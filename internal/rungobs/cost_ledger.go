@@ -30,8 +30,8 @@ package rungobs
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"firstfoundation.si/trantor/internal/stringset"
+	"fmt"
 	"sort"
 	"strings"
 )

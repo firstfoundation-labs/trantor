@@ -12,6 +12,10 @@ Every commit must include a Developer Certificate of Origin (DCO) sign-off line 
 Signed-off-by: Your Name <you@example.com>
 ```
 
+## Release Branches (Airlock-Only)
+
+> **Warning:** The **`release`** and **`nightly`** branches of `firstfoundation-labs/trantor` are published exclusively via automated release airlock. Never push directly to `release` or `nightly`; open all pull requests against **`next`**.
+
 ## Before Opening a Large PR
 
 - **Open a GitHub Discussion first** before starting large features, architectural changes, or multi-package refactors. This saves your time and avoids surprise rejections.

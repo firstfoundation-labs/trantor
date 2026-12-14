@@ -17,8 +17,8 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"firstfoundation.si/trantor/internal/demoassert"
+	"fmt"
 	"os"
 
 	"firstfoundation.si/trantor/pkg/abi"

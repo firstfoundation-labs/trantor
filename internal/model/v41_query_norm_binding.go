@@ -1,8 +1,8 @@
 package model
 
 import (
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
+	"fmt"
 )
 
 type v41QueryNormBinding struct {

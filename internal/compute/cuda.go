@@ -44,8 +44,8 @@ extern void fcuda_qwen35_iq2_sequence_retirement_failed(int status);
 import "C"
 
 import (
-	"fmt"
 	"firstfoundation.si/trantor/internal/computetrace"
+	"fmt"
 	"math"
 	"os"
 	"sync"

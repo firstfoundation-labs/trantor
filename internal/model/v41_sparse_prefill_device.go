@@ -3,8 +3,8 @@ package model
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
+	"fmt"
 	"math"
 )
 

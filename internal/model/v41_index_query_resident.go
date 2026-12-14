@@ -1,8 +1,8 @@
 package model
 
 import (
-	"fmt"
 	"firstfoundation.si/trantor/internal/compute"
+	"fmt"
 )
 
 func (m *Model) v41IndexQueryProjection(layer int, input []float32, width, in int, project v41DenseProjectionFunc, b *v41ProjectionRouteBinding, ops *v41DeviceGatherOps) (result []float32, published bool, cause error) {

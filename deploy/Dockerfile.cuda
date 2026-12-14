@@ -122,7 +122,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # -runtime (not -base): carries cudart/cublas so the binary's dynamic links resolve;
 # the NVIDIA Container Toolkit injects libcuda.so + the driver at `docker run --gpus`.
 FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04
-LABEL io.modelcontextprotocol.server.name="io.github.anthony-chaudhary/trantor"
+LABEL io.modelcontextprotocol.server.name="io.github.firstfoundation-labs/trantor"
 RUN groupadd -r trantor && useradd -r -g trantor -d /nonexistent -s /usr/sbin/nologin trantor
 COPY --from=build /out/trantor /usr/local/bin/trantor
 # Notice files ship inside the image so redistributors can satisfy the

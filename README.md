@@ -41,7 +41,7 @@ curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/downl
 | **Nightly (`nightly`, optional)** | Daily rolling snapshot (`release + 1` commit) when tests pass | Download from [GitHub Releases (`nightly`)](https://github.com/firstfoundation-labs/trantor/releases/tag/nightly) or `GOPROXY=direct go install firstfoundation.si/trantor/cmd/trantor@nightly` |
 | **Canary (`:canary`, optional)** | Airlocked container image for automated test fleets (no Git noise) | `docker pull ghcr.io/firstfoundation-labs/trantor:canary` |
 
-External pull requests integrate on **`next`** (PRs opened against `release` or `nightly` are retargeted automatically). See `CONTRIBUTING.md`.
+> **Airlock-only branches:** `release` and `nightly` are published exclusively via automated release airlock (never direct-push). External pull requests integrate on **`next`** (PRs opened against `release` or `nightly` are retargeted automatically). See `CONTRIBUTING.md`.
 
 ## Where Trantor wins
 

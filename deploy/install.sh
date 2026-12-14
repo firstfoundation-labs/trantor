@@ -33,7 +33,7 @@
 #   TRANTOR_SRC_DIR       source checkout for --variant cuda (default: ~/.cache/trantor/src)
 #   TRANTOR_REF           git ref for --variant cuda (default: v$TRANTOR_VERSION, else main)
 #   PUBLISH_REPO      owner/repo every published URL derives from — clone,
-#                     install, and releases (default: anthony-chaudhary/trantor;
+#                     install, and releases (default: firstfoundation-labs/trantor;
 #                     TRANTOR_REPO is a back-compat alias)
 set -eu
 
@@ -55,7 +55,7 @@ case "$VARIANT" in
 esac
 
 # Single source of truth for every published URL (clone, install, releases).
-PUBLISH_REPO="${PUBLISH_REPO:-${TRANTOR_REPO:-anthony-chaudhary/trantor}}"
+PUBLISH_REPO="${PUBLISH_REPO:-${TRANTOR_REPO:-firstfoundation-labs/trantor}}"
 REPO="$PUBLISH_REPO"
 API="https://api.github.com/repos/${REPO}"
 DL="https://github.com/${REPO}/releases/download"
@@ -250,9 +250,9 @@ fi
 # On macOS, prefer Homebrew when available unless an explicit install dir, version pin,
 # or direct binary download is requested.
 if [ "$VARIANT" = "cpu" ] && [ "$GOOS" = "darwin" ] && have brew && [ -z "${TRANTOR_INSTALL_DIR:-}" ] && [ -z "${TRANTOR_VERSION:-}" ] && [ "${TRANTOR_PREFER_DIRECT:-0}" != "1" ]; then
-  if brew tap-info anthony-chaudhary/tap >/dev/null 2>&1; then
+  if brew tap-info firstfoundation-labs/tap >/dev/null 2>&1; then
     printf 'install.sh: macOS detected with Homebrew available — attempting install via Homebrew\n' >&2
-    if brew install anthony-chaudhary/tap/trantor 2>/dev/null || brew install trantor 2>/dev/null; then
+    if brew install firstfoundation-labs/tap/trantor 2>/dev/null || brew install trantor 2>/dev/null; then
       printf 'install.sh: Homebrew install OK\n' >&2
       exit 0
     fi
