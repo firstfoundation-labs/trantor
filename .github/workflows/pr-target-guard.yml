@@ -1,0 +1,35 @@
+name: Retarget External PRs to next
+
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+    branches:
+      - release
+      - nightly
+
+permissions:
+  pull-requests: write
+
+jobs:
+  retarget-to-next:
+    if: github.actor != 'trantor-release-airlock[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retarget PR base branch onto next
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ORIG_BASE: ${{ github.event.pull_request.base.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          if ! gh api "repos/${REPO}/branches/next" >/dev/null 2>&1; then
+            echo "::error::Target branch 'next' does not exist in ${REPO}; skipping retarget."
+            exit 1
+          fi
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" -X PATCH -f base="next"
+          MARKER="<!-- trantor-retarget-to-next -->"
+          if ! gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq '.[].body' | grep -Fq "${MARKER}"; then
+            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body \
+              "${MARKER}
+Thanks for contributing to Trantor! Because \`${ORIG_BASE}\` is an automated release channel (\`release\` holds milestone tags and \`nightly\` is a rolling daily snapshot), we retargeted this pull request to \`next\` (our human integration branch)."
+          fi

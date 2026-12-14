@@ -1,0 +1,17 @@
+// pdl_chain.cuh - structure-only declaration of a PDL-chained CUDA graph.
+//
+// step expressed as a chain of kernels (81 for Llama-3.2-1B: 5 per layer x 16 layers + 1) where
+// each edge uses programmatic dependent launch, so a successor's prologue may overlap its
+// predecessor but its body waits on griddepcontrol.wait. No upstream code is copied.
+//
+// SKELETON ONLY: constants. No hardware run, no tuning, no speed claim; included only under
+// TRANTOR_CUDA_PDL_CHAIN. The Go oracle in pdl_chain_test.go reads these #defines.
+#ifndef TRANTOR_PDL_CHAIN_CUH
+#define TRANTOR_PDL_CHAIN_CUH
+
+#define TRANTOR_PDL_KERNELS_PER_LAYER 5
+#define TRANTOR_PDL_TAIL_KERNELS 1
+#define TRANTOR_PDL_EDGE_FULL 0  // successor launches after predecessor completes
+#define TRANTOR_PDL_EDGE_PDL 1   // successor prologue overlaps; body waits on dependency sync
+
+#endif  // TRANTOR_PDL_CHAIN_CUH

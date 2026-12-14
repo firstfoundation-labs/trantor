@@ -1,0 +1,176 @@
+package model
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+)
+
+type compressedHeadGroup struct {
+	Targets []string `json:"targets"`
+	Format  string   `json:"format"`
+	Weights struct {
+		Bits           int             `json:"num_bits"`
+		Type           string          `json:"type"`
+		Strategy       string          `json:"strategy"`
+		Symmetric      *bool           `json:"symmetric"`
+		Dynamic        *bool           `json:"dynamic"`
+		GroupSize      json.RawMessage `json:"group_size"`
+		BlockStructure json.RawMessage `json:"block_structure"`
+		ActOrder       json.RawMessage `json:"actorder"`
+	} `json:"weights"`
+	Input  json.RawMessage `json:"input_activations"`
+	Output json.RawMessage `json:"output_activations"`
+}
+
+func compressedHeadMetadataPresent(b json.RawMessage) bool {
+	return len(b) != 0 && !bytes.Equal(bytes.TrimSpace(b), []byte("null"))
+}
+
+func compressedHeadTargetMatches(target string) (bool, error) {
+	const layer = "lm_head"
+	if strings.HasPrefix(target, "re:") {
+		r, err := regexp.Compile("^(?:" + strings.TrimPrefix(target, "re:") + ")")
+		if err != nil {
+			return false, fmt.Errorf("safetensors: invalid compressed-tensors target %q: %w", target, err)
+		}
+		return r.MatchString(layer), nil
+	}
+	return target == layer || strings.HasSuffix(layer, "."+target), nil
+}
+
+func compressedTensorsLMHeadEnabled(cfg Config) (bool, error) {
+	if !compressedHeadMetadataPresent(cfg.QuantizationConfig) {
+		return false, nil
+	}
+	var method struct {
+		Method string `json:"quant_method"`
+	}
+	if err := unmarshalUniqueJSON(cfg.QuantizationConfig, &method); err != nil {
+		return false, fmt.Errorf("safetensors: quantization_config: %w", err)
+	}
+	if method.Method != "compressed-tensors" {
+		return false, nil
+	}
+	var q struct {
+		Method string                         `json:"quant_method"`
+		Format string                         `json:"format"`
+		Status string                         `json:"quantization_status"`
+		Ignore []string                       `json:"ignore"`
+		Groups map[string]compressedHeadGroup `json:"config_groups"`
+		KV     json.RawMessage                `json:"kv_cache_scheme"`
+	}
+	if err := json.Unmarshal(cfg.QuantizationConfig, &q); err != nil {
+		return false, fmt.Errorf("safetensors: quantization_config: %w", err)
+	}
+	if q.Method != "compressed-tensors" {
+		return false, nil
+	}
+	for _, target := range q.Ignore {
+		match, err := compressedHeadTargetMatches(target)
+		if err != nil {
+			return false, err
+		}
+		if match {
+			return false, nil
+		}
+	}
+	var selected *compressedHeadGroup
+	for _, group := range q.Groups {
+		matches := false
+		for _, target := range group.Targets {
+			match, err := compressedHeadTargetMatches(target)
+			if err != nil {
+				return false, err
+			}
+			matches = matches || match
+		}
+		if !matches {
+			continue
+		}
+		if selected != nil {
+			return false, fmt.Errorf("safetensors: ambiguous compressed-tensors lm_head groups")
+		}
+		selected = &group
+	}
+	if selected == nil {
+		return false, nil
+	}
+	w := selected.Weights
+	if cfg.TieWordEmbeddings || q.Format != "float-quantized" ||
+		(selected.Format != "" && selected.Format != q.Format) ||
+		(q.Status != "" && q.Status != "compressed") ||
+		w.Bits != 8 || w.Type != "float" || w.Strategy != "tensor" ||
+		w.Symmetric == nil || !*w.Symmetric || w.Dynamic == nil || *w.Dynamic ||
+		compressedHeadMetadataPresent(w.GroupSize) || compressedHeadMetadataPresent(w.BlockStructure) ||
+		compressedHeadMetadataPresent(w.ActOrder) || compressedHeadMetadataPresent(selected.Input) ||
+		compressedHeadMetadataPresent(selected.Output) || compressedHeadMetadataPresent(q.KV) {
+		return false, fmt.Errorf("safetensors: unsupported compressed-tensors lm_head; want untied, static symmetric tensor-scaled FP8 weights only")
+	}
+	return true, nil
+}
+
+func quantizeCompressedTensorsLMHead(hdr map[string]json.RawMessage, tensorBytes func(stEntry) ([]byte, error), m *Model) error {
+	const name, scaleName = "lm_head.weight", "lm_head.weight_scale"
+	var weightEntry, scaleEntry stEntry
+	if err := json.Unmarshal(hdr[name], &weightEntry); err != nil {
+		return fmt.Errorf("safetensors: entry %s: %w", name, err)
+	}
+	if _, ok := hdr[scaleName]; !ok {
+		return fmt.Errorf("safetensors: compressed-tensors %s requires same-shard %s", name, scaleName)
+	}
+	if err := json.Unmarshal(hdr[scaleName], &scaleEntry); err != nil {
+		return fmt.Errorf("safetensors: entry %s: %w", scaleName, err)
+	}
+	out, in := m.Cfg.VocabSize, m.Cfg.HiddenSize
+	elems, ok := checkedShapeProduct(out, in)
+	if !ok || out <= 0 || in <= 0 || in%qBlk != 0 ||
+		weightEntry.Dtype != "F8_E4M3" || len(weightEntry.Shape) != 2 ||
+		weightEntry.Shape[0] != out || weightEntry.Shape[1] != in {
+		return fmt.Errorf("safetensors: compressed-tensors %s must be F8_E4M3 [%d,%d] with Q8-aligned hidden size", name, out, in)
+	}
+	if scaleEntry.Dtype != "F32" || len(scaleEntry.Shape) != 1 || scaleEntry.Shape[0] != 1 {
+		return fmt.Errorf("safetensors: compressed-tensors %s must be F32 [1]", scaleName)
+	}
+	weight, err := tensorBytes(weightEntry)
+	if err != nil {
+		return fmt.Errorf("safetensors: tensor %s: %w", name, err)
+	}
+	scales, err := tensorBytes(scaleEntry)
+	if err != nil {
+		return fmt.Errorf("safetensors: tensor %s: %w", scaleName, err)
+	}
+	if len(weight) != elems || len(scales) != 4 {
+		return fmt.Errorf("safetensors: compressed-tensors head payload does not match declared shape")
+	}
+	scale := math.Float32frombits(binary.LittleEndian.Uint32(scales))
+	if scale <= 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
+		return fmt.Errorf("safetensors: compressed-tensors head scale must be finite and positive")
+	}
+	for _, code := range weight {
+		v := fp8E4M3Lookup(code) * scale
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return fmt.Errorf("safetensors: compressed-tensors head has nonfinite scaled weight")
+		}
+	}
+	qt := newQ8Tensor(out, in, in/qBlk)
+	parFor(out, currentWorkerCount(), func(lo, hi int) {
+		var block [qBlk]float32
+		for o := lo; o < hi; o++ {
+			for b := 0; b < qt.nblk; b++ {
+				base := o*in + b*qBlk
+				for i := range block {
+					block[i] = fp8E4M3Lookup(weight[base+i]) * scale
+				}
+				quantizeRowQ8scalar(block[:], qt.q[base:base+qBlk], qt.d[o*qt.nblk+b:o*qt.nblk+b+1], 1)
+			}
+		}
+	})
+	q8PrepareAccelWeight(qt)
+	m.q8w[name] = qt
+	return nil
+}

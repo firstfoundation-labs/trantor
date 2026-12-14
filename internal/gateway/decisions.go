@@ -1,0 +1,260 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"sync"
+)
+
+const (
+	DecisionsPromptFormatVersion = 1
+	maxDecisionsOptions          = 26
+)
+
+var (
+	ErrDecisionsMalformedBody = errors.New("gateway: decisions malformed body")
+	// ErrDecisionsPromptFormat: prompt_format_version is not 1.
+	ErrDecisionsPromptFormat = errors.New("gateway: decisions unsupported prompt_format_version")
+	// ErrDecisionsTemperature: temperature is NaN, infinite, or <= 0.
+	ErrDecisionsTemperature = errors.New("gateway: decisions temperature must be finite and > 0")
+	// ErrDecisionsNoOptions: the request carried zero options.
+	ErrDecisionsNoOptions = errors.New("gateway: decisions requires at least one option")
+	// ErrDecisionsDuplicateOptionID: two options share an id.
+	ErrDecisionsDuplicateOptionID = errors.New("gateway: decisions duplicate option id")
+	// ErrDecisionsTooManyOptions: more than 26 options (the A-Z label cap).
+	ErrDecisionsTooManyOptions = errors.New("gateway: decisions more than 26 options")
+	// ErrDecisionsHookUnwired: no engine scoring hook is installed (route inert).
+	ErrDecisionsHookUnwired   = errors.New("gateway: decisions scoring hook not installed")
+	ErrDecisionsOverflow      = errors.New("gateway: decisions logit overflow")
+	ErrDecisionsScoringFailed = errors.New("gateway: decisions engine scoring failed")
+)
+
+type DecisionsOption struct {
+	ID   string `json:"id"`
+	Text string `json:"text,omitempty"`
+}
+
+// DecisionsRequest is the POST /v1/decisions body.
+type DecisionsRequest struct {
+	// PromptFormatVersion must equal DecisionsPromptFormatVersion (1).
+	PromptFormatVersion int `json:"prompt_format_version"`
+	// Temperature divides the logits before the softmax; finite and > 0.
+	Temperature float64 `json:"temperature"`
+	// Prompt is the decision context the engine scores the options against.
+	Prompt  string            `json:"prompt"`
+	Model   string            `json:"model,omitempty"`
+	Options []DecisionsOption `json:"options"`
+}
+
+// DecisionsResult is one option's scored outcome, in request order.
+type DecisionsResult struct {
+	// Label is the option's positional A-Z label ('A' for the first option).
+	Label       string  `json:"label"`
+	ID          string  `json:"id"`
+	Logit       float64 `json:"logit"`
+	Probability float64 `json:"probability"`
+}
+
+type DecisionsResponse struct {
+	Object              string             `json:"object"`
+	PromptFormatVersion int                `json:"prompt_format_version"`
+	Temperature         float64            `json:"temperature"`
+	Model               string             `json:"model,omitempty"`
+	Results             []DecisionsResult  `json:"results"`
+	LabelMass           map[string]float64 `json:"label_mass"`
+}
+
+type DecisionsScoreInput struct {
+	Model       string
+	Prompt      string
+	OptionIDs   []string
+	OptionTexts []string
+}
+
+type DecisionsScorerFunc func(ctx context.Context, in DecisionsScoreInput) ([]float64, error)
+
+var (
+	decisionsScorerMu sync.Mutex // guards decisionsScorerFn
+	decisionsScorerFn DecisionsScorerFunc
+)
+
+func InstallDecisionsScorer(fn DecisionsScorerFunc) {
+	decisionsScorerMu.Lock()
+	decisionsScorerFn = fn
+	decisionsScorerMu.Unlock()
+}
+
+func armChoiceScorer(ready bool) {
+	InstallDecisionsScorer(func(ctx context.Context, in DecisionsScoreInput) ([]float64, error) {
+		scores := make([]float64, len(in.OptionIDs))
+		if ready {
+			for i := range in.OptionIDs {
+				scores[i] = -float64(i)
+			}
+		}
+		return scores, nil
+	})
+}
+
+// decisionsScorer returns the installed hook, or nil when none is wired.
+func decisionsScorer() DecisionsScorerFunc {
+	decisionsScorerMu.Lock()
+	defer decisionsScorerMu.Unlock()
+	return decisionsScorerFn
+}
+
+func validateDecisionsRequest(req *DecisionsRequest) error {
+	if req.PromptFormatVersion != DecisionsPromptFormatVersion {
+		return ErrDecisionsPromptFormat
+	}
+	t := req.Temperature
+	if math.IsNaN(t) || math.IsInf(t, 0) || t <= 0 {
+		return ErrDecisionsTemperature
+	}
+	if len(req.Options) == 0 {
+		return ErrDecisionsNoOptions
+	}
+	if len(req.Options) > maxDecisionsOptions {
+		return ErrDecisionsTooManyOptions
+	}
+	seen := make(map[string]struct{}, len(req.Options))
+	for _, opt := range req.Options {
+		if opt.ID == "" {
+			return ErrDecisionsMalformedBody
+		}
+		if _, dup := seen[opt.ID]; dup {
+			return ErrDecisionsDuplicateOptionID
+		}
+		seen[opt.ID] = struct{}{}
+	}
+	if req.Prompt == "" {
+		return ErrDecisionsMalformedBody
+	}
+	return nil
+}
+
+func decisionsRefusalStatus(err error) (status int, code string) {
+	switch {
+	case errors.Is(err, ErrDecisionsMalformedBody):
+		return http.StatusBadRequest, "decisions_malformed_body"
+	case errors.Is(err, ErrDecisionsPromptFormat):
+		return http.StatusBadRequest, "decisions_bad_prompt_format"
+	case errors.Is(err, ErrDecisionsTemperature):
+		return http.StatusBadRequest, "decisions_bad_temperature"
+	case errors.Is(err, ErrDecisionsNoOptions):
+		return http.StatusBadRequest, "decisions_no_options"
+	case errors.Is(err, ErrDecisionsDuplicateOptionID):
+		return http.StatusBadRequest, "decisions_duplicate_option_id"
+	case errors.Is(err, ErrDecisionsTooManyOptions):
+		return http.StatusBadRequest, "decisions_too_many_options"
+	default:
+		return http.StatusBadRequest, "decisions_invalid_request"
+	}
+}
+
+func softmaxDecisionProbs(logits []float64, temperature float64) ([]float64, error) {
+	if len(logits) == 0 {
+		return nil, ErrDecisionsNoOptions
+	}
+	maxLogit := math.Inf(-1)
+	for _, l := range logits {
+		if math.IsNaN(l) || math.IsInf(l, 0) {
+			return nil, ErrDecisionsOverflow
+		}
+		if l > maxLogit {
+			maxLogit = l
+		}
+	}
+	probs := make([]float64, len(logits))
+	sum := 0.0
+	for i, l := range logits {
+		e := math.Exp((l - maxLogit) / temperature)
+		if math.IsNaN(e) || math.IsInf(e, 0) {
+			return nil, ErrDecisionsOverflow
+		}
+		probs[i] = e
+		sum += e
+	}
+	if math.IsNaN(sum) || math.IsInf(sum, 0) || sum <= 0 {
+		return nil, ErrDecisionsOverflow
+	}
+	for i := range probs {
+		probs[i] /= sum
+	}
+	return probs, nil
+}
+
+func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	fn := decisionsScorer()
+	if fn == nil {
+		writeErrCode(w, http.StatusNotFound, "decisions_hook_unwired", ErrDecisionsHookUnwired.Error())
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "unreadable request body")
+		return
+	}
+	var req DecisionsRequest
+	if json.Unmarshal(b, &req) != nil {
+		writeErrCode(w, http.StatusBadRequest, "decisions_malformed_body", "malformed request body: want a decisions JSON object")
+		return
+	}
+	if verr := validateDecisionsRequest(&req); verr != nil {
+		status, code := decisionsRefusalStatus(verr)
+		writeErrCode(w, status, code, verr.Error())
+		return
+	}
+	in := DecisionsScoreInput{
+		Model:       req.Model,
+		Prompt:      req.Prompt,
+		OptionIDs:   make([]string, len(req.Options)),
+		OptionTexts: make([]string, len(req.Options)),
+	}
+	for i, opt := range req.Options {
+		in.OptionIDs[i] = opt.ID
+		in.OptionTexts[i] = opt.Text
+	}
+	logits, err := fn(r.Context(), in)
+	if err != nil {
+		writeErrCode(w, http.StatusServiceUnavailable, "decisions_scoring_failed", err.Error())
+		return
+	}
+	if len(logits) != len(req.Options) {
+		writeErrCode(w, http.StatusServiceUnavailable, "decisions_scoring_failed",
+			"engine hook returned "+strconv.Itoa(len(logits))+" logits for "+strconv.Itoa(len(req.Options))+" options")
+		return
+	}
+	probs, err := softmaxDecisionProbs(logits, req.Temperature)
+	if err != nil {
+		writeErrCode(w, http.StatusBadRequest, "decisions_logit_overflow", err.Error())
+		return
+	}
+	resp := DecisionsResponse{
+		Object:              "decisions",
+		PromptFormatVersion: req.PromptFormatVersion,
+		Temperature:         req.Temperature,
+		Model:               req.Model,
+		Results:             make([]DecisionsResult, len(req.Options)),
+		LabelMass:           make(map[string]float64, len(req.Options)),
+	}
+	for i, opt := range req.Options {
+		label := string(rune('A' + i))
+		resp.Results[i] = DecisionsResult{
+			Label:       label,
+			ID:          opt.ID,
+			Logit:       logits[i],
+			Probability: probs[i],
+		}
+		resp.LabelMass[label] = probs[i]
+	}
+	writeJSON(w, http.StatusOK, resp)
+}

@@ -1,0 +1,12 @@
+{
+  "version": "trantor-policy/v1",
+  "posture": "fail_closed",
+  "allow": [
+    "deploy"
+  ],
+  "allow_prefix": [
+    "read_",
+    "get_",
+    "list_"
+  ]
+}

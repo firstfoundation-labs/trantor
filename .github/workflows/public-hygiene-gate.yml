@@ -1,0 +1,99 @@
+name: Public CI & Hygiene Gate
+
+on:
+  pull_request:
+    branches: [next, release, nightly]
+  push:
+    branches: [next, release, nightly]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce max 5 root Markdown files
+        run: |
+          count=$(find . -maxdepth 1 -type f -iname '*.md' | wc -l | tr -d ' ')
+          if [ "$count" -gt 5 ]; then
+            echo "::error::Root Markdown count is $count (max 5: README, LICENSE, SECURITY, CONTRIBUTING, CHANGELOG)."
+            find . -maxdepth 1 -type f -iname '*.md'
+            exit 1
+          fi
+
+      - name: Block unexpected top-level dot-directories and raw /main/ URLs
+        run: |
+          bad_dots=$(find . -maxdepth 1 -mindepth 1 -type d -name '.*' ! -name '.git' ! -name '.github')
+          if [ -n "$bad_dots" ]; then
+            echo "::error::Unexpected top-level dot-directory found in public tree:"
+            echo "$bad_dots"
+            exit 1
+          fi
+          for path in .agents .claude .claude-plugin .codex .continue .dos .junie .aider.conf.yml .[f]ak .trantor .worktreeinclude dos.toml AGENTS.md CLAUDE.md GEMINI.md CLA[.]md LICENSING.md TRADEMARK.md llms.txt llms-full.txt llms-config.txt llms-terms.txt llms-updates.txt rust; do
+            if [ -e "$path" ]; then
+              echo "::error::Forbidden internal artifact '$path' found in public tree."
+              exit 1
+            fi
+          done
+          nested_dots=$(find . -path ./.git -prune -o -type d \( -name '.[f]ak' -o -name .dos -o -name .claude -o -name .agents -o -name .codex -o -name .continue -o -name .junie -o -name .trantor \) -print)
+          if [ -n "$nested_dots" ]; then
+            echo "::error::Forbidden nested internal dot-directory found in public tree:"
+            echo "$nested_dots"
+            exit 1
+          fi
+          if [ -d cmd ]; then
+            for entry in cmd/*; do
+              [ -e "$entry" ] || continue
+              base=$(basename "$entry")
+              if [ "$base" != "trantor" ] && [ "$base" != "trantor-engine" ]; then
+                echo "::error::Forbidden cmd/ entry '$entry' found in public tree (only cmd/trantor and cmd/trantor-engine allowed)."
+                exit 1
+              fi
+            done
+          fi
+          if grep -RIniE --exclude-dir=.git 'raw\.githubusercontent\.com/firstfoundation-labs/trantor/main/' .; then
+            echo "::error::Found branch-coupled '/main/' raw URL. Use releases/latest/download/ or explicit tags."
+            exit 1
+          fi
+          if grep -RIniE --exclude-dir=.git 'raw\.githubusercontent\.com/anthony-chaudhary/[f]ak/main/' .; then
+            echo "::error::Found branch-coupled '/main/' raw URL. Use releases/latest/download/ or explicit tags."
+            exit 1
+          fi
+
+      - name: Verify DCO Signed-off-by on pull request commits
+        if: github.event_name == 'pull_request'
+        run: |
+          git log --format='%H %B' "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" | grep -q '^Signed-off-by: ' || {
+            echo "::error::Pull request commits must include a DCO Signed-off-by trailer (git commit -s)."
+            exit 1
+          }
+
+      - name: Block legacy internal identifiers and loop jargon
+        run: |
+          REGEX='(\b[f]ak\b|lib[f]ak|\.[f]ak/|[f]ak_adjudicate|[f]ak_syscall|[f]ak_admit|[f]ak_|[f]ak-policy|anthony-chaudhary/[f]ak|[f]ak-private|trantor-private|trantor-story|BoostRunPrivate|NetraPrivate|aegis3-[f]ak|guard-[h]op rsi|RSI loop|five-[r]ing ladder|super[l]oop|super-[l]oop|dos [c]ommit-audit|keep-[b]it|Idea-scout|oss-[m]aintainer)'
+          if grep -RIniE --exclude-dir=.git --exclude='public-hygiene-gate.yml' "$REGEX" .; then
+            echo "::error::Legacy internal token or private loop terminology detected in public tree."
+            exit 1
+          fi
+
+      - name: Setup Go & run tests
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - run: go vet ./...
+      - run: go test -short ./...

@@ -1,0 +1,376 @@
+package model
+
+import (
+	"container/list"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// DefaultGDNPrefixCacheCapacity matches the 4-session capacity from carloslfu/slotstream.
+const DefaultGDNPrefixCacheCapacity = 4
+
+var (
+	ErrBackwardRewind = errors.New("gdn prefix cache: backward rewind refused by extend-only invariant")
+
+	// ErrPrefixDivergence is returned when Put attempts to update state for a divergent token prefix.
+	ErrPrefixDivergence = errors.New("gdn prefix cache: prefix divergence refused by extend-only invariant")
+
+	// ErrEmptySessionID is returned when sessionID is empty.
+	ErrEmptySessionID = errors.New("gdn prefix cache: session ID cannot be empty")
+
+	// ErrEmptyTokens is returned when tokenIDs is empty.
+	ErrEmptyTokens = errors.New("gdn prefix cache: token prefix cannot be empty")
+)
+
+type LinearLayerState struct {
+	Layer     int       `json:"layer"`
+	Conv      []float32 `json:"conv,omitempty"`
+	Recurrent []float32 `json:"recurrent,omitempty"`
+}
+
+type GDNLayerState = LinearLayerState
+
+func (l LinearLayerState) Clone() LinearLayerState {
+	var conv, rec []float32
+	if len(l.Conv) > 0 {
+		conv = append([]float32(nil), l.Conv...)
+	}
+	if len(l.Recurrent) > 0 {
+		rec = append([]float32(nil), l.Recurrent...)
+	}
+	return LinearLayerState{
+		Layer:     l.Layer,
+		Conv:      conv,
+		Recurrent: rec,
+	}
+}
+
+type LinearStateSnapshot struct {
+	SessionID string             `json:"session_id,omitempty"`
+	TokenIDs  []int              `json:"token_ids,omitempty"`
+	Layers    []LinearLayerState `json:"layers,omitempty"`
+}
+
+type StateSnapshot = LinearStateSnapshot
+
+// Clone returns an atomic, independent deep copy of the snapshot to prevent reference leaks.
+func (s StateSnapshot) Clone() StateSnapshot {
+	var tokenIDs []int
+	if len(s.TokenIDs) > 0 {
+		tokenIDs = append([]int(nil), s.TokenIDs...)
+	}
+	var layers []GDNLayerState
+	if len(s.Layers) > 0 {
+		layers = make([]GDNLayerState, len(s.Layers))
+		for i, l := range s.Layers {
+			layers[i] = l.Clone()
+		}
+	}
+	return StateSnapshot{
+		SessionID: s.SessionID,
+		TokenIDs:  tokenIDs,
+		Layers:    layers,
+	}
+}
+
+// Layer returns the state for the given layer index if present.
+func (s StateSnapshot) Layer(layer int) (GDNLayerState, bool) {
+	for _, l := range s.Layers {
+		if l.Layer == layer {
+			return l, true
+		}
+	}
+	return GDNLayerState{}, false
+}
+
+// LayerCount returns the number of captured layers.
+func (s StateSnapshot) LayerCount() int {
+	return len(s.Layers)
+}
+
+// TotalBytes returns the total memory footprint in bytes across all layers and token IDs.
+func (s StateSnapshot) TotalBytes() int64 {
+	var bytes int64
+	bytes += int64(len(s.TokenIDs) * 8)
+	for _, l := range s.Layers {
+		bytes += int64(len(l.Conv)*4 + len(l.Recurrent)*4)
+	}
+	return bytes
+}
+
+// FromQwen35GDNLayerSnapshots constructs a StateSnapshot from native Metal layer snapshots.
+func FromQwen35GDNLayerSnapshots(sessionID string, tokenIDs []int, snaps []qwen35GDNLayerSnapshot) StateSnapshot {
+	layers := make([]GDNLayerState, len(snaps))
+	for i, s := range snaps {
+		layers[i] = GDNLayerState{
+			Layer:     s.layer,
+			Conv:      append([]float32(nil), s.conv...),
+			Recurrent: append([]float32(nil), s.recurrent...),
+		}
+	}
+	var tok []int
+	if len(tokenIDs) > 0 {
+		tok = append([]int(nil), tokenIDs...)
+	}
+	return StateSnapshot{
+		SessionID: sessionID,
+		TokenIDs:  tok,
+		Layers:    layers,
+	}
+}
+
+// ToQwen35GDNLayerSnapshots converts StateSnapshot layers to native Metal layer snapshots.
+func (s StateSnapshot) ToQwen35GDNLayerSnapshots() []qwen35GDNLayerSnapshot {
+	out := make([]qwen35GDNLayerSnapshot, len(s.Layers))
+	for i, l := range s.Layers {
+		out[i] = qwen35GDNLayerSnapshot{
+			layer:     l.Layer,
+			conv:      append([]float32(nil), l.Conv...),
+			recurrent: append([]float32(nil), l.Recurrent...),
+		}
+	}
+	return out
+}
+
+type LinearStatePrefixCacheStats struct {
+	Hits      int64 `json:"hits"`
+	Misses    int64 `json:"misses"`
+	Puts      int64 `json:"puts"`
+	Evictions int64 `json:"evictions"`
+	Refusals  int64 `json:"refusals"`
+}
+
+type GDNPrefixCacheStats = LinearStatePrefixCacheStats
+
+type LinearStatePrefixCacheConfig struct {
+	ModelFamily string
+	Capacity    int
+}
+
+type gdnCacheEntry struct {
+	sessionID string
+	tokenIDs  []int
+	state     LinearStateSnapshot
+}
+
+type LinearStatePrefixCache struct {
+	mu          sync.RWMutex
+	modelFamily string
+	capacity    int
+	sessions    map[string]*list.Element
+	lru         *list.List
+	stats       LinearStatePrefixCacheStats
+}
+
+type GDNPrefixCache = LinearStatePrefixCache
+
+func NewLinearStatePrefixCache(cfg LinearStatePrefixCacheConfig) *LinearStatePrefixCache {
+	capacity := cfg.Capacity
+	if capacity <= 0 {
+		capacity = DefaultGDNPrefixCacheCapacity
+	}
+	family := cfg.ModelFamily
+	if family == "" {
+		family = "linear-state"
+	}
+	return &LinearStatePrefixCache{
+		modelFamily: family,
+		capacity:    capacity,
+		sessions:    make(map[string]*list.Element),
+		lru:         list.New(),
+	}
+}
+
+func NewGDNPrefixCache(capacity int) *GDNPrefixCache {
+	return NewLinearStatePrefixCache(LinearStatePrefixCacheConfig{
+		ModelFamily: "gdn",
+		Capacity:    capacity,
+	})
+}
+
+func (c *LinearStatePrefixCache) ModelFamily() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.modelFamily
+}
+
+// Capacity returns the maximum number of conversation sessions retained in the cache.
+func (c *GDNPrefixCache) Capacity() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.capacity
+}
+
+// Len returns the current number of cached conversation sessions.
+func (c *GDNPrefixCache) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.sessions)
+}
+
+// Stats returns a copy of cache telemetry.
+func (c *GDNPrefixCache) Stats() GDNPrefixCacheStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stats
+}
+
+// HeldTokens returns a copy of the held token sequence for sessionID if cached.
+func (c *GDNPrefixCache) HeldTokens(sessionID string) ([]int, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	elem, ok := c.sessions[sessionID]
+	if !ok {
+		return nil, false
+	}
+	entry := elem.Value.(*gdnCacheEntry)
+	return append([]int(nil), entry.tokenIDs...), true
+}
+
+// TotalBytes returns the total memory footprint in bytes across all cached sessions.
+func (c *GDNPrefixCache) TotalBytes() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	var total int64
+	for _, elem := range c.sessions {
+		total += elem.Value.(*gdnCacheEntry).state.TotalBytes()
+	}
+	return total
+}
+
+// Clear removes all sessions from the cache.
+func (c *GDNPrefixCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.sessions = make(map[string]*list.Element)
+	c.lru.Init()
+}
+
+func (c *GDNPrefixCache) Get(sessionID string, tokenIDs []int) (StateSnapshot, bool) {
+	if sessionID == "" || len(tokenIDs) == 0 {
+		c.mu.Lock()
+		c.stats.Misses++
+		c.mu.Unlock()
+		return StateSnapshot{}, false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	elem, ok := c.sessions[sessionID]
+	if !ok {
+		c.stats.Misses++
+		return StateSnapshot{}, false
+	}
+
+	entry := elem.Value.(*gdnCacheEntry)
+	held := entry.tokenIDs
+
+	// Prompt cannot be shorter than the irreversible linear recurrence fold.
+	if len(tokenIDs) < len(held) {
+		c.stats.Misses++
+		return StateSnapshot{}, false
+	}
+
+	// Strict prefix matching: prompt must match all held tokens exactly.
+	for i, tok := range held {
+		if tokenIDs[i] != tok {
+			c.stats.Misses++
+			return StateSnapshot{}, false
+		}
+	}
+
+	c.lru.MoveToFront(elem)
+	c.stats.Hits++
+	return entry.state.Clone(), true
+}
+
+func (c *GDNPrefixCache) Put(sessionID string, tokenIDs []int, state StateSnapshot) error {
+	if sessionID == "" {
+		c.mu.Lock()
+		c.stats.Refusals++
+		c.mu.Unlock()
+		return ErrEmptySessionID
+	}
+	if len(tokenIDs) == 0 {
+		c.mu.Lock()
+		c.stats.Refusals++
+		c.mu.Unlock()
+		return ErrEmptyTokens
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	clonedState := state.Clone()
+	clonedState.SessionID = sessionID
+	clonedState.TokenIDs = append([]int(nil), tokenIDs...)
+
+	if elem, ok := c.sessions[sessionID]; ok {
+		entry := elem.Value.(*gdnCacheEntry)
+		held := entry.tokenIDs
+
+		// Enforce extend-only: refuse backward rewinds on irreversible linear recurrence.
+		if len(tokenIDs) < len(held) {
+			c.stats.Refusals++
+			return fmt.Errorf("%w: cannot rewind session %q from %d tokens to %d tokens",
+				ErrBackwardRewind, sessionID, len(held), len(tokenIDs))
+		}
+
+		// Enforce extend-only: refuse prefix divergence on irreversible linear recurrence.
+		for i, tok := range held {
+			if tokenIDs[i] != tok {
+				c.stats.Refusals++
+				return fmt.Errorf("%w: token mismatch in session %q at position %d (held %d, got %d)",
+					ErrPrefixDivergence, sessionID, i, tok, tokenIDs[i])
+			}
+		}
+
+		// Valid extension or state update at current prefix length.
+		entry.tokenIDs = append([]int(nil), tokenIDs...)
+		entry.state = clonedState
+		c.lru.MoveToFront(elem)
+		c.stats.Puts++
+		return nil
+	}
+
+	// New session: enforce bounded capacity via LRU eviction.
+	if c.capacity > 0 && c.lru.Len() >= c.capacity {
+		oldest := c.lru.Back()
+		if oldest != nil {
+			oldEntry := oldest.Value.(*gdnCacheEntry)
+			delete(c.sessions, oldEntry.sessionID)
+			c.lru.Remove(oldest)
+			c.stats.Evictions++
+		}
+	}
+
+	newEntry := &gdnCacheEntry{
+		sessionID: sessionID,
+		tokenIDs:  append([]int(nil), tokenIDs...),
+		state:     clonedState,
+	}
+	elem := c.lru.PushFront(newEntry)
+	c.sessions[sessionID] = elem
+	c.stats.Puts++
+	return nil
+}
+
+func (c *GDNPrefixCache) Evict(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.sessions[sessionID]; ok {
+		delete(c.sessions, sessionID)
+		c.lru.Remove(elem)
+		c.stats.Evictions++
+	}
+}

@@ -1,0 +1,10 @@
+{
+  "version": "trantor-policy/v1",
+  "posture": "fail_closed",
+  "allow_prefix": ["read_", "get_", "list_", "search_"],
+  "mount_view": [
+    { "path": "src", "mode": "rw" },
+    { "path": "docs", "mode": "ro" },
+    { "path": "examples", "mode": "ro" }
+  ]
+}

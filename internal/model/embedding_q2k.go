@@ -1,0 +1,210 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"math"
+)
+
+var ErrPackedEmbeddingWholeTableRefused = errors.New("model: embedRows refused on packed embedding: whole-table expansion of packed store is not supported")
+
+type Q2KEmbedding struct {
+	raw    []byte
+	vocab  int
+	hidden int
+	format packedEmbeddingFormat
+	prism  *prismHadamardState
+}
+
+type packedEmbeddingFormat uint8
+
+const (
+	packedEmbeddingQ2K packedEmbeddingFormat = iota + 1
+	packedEmbeddingQ4K
+	packedEmbeddingPQ2
+	packedEmbeddingQ6K
+)
+
+func NewQ2KEmbedding(data []byte, vocab, hidden int) (*Q2KEmbedding, error) {
+	return newPackedEmbedding(data, vocab, hidden, packedEmbeddingQ2K)
+}
+
+func NewQ2KEmbeddingOwned(data []byte, vocab, hidden int) (*Q2KEmbedding, error) {
+	return newPackedEmbeddingWithOwnership(data, vocab, hidden, packedEmbeddingQ2K, true)
+}
+
+func NewQ4KEmbedding(data []byte, vocab, hidden int) (*Q2KEmbedding, error) {
+	return newPackedEmbedding(data, vocab, hidden, packedEmbeddingQ4K)
+}
+
+func NewPQ2Embedding(data []byte, vocab, hidden int) (*Q2KEmbedding, error) {
+	return newPackedEmbedding(data, vocab, hidden, packedEmbeddingPQ2)
+}
+
+func newPackedEmbedding(data []byte, vocab, hidden int, format packedEmbeddingFormat) (*Q2KEmbedding, error) {
+	return newPackedEmbeddingWithOwnership(data, vocab, hidden, format, false)
+}
+
+func newPackedEmbeddingWithOwnership(data []byte, vocab, hidden int, format packedEmbeddingFormat, owned bool) (*Q2KEmbedding, error) {
+	if vocab <= 0 || hidden <= 0 {
+		return nil, fmt.Errorf("model: invalid embedding dimensions: vocab=%d, hidden=%d", vocab, hidden)
+	}
+	blockWeights := format.blockWeights()
+	if hidden%blockWeights != 0 {
+		return nil, fmt.Errorf("model: embedding hidden dimension %d is not divisible by %d", hidden, blockWeights)
+	}
+	blockBytes := format.blockBytes()
+	blocksPerRow := int64(hidden / blockWeights)
+	if blocksPerRow > math.MaxInt64/int64(blockBytes) || int64(vocab) > math.MaxInt64/(blocksPerRow*int64(blockBytes)) {
+		return nil, fmt.Errorf("model: embedding payload size overflows int64")
+	}
+	wantBytes := int64(vocab) * blocksPerRow * int64(blockBytes)
+	if wantBytes > int64(^uint(0)>>1) {
+		return nil, fmt.Errorf("model: embedding payload size %d exceeds platform int", wantBytes)
+	}
+	if int64(len(data)) != wantBytes {
+		return nil, fmt.Errorf("model: embedding payload size mismatch: got %d bytes, want %d", len(data), wantBytes)
+	}
+	raw := data
+	if !owned {
+		raw = append([]byte(nil), data...)
+	}
+	return &Q2KEmbedding{
+		raw:    raw,
+		vocab:  vocab,
+		hidden: hidden,
+		format: format,
+	}, nil
+}
+
+func (f packedEmbeddingFormat) blockBytes() int {
+	if f == packedEmbeddingPQ2 {
+		return q2G128BlockBytes
+	}
+	if f == packedEmbeddingQ4K {
+		return q4kBlockBytes
+	}
+	if f == packedEmbeddingQ6K {
+		return q6kBlockBytes
+	}
+	return q2kBlockBytes
+}
+
+func (f packedEmbeddingFormat) blockWeights() int {
+	if f == packedEmbeddingPQ2 {
+		return qBlk2G128
+	}
+	return qkK
+}
+
+// Format returns the GGUF quantization format retained in the packed backing.
+func (q *Q2KEmbedding) Format() string {
+	if q == nil {
+		return ""
+	}
+	if q.format == packedEmbeddingQ4K {
+		return "Q4_K"
+	}
+	if q.format == packedEmbeddingPQ2 {
+		return "PQ2_0"
+	}
+	if q.format == packedEmbeddingQ6K {
+		return "Q6_K"
+	}
+	return "Q2_K"
+}
+
+// Vocab returns the vocabulary size (number of token rows).
+func (q *Q2KEmbedding) Vocab() int {
+	if q == nil {
+		return 0
+	}
+	return q.vocab
+}
+
+// Hidden returns the hidden dimension size (row width in elements).
+func (q *Q2KEmbedding) Hidden() int {
+	if q == nil {
+		return 0
+	}
+	return q.hidden
+}
+
+// Bytes returns the total byte length of the packed embedding table.
+func (q *Q2KEmbedding) Bytes() int {
+	if q == nil {
+		return 0
+	}
+	return len(q.raw)
+}
+
+func (q *Q2KEmbedding) GatherRow(tokenID int, dst []float32, scale float32) error {
+	if q == nil {
+		return fmt.Errorf("model: Q2KEmbedding is nil")
+	}
+	if tokenID < 0 || tokenID >= q.vocab {
+		return fmt.Errorf("model: token ID %d out of range [0, %d)", tokenID, q.vocab)
+	}
+	if len(dst) < q.hidden {
+		return fmt.Errorf("model: destination buffer len %d < hidden %d", len(dst), q.hidden)
+	}
+	blockWeights := q.format.blockWeights()
+	nBlocks := q.hidden / blockWeights
+	blockBytes := q.format.blockBytes()
+	rowBytes := nBlocks * blockBytes
+	rowStart := tokenID * rowBytes
+	rowData := q.raw[rowStart : rowStart+rowBytes]
+	for b := 0; b < nBlocks; b++ {
+		blk := rowData[b*blockBytes : (b+1)*blockBytes]
+		row := dst[b*blockWeights : (b+1)*blockWeights]
+		switch q.format {
+		case packedEmbeddingQ4K:
+			q4kDequantSuperBlock(row, blk)
+		case packedEmbeddingPQ2:
+			dequantQ2G128Block(row, blk)
+		case packedEmbeddingQ6K:
+			q6kDequantSuperBlock(row, blk)
+		default:
+			q2kDequantSuperBlock(row, blk)
+		}
+	}
+	if q.prism != nil {
+		q.prism.inverseEmbeddingRow(dst[:q.hidden])
+	}
+	if scale != 0 && scale != 1.0 {
+		for i := 0; i < q.hidden; i++ {
+			dst[i] *= scale
+		}
+	}
+	return nil
+}
+
+func (q *Q2KEmbedding) GatherRows(tokenIDs []int, scale float32) ([]float32, error) {
+	if q == nil {
+		return nil, fmt.Errorf("model: Q2KEmbedding is nil")
+	}
+	if len(tokenIDs) > 0 && q.hidden > int(^uint(0)>>1)/len(tokenIDs) {
+		return nil, fmt.Errorf("model: Q2K embedding row panel size overflows int")
+	}
+	dst := make([]float32, len(tokenIDs)*q.hidden)
+	for row, tokenID := range tokenIDs {
+		if err := q.GatherRow(tokenID, dst[row*q.hidden:(row+1)*q.hidden], scale); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+// DequantizeTable dequantizes all rows into a float32 slice of length vocab * hidden.
+func (q *Q2KEmbedding) DequantizeTable() ([]float32, error) {
+	if q == nil {
+		return nil, fmt.Errorf("model: Q2KEmbedding is nil")
+	}
+	dst := make([]float32, q.vocab*q.hidden)
+	for tokenID := 0; tokenID < q.vocab; tokenID++ {
+		if err := q.GatherRow(tokenID, dst[tokenID*q.hidden:(tokenID+1)*q.hidden], 1.0); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}

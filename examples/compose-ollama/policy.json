@@ -1,0 +1,19 @@
+{
+  "version": "trantor-policy/v1",
+  "posture": "fail_closed",
+  "allow": [
+    "calculate"
+  ],
+  "allow_prefix": [
+    "read_",
+    "get_",
+    "search_",
+    "list_",
+    "lookup_",
+    "find_"
+  ],
+  "deny": {
+    "exfiltrate": "SECRET_EXFIL",
+    "shell_rm_rf": "POLICY_BLOCK"
+  }
+}

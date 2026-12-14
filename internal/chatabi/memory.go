@@ -1,0 +1,69 @@
+package chatabi
+
+type KVMemoryStats struct {
+	Enabled                bool
+	Backend                string
+	MemoryClass            string
+	Scope                  string
+	DType                  string
+	BytesPerToken          int64
+	FixedBytesPerStream    int64
+	ResidentTokens         int
+	ResidentBytes          int64
+	CapacityKnown          bool
+	CapacityFreeKnown      bool
+	CapacityTotalBytes     int64
+	CapacityFreeBytes      int64
+	HeadroomRatio          float64
+	FitBudgetBytes         int64
+	FitMarginBytes         int64
+	BudgetTokens           int
+	LRUTokens              int
+	MaxDepthTokens         int
+	Nodes                  int
+	Leaves                 int
+	Evictions              int
+	PolicyEvictions        int
+	Splits                 int
+	L1DeviceResidentBytes  int64
+	L1HostResidentBytes    int64
+	L2HostResidentBytes    int64
+	L2HostCapacityBytes    int64
+	L1Hits                 int
+	L1Misses               int
+	L1Faults               int
+	L1HitTokens            int
+	L2Hits                 int
+	L2Misses               int
+	L2Faults               int
+	L2HitTokens            int
+	L2StageBytes           int64
+	L2RestoreBytes         int64
+	L2Evictions            int
+	L3Enabled              bool
+	L3ReferencedBytes      int64
+	L3Hits                 int
+	L3Misses               int
+	L3Faults               int
+	L3HitTokens            int
+	L3StageBytes           int64
+	L3RestoreBytes         int64
+	L3StageNanos           int64
+	L3RestoreNanos         int64
+	L3StageFaults          int
+	L3RestoreFaults        int
+	LocalL3Enabled         bool
+	LocalL3BudgetBytes     int64
+	LocalL3ReferencedBytes int64
+	LocalL3Hits            int
+	LocalL3Misses          int
+	LocalL3Faults          int
+	LocalL3HitTokens       int
+	LocalL3StageBytes      int64
+	LocalL3RestoreBytes    int64
+	LocalL3Evictions       int
+}
+
+type KVMemoryReporter interface {
+	KVMemoryStats() KVMemoryStats
+}

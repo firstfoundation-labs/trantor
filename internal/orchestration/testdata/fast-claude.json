@@ -1,0 +1,1 @@
+{"schema":"trantor-orchestration-task/1","id":"fast-claude","fast_intent":{"schema":"trantor-fast-intent/1","latency_class":"interactive","quality_floor":"accepted","cost_ceiling":"bounded","cache_policy":"preserve","fallback_policy":"degrade"}}

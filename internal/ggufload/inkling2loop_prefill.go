@@ -1,0 +1,961 @@
+package ggufload
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"strings"
+
+	"firstfoundation.si/trantor/internal/compute"
+	"firstfoundation.si/trantor/internal/model"
+)
+
+// inkling2PrefillChunk is the token count of one batched prefill forward. Local
+// slots keep a window+chunk ring so a chunk's appended keys never evict a key an
+// earlier query of the same chunk still attends to.
+const inkling2PrefillChunk = 512
+
+// inkling2BatchedPrefill reports whether the resident path prefills a prompt in
+// token-axis batches, which decode the same tokens as the per-token step;
+// TRANTOR_INKLING2_BATCHED_PREFILL=0 keeps the per-token step.
+func inkling2BatchedPrefill() bool { return os.Getenv("TRANTOR_INKLING2_BATCHED_PREFILL") != "0" }
+
+// inkling2GroupedExperts reports whether NVFP4 expert stacks run the expert-grouped
+// GEMM in prefill; TRANTOR_INKLING2_PREFILL_GROUPED=0 runs every (token, slot) pair
+// through the decode expert GEMV instead.
+func inkling2GroupedExperts() bool { return os.Getenv("TRANTOR_INKLING2_PREFILL_GROUPED") != "0" }
+
+// inkling2PrefillLRUStage tries staged LRU prefill for demand-paged experts; =1 forces it, =0 opts out.
+func inkling2PrefillLRUStage(demandPaged bool) bool {
+	return inkling2PrefillLRUStageFor(os.LookupEnv, demandPaged)
+}
+
+func inkling2PrefillLRUStageFor(lookup func(string) (string, bool), demandPaged bool) bool {
+	if lookup != nil {
+		if v, ok := lookup("TRANTOR_INKLING2_PREFILL_LRU_STAGE"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "1":
+				return true
+			case "0", "false", "off", "no":
+				return false
+			}
+		}
+	}
+	return demandPaged
+}
+
+// inkling2PrefillControlBatch reports whether a prefill visit runs its Q/K/V
+// controllers as one grid per stage; TRANTOR_INKLING2_PREFILL_CTRL_BATCH=1 opts in.
+func inkling2PrefillControlBatch() bool { return os.Getenv("TRANTOR_INKLING2_PREFILL_CTRL_BATCH") == "1" }
+
+// ink2Prefill is one batched prefill of a resident session. Values that outlive a
+// layer visit (layer outputs, residual blocks) take keep slots; everything else is
+// layer scratch, reset at the start of every visit.
+type ink2Prefill struct {
+	s          *inkling2Resident
+	pd         compute.Inkling2PrefillDevice
+	half       compute.Inkling2PrefillHalfKV
+	fp8        compute.Inkling2FP8KVDevice
+	nvfp4      compute.Inkling2NVFP4KVDevice // set when s stores nvfp4 global caches
+	asym       compute.Inkling2AsymKVDevice  // set when s stores fp8k_nvfp4v global caches
+	T, pos0    int
+	keep, scr  ink2Ref
+	keepOff    int
+	scrOff     int
+	keepFloats int
+	scrFloats  int
+	grouped    bool
+	fp8Arena   compute.Inkling2PrefillFP8ArenaDevice
+	keepScales map[int]ink2Ref
+	keepCols   map[int]int
+	// verify is a speculative verify chunk: convs log their inputs for a later
+	// commit and the head runs on every row.
+	verify bool
+	vd     compute.Inkling2VerifyDevice
+	vhalf  compute.Inkling2VerifyHalfKVDevice
+	vfp8   compute.Inkling2VerifyFP8KVDevice
+	vnvfp4 compute.Inkling2VerifyNVFP4KVDevice
+	// rows, when set, pins 2..127-row Q8_0 matmuls to the row-tile panel GEMM
+	rows compute.Inkling2BatchMemory
+	// fewRows runs dense matmuls, mixes and experts on vd's few-row kernels as a
+	// verify chunk does, without the verify chunk's conv log, device positions or head.
+	fewRows bool
+	// q8 maps a scratch activation offset to its Q8_0 codes for this visit
+	q8    map[int]ink2Ref
+	q8MMQ map[ink2PackedQ8Key]ink2Ref
+	// in holds the chunk's embedding rows; unset reads the session's prefillIn
+	in ink2Ref
+	// cohort, when set, splits the chunk into the prompt segments of cohort sequences
+	cohort *ink2PrefillRows
+}
+
+func (p *ink2Prefill) fail(err error) { p.s.fail(err) }
+
+func (p *ink2Prefill) take(base ink2Ref, off *int, limit, n int, what string) ink2Ref {
+	n = (n + 63) &^ 63
+	if *off+n > limit {
+		p.fail(fmt.Errorf("inkling2 prefill: %s arena exhausted at %d floats", what, *off+n))
+		return base
+	}
+	r := compute.Ink2At(base.T, base.Off+*off)
+	*off += n
+	return r
+}
+
+func (p *ink2Prefill) tmp(n int) ink2Ref  { return p.take(p.scr, &p.scrOff, p.scrFloats, n, "scratch") }
+func (p *ink2Prefill) hold(n int) ink2Ref { return p.take(p.keep, &p.keepOff, p.keepFloats, n, "keep") }
+
+// quantizeKeep stores an FP32 [rows, cols] activation into the keep arena as
+// per-row scaled FP8 E4M3FN codes + FP32 scales, returning the codes ref.
+func (p *ink2Prefill) quantizeKeep(src ink2Ref, rows, cols int) ink2Ref {
+	if p.fp8Arena == nil || p.verify {
+		return src
+	}
+	codeFloats := (rows*cols + 3) / 4
+	codes := p.hold(codeFloats)
+	scales := p.hold(rows)
+	if p.keepScales == nil {
+		p.keepScales = map[int]ink2Ref{}
+		p.keepCols = map[int]int{}
+	}
+	p.keepScales[codes.Off] = scales
+	p.keepCols[codes.Off] = cols
+	if p.s.err == nil {
+		p.fail(p.fp8Arena.Ink2PQuantizeFP8(src, codes, scales, rows, cols))
+	}
+	return codes
+}
+
+// readKeep dequantizes a keep-arena FP8 ref into an FP32 scratch buffer when
+// FP8 prefill arenas are active; otherwise it returns r unchanged.
+func (p *ink2Prefill) readKeep(r ink2Ref) ink2Ref {
+	if p.fp8Arena == nil || p.verify || r.T.Buf() != p.keep.T.Buf() {
+		return r
+	}
+	scales, ok := p.keepScales[r.Off]
+	if !ok {
+		return r
+	}
+	cols := p.keepCols[r.Off]
+	dst := p.tmp(p.T * cols)
+	if p.s.err == nil {
+		p.fail(p.fp8Arena.Ink2PDequantFP8(r, scales, dst, p.T, cols))
+	}
+	return dst
+}
+
+// readKeepSlice dequantizes any FP8 keep-arena refs in states to FP32 scratch.
+func (p *ink2Prefill) readKeepSlice(states []ink2Ref) []ink2Ref {
+	if p.fp8Arena == nil || p.verify {
+		return states
+	}
+	out := make([]ink2Ref, len(states))
+	for i, st := range states {
+		out[i] = p.readKeep(st)
+	}
+	return out
+}
+
+// inkling2PrefillArenaUseFP8 resolves TRANTOR_INKLING2_PREFILL_ARENA=f32|fp8
+// over the session's base prefillFP8 setting.
+func inkling2PrefillArenaUseFP8(be compute.Backend, baseFP8 bool) bool {
+	if v, ok := os.LookupEnv("TRANTOR_INKLING2_PREFILL_ARENA"); ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "f32", "0", "false", "off":
+			return false
+		case "fp8", "1", "true", "on":
+			fp8Dev, ok := be.(compute.Inkling2PrefillFP8ArenaDevice)
+			return ok && fp8Dev.Ink2PFP8ArenaReady() == nil
+		}
+	}
+	return baseFP8
+}
+
+// prefillArenas sizes the two prefill arenas for chunks of T tokens.
+func (s *inkling2Resident) prefillArenas(T int) (keep, scr int) {
+	if inkling2PrefillArenaUseFP8(s.be, s.prefillFP8) {
+		return inkling2PrefillArenaFP8Floats(s.hp, T, s.maxPadK())
+	}
+	return inkling2PrefillArenaFloats(s.hp, T, s.maxPadK())
+}
+
+// inkling2PrefillArenaFP8Bytes returns the byte sizes of the keep and scr prefill
+// arenas when activations are stored as per-row scaled FP8 E4M3FN (1 byte/elem +
+// 4 bytes/row scale), keeping int32/routing metadata in 4-byte elements.
+func inkling2PrefillArenaFP8Bytes(hp model.Inkling2LoopHParams, T, padK int) (keepBytes, scrBytes int64) {
+	visits := hp.Layers + (hp.Passes-1)*(hp.CoreEnd-hp.CoreStart)
+	keepElems := int64(visits+2) * (int64(T)*int64(hp.Hidden) + 64)
+	keepRows := int64(visits+2) * int64(T)
+	keepBytes = compute.Ink2FP8ArenaBytes(keepElems, keepRows) + int64(visits+2)*512
+
+	_, scrF32 := inkling2PrefillArenaFloats(hp, T, padK)
+	scrMetaFloats := int64(T)*(int64(3*hp.ExpertsUsed)+256) + 64*64 + int64(compute.Ink2PGroupScratch(T*hp.ExpertsUsed, 256)) + 64
+	scrActElems := max(int64(0), int64(scrF32)-scrMetaFloats)
+	scrRows := int64(T) * (32 + int64(8*hp.ExpertsUsed))
+	scrBytes = compute.Ink2FP8ArenaBytes(scrActElems, scrRows) + ((scrMetaFloats*4 + 63) &^ 63)
+	return keepBytes, scrBytes
+}
+
+// inkling2PrefillArenaFP8Floats returns the float32-equivalent allocation counts
+// for the FP8 E4M3FN keep and scr prefill arenas.
+func inkling2PrefillArenaFP8Floats(hp model.Inkling2LoopHParams, T, padK int) (keep, scr int) {
+	kb, sb := inkling2PrefillArenaFP8Bytes(hp, T, padK)
+	return int((kb + 3) / 4), int((sb + 3) / 4)
+}
+
+// inkling2PrefillArenaBytesFor returns the keep and scr arena byte sizes for F32 or FP8.
+func inkling2PrefillArenaBytesFor(hp model.Inkling2LoopHParams, T, padK int, fp8 bool) (keepBytes, scrBytes int64) {
+	if fp8 {
+		return inkling2PrefillArenaFP8Bytes(hp, T, padK)
+	}
+	keep, scr := inkling2PrefillArenaFloats(hp, T, padK)
+	return 4 * int64(keep), 4 * int64(scr)
+}
+
+// inkling2PrefillArenaTotalBytes returns total prefill device bytes (keep + scr + prefillIn).
+func inkling2PrefillArenaTotalBytes(hp model.Inkling2LoopHParams, T, padK int, fp8 bool) int64 {
+	kb, sb := inkling2PrefillArenaBytesFor(hp, T, padK, fp8)
+	return kb + sb + 4*int64(T)*int64(hp.Hidden)
+}
+
+// maxPadK is the widest padded expert row across the session's layers.
+func (s *inkling2Resident) maxPadK() int {
+	padK := 0
+	for i := range s.layers {
+		padK = max(padK, s.layers[i].down.padK, s.layers[i].gateUp.padK)
+	}
+	return padK
+}
+
+// inkling2PrefillArenaFloats is the prefill arena sizing as a function of the shape,
+// so the device-memory fit can size the arenas before any session exists.
+func inkling2PrefillArenaFloats(hp model.Inkling2LoopHParams, T, padK int) (keep, scr int) {
+	visits := hp.Layers + (hp.Passes-1)*(hp.CoreEnd-hp.CoreStart)
+	keep = (visits + 2) * (T*hp.Hidden + 64)
+	kvDim := hp.KVHeads * hp.HeadDim
+	k := hp.ExpertsUsed
+	perTok := 4*4*hp.Hidden + // msgs
+		3*hp.Hidden*3 + // mix, control, rms inputs
+		hp.Heads*hp.HeadDim*3 + hp.Heads*hp.RelLength + hp.Heads + 4*kvDim + 2*hp.KVHeads*hp.ConvKernel +
+		6*hp.Hidden + 256 + 2*k +
+		k*(hp.Hidden+padK+2*hp.ExpertWidth+padK+hp.Hidden) +
+		k*(1+max(hp.Hidden, padK)+max(2*hp.ExpertWidth, hp.Hidden)) // sorted-pair staging
+	scr = T*perTok + 64*64 + compute.Ink2PGroupScratch(T*k, 256) + 64
+	return keep, scr
+}
+
+// prefill runs prompt through the batched forward in chunks, leaving every cache
+// slot and conv history where the per-token path would, and returns the greedy
+// token after the last prompt position. ctx is checked before each chunk, so a
+// cancelled prefill stops after the chunk in flight and leaves s.pos at the chunks
+// that ran.
+func (s *inkling2Resident) prefill(ctx context.Context, prompt []int) (int, error) {
+	pd, ok := s.be.(compute.Inkling2PrefillDevice)
+	if !ok {
+		return 0, fmt.Errorf("inkling2 prefill: backend %s has no batched prefill ops", s.be.Name())
+	}
+	hp := s.hp
+	if s.pos+len(prompt) > s.ctx {
+		return 0, fmt.Errorf("inkling2 prefill: %d tokens exceed the %d-token global cache", s.pos+len(prompt), s.ctx)
+	}
+	T := inkling2PrefillChunkFor(len(prompt), s.chunkMax)
+	if s.prefillKeep.T.Buf() == nil && T > serveEnvelopeMinChunk {
+		if _, free, known := compute.DeviceMemoryInfo(s.be); known && free > 0 && free != compute.FreeUnknown {
+			fp8Arena := inkling2PrefillArenaUseFP8(s.be, s.prefillFP8)
+			padK := s.maxPadK()
+			for T > serveEnvelopeMinChunk && inkling2PrefillArenaTotalBytes(hp, T, padK, fp8Arena) > free {
+				T = max(serveEnvelopeMinChunk, T/2)
+			}
+		}
+	}
+	startPos := s.pos
+	p := &ink2Prefill{s: s, pd: pd, grouped: inkling2GroupedExperts()}
+	if inkling2PrefillArenaUseFP8(s.be, s.prefillFP8) {
+		p.fp8Arena, _ = s.be.(compute.Inkling2PrefillFP8ArenaDevice)
+	}
+	if s.kvHalf || s.localKVDtype == Inkling2KVF16 {
+		p.half, _ = s.be.(compute.Inkling2PrefillHalfKV)
+	}
+	if s.kvFP8 || s.localKVDtype == Inkling2KVFP8 {
+		p.fp8 = s.fp8Dev
+	}
+	if s.kvNVFP4 {
+		p.nvfp4 = s.nvfp4Dev
+	}
+	if s.kvAsym {
+		p.asym = s.asymDev
+	}
+	s.ensurePrefillArenas(T)
+	p.keepFloats, p.scrFloats = s.prefillArenas(s.prefillCap)
+	p.keep, p.scr = s.prefillKeep, s.prefillScr
+	if s.err != nil {
+		return 0, s.err
+	}
+	rows := make([]float32, T*hp.Hidden)
+	for start := 0; start < len(prompt); start += T {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		n := min(T, len(prompt)-start)
+		for i, tok := range prompt[start : start+n] {
+			s.w.TokEmbd.Row(tok, rows[i*hp.Hidden:(i+1)*hp.Hidden])
+		}
+		s.fail(s.dev.Ink2Write(s.prefillIn, rows[:n*hp.Hidden]))
+		p.T, p.pos0 = n, s.pos
+		p.keepOff, p.scrOff = 0, 0
+		clear(p.keepScales)
+		clear(p.keepCols)
+		clear(p.q8MMQ)
+		if s.draft != nil {
+			s.fail(s.dev.Ink2Write(s.verifyPos, []float32{intBits(s.pos)}))
+		}
+		p.forward(start+n == len(prompt))
+		if s.err != nil {
+			return 0, s.err
+		}
+		s.pos += n
+		s.prefillWidest = max(s.prefillWidest, n)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	got, err := s.dev.Ink2ReadInts(s.argIdx, 1)
+	if err != nil {
+		return 0, err
+	}
+	if overflow, oerr := s.checkKVOverflow(); oerr != nil {
+		return 0, oerr
+	} else if overflow {
+		if startPos == 0 {
+			if s.kvNVFP4 || s.kvAsym {
+				if ferr := s.fallbackNVFP4ToHigher(); ferr != nil {
+					return 0, ferr
+				}
+				return s.prefill(ctx, prompt)
+			}
+			if ferr := s.fallbackFP8ToFP16(); ferr != nil {
+				return 0, ferr
+			}
+			return s.prefill(ctx, prompt)
+		}
+		if s.kvNVFP4 || s.kvAsym {
+			return 0, ErrInkling2NVFP4ScaleOverflow
+		}
+		return 0, ErrInkling2FP8ScaleOverflow
+	}
+	if r, ok := s.be.(interface{ Recycle() }); ok {
+		r.Recycle()
+	}
+	return int(got[0]), nil
+}
+
+type ink2Q8MMQVerifier interface {
+	Ink2VQ8MMQ(w compute.Tensor, x, q, y ink2Ref, rows int, quantize bool) (bool, error)
+}
+
+type ink2PackedQ8Key struct {
+	offset, cols, rows int
+}
+
+func (p *ink2Prefill) mmQ8MMQ(m ink2Mat, x, y ink2Ref, rows int) bool {
+	if m.t.Dtype != compute.Q8_0 || m.t.Quant == nil || m.t.Quant.Block != 32 ||
+		m.cols < 128 || m.cols%128 != 0 || rows < 8 {
+		return false
+	}
+	dev, ok := p.vd.(ink2Q8MMQVerifier)
+	if !ok && p.s != nil {
+		dev, ok = p.s.be.(ink2Q8MMQVerifier)
+	}
+	if !ok {
+		return false
+	}
+	key := ink2PackedQ8Key{x.Off, m.cols, rows}
+	cache := x.T.Buf() == p.scr.T.Buf()
+	q, cached := p.q8MMQ[key]
+	fresh := !cache || !cached
+	if fresh {
+		bn := 64
+		if rows <= 16 {
+			bn = 16
+		} else if rows <= 32 {
+			bn = 32
+		}
+		tpad := ((rows + bn - 1) / bn) * bn
+		q = p.tmp(tpad * (m.cols/4 + m.cols/16))
+		if p.s != nil && p.s.err != nil {
+			return true
+		}
+	}
+	ran, err := dev.Ink2VQ8MMQ(m.t, x, q, y, rows, fresh)
+	if ran || err != nil {
+		if ran && err == nil && fresh && cache {
+			if p.q8MMQ == nil {
+				p.q8MMQ = make(map[ink2PackedQ8Key]ink2Ref)
+			}
+			p.q8MMQ[key] = q
+		}
+		p.fail(err)
+		return true
+	}
+	return false
+}
+
+func (p *ink2Prefill) mm(m ink2Mat, x ink2Ref) ink2Ref {
+	y := p.tmp(p.T * m.rows)
+	if p.s.err != nil {
+		return y
+	}
+	if ((p.verify && p.T >= 8 && p.T <= 56 && os.Getenv("TRANTOR_MATCHED_VERIFY_Q8_MMQ") == "1") ||
+		(!p.verify && p.cohort == nil && p.T == 8 && os.Getenv("TRANTOR_MATCHED_ORDINARY_Q8_MMQ") == "1")) &&
+		p.mmQ8MMQ(m, x, y, p.T) {
+		return y
+	}
+	// a verify chunk reads each weight once for all its rows, each row equal to the
+	// decode GEMV
+	if (p.verify || p.fewRows) && p.T <= 9 {
+		ok, err := inkling2RowsMatMul(p.vd, m, x, y, p.T, p.q8Codes)
+		if err == nil && !ok && (m.t.Dtype == compute.F32 || p.verify && inkling2VerifyMMA(p.s.be)) {
+			// the prompt path's dense F32 GEMM is slow at a few rows and sums in another
+			// order; in MMA mode every verify weight takes the MMA rows kernel
+			ok, err = p.vd.Ink2VRows(m.t, x, y, p.T)
+		}
+		if err != nil || ok {
+			p.fail(err)
+			return y
+		}
+	}
+	if p.rows != nil && p.T >= 2 && p.T < 128 && m.t.Dtype == compute.Q8_0 {
+		p.fail(p.rows.Ink2PMatMulRows(m.t, x, y, p.T))
+		return y
+	}
+	if p.T >= 16 && m.t.Dtype == compute.Q8_0 && p.mmQ8MMQ(m, x, y, p.T) {
+		return y
+	}
+	p.fail(p.pd.Ink2PMatMul(m.t, x, y, p.T))
+	return y
+}
+
+func (p *ink2Prefill) auxBranchGate(m ink2Mat, x ink2Ref) (y ink2Ref, join func(), ok bool) {
+	if p.T <= 64 || p.verify || p.cohort != nil || (p.s != nil && p.s.err != nil) {
+		return ink2Ref{}, nil, false
+	}
+	if p.rows != nil && p.T < 128 && m.t.Dtype == compute.Q8_0 {
+		return ink2Ref{}, nil, false
+	}
+	aux, hasAux := p.pd.(compute.Inkling2AuxStreamDevice)
+	if !hasAux || !aux.Ink2AuxOverlapEnabled(m.t, p.T) {
+		return ink2Ref{}, nil, false
+	}
+	y = p.tmp(p.T * m.rows)
+	if p.s != nil && p.s.err != nil {
+		return ink2Ref{}, nil, false
+	}
+	if err := aux.Ink2AuxFork(); err != nil {
+		p.fail(err)
+		return y, func() {}, true
+	}
+	if err := aux.Ink2AuxBegin(); err != nil {
+		p.fail(err)
+		_ = aux.Ink2AuxJoin()
+		return y, func() {}, true
+	}
+	mmErr := p.pd.Ink2PMatMul(m.t, x, y, p.T)
+	endErr := aux.Ink2AuxEnd()
+	if mmErr != nil {
+		p.fail(mmErr)
+	}
+	if endErr != nil {
+		p.fail(endErr)
+	}
+	return y, func() {
+		if jerr := aux.Ink2AuxJoin(); jerr != nil {
+			p.fail(jerr)
+		}
+	}, true
+}
+
+// mmMany is mm for each (ms[i], xs[i]); on a verify chunk the Q8_0 weights of one
+// input width share a single launch.
+func (p *ink2Prefill) mmMany(ms []ink2Mat, xs []ink2Ref) []ink2Ref {
+	ys := make([]ink2Ref, len(ms))
+	done := make([]bool, len(ms))
+	if (p.verify || p.fewRows) && p.T <= 9 && p.s.err == nil {
+		var err error
+		done, err = inkling2SegsMatMul(p.vd, ms, xs, ys, p.T, p.tmp)
+		p.fail(err)
+	}
+	for i, m := range ms {
+		if !done[i] {
+			ys[i] = p.mm(m, xs[i])
+		}
+	}
+	return ys
+}
+
+// inkling2SegsMatMul runs the Q8_0 weights of ms that share the first one's input
+// width in one launch, writing their ys (allocated with tmp), and reports which
+// products it ran.
+func inkling2SegsMatMul(vd compute.Inkling2VerifyDevice, ms []ink2Mat, xs, ys []ink2Ref, rows int, tmp func(int) ink2Ref) ([]bool, error) {
+	done := make([]bool, len(ms))
+	var idx []int
+	cols := 0
+	for i, m := range ms {
+		if m.t.Dtype != compute.Q8_0 || len(idx) == 8 {
+			continue
+		}
+		if len(idx) == 0 {
+			cols = m.cols
+		}
+		if m.cols == cols {
+			idx = append(idx, i)
+		}
+	}
+	if len(idx) < 2 {
+		return done, nil
+	}
+	ws, sx, sy := make([]compute.Tensor, len(idx)), make([]ink2Ref, len(idx)), make([]ink2Ref, len(idx))
+	distinct := 0
+	for j, i := range idx {
+		ws[j], sx[j], sy[j] = ms[i].t, xs[i], tmp(rows*ms[i].rows)
+		seen := false
+		for _, e := range idx[:j] {
+			seen = seen || (xs[e].T.Buf() == xs[i].T.Buf() && xs[e].Off == xs[i].Off)
+		}
+		if !seen {
+			distinct++
+		}
+	}
+	ok, err := vd.Ink2VQ8Segs(ws, sx, sy, tmp(distinct*rows*(cols/4+cols/32)), rows)
+	if err != nil || !ok {
+		return done, err
+	}
+	for j, i := range idx {
+		ys[i], done[i] = sy[j], true
+	}
+	return done, nil
+}
+
+// q8Codes returns the Q8_0 code buffer for activation x of rows*n floats and whether
+// it still has to be filled. Scratch activations are never rewritten before the next
+// visit resets the scratch, so their codes are shared by every weight that reads them.
+func (p *ink2Prefill) q8Codes(x ink2Ref, n int) (ink2Ref, bool) {
+	size := p.T * (n/4 + n/32)
+	if x.T.Buf() != p.scr.T.Buf() {
+		return p.tmp(size), true
+	}
+	if q, ok := p.q8[x.Off]; ok {
+		return q, false
+	}
+	if p.q8 == nil {
+		p.q8 = map[int]ink2Ref{}
+	}
+	q := p.tmp(size)
+	p.q8[x.Off] = q
+	return q, true
+}
+
+// inkling2RowsMatMul runs y = m.x[t] for rows <= 9 through the few-row kernels; ok is
+// false (nothing launched) for a dtype without one. codes returns x's Q8_0 code
+// buffer and whether it must be (re)quantized.
+func inkling2RowsMatMul(vd compute.Inkling2VerifyDevice, m ink2Mat, x, y ink2Ref, rows int, codes func(ink2Ref, int) (ink2Ref, bool)) (bool, error) {
+	switch m.t.Dtype {
+	case compute.Q8_0:
+		q, fresh := codes(x, m.cols)
+		return vd.Ink2VQ8Rows(m.t, x, ink2Ref{}, q, y, rows, fresh)
+	case compute.Q5_K, compute.Q6_K:
+		return vd.Ink2VRows(m.t, x, y, rows)
+	}
+	return false, nil
+}
+
+// mmGated is mm(m, x * sigmoid(gate)) for x of n floats per row; on a verify chunk's
+// Q8_0 weight the gate is applied while x is quantized, so x itself stays unscaled.
+func (p *ink2Prefill) mmGated(m ink2Mat, x, gate ink2Ref, n int) ink2Ref {
+	s := p.s
+	if s.err == nil && (p.verify || p.fewRows) && p.T <= 9 && m.t.Dtype == compute.Q8_0 {
+		y := p.tmp(p.T * m.rows)
+		ok, err := p.vd.Ink2VQ8Rows(m.t, x, gate, p.tmp(p.T*(m.cols/4+m.cols/32)), y, p.T, true)
+		if err != nil || ok {
+			p.fail(err)
+			return y
+		}
+	}
+	if s.err == nil {
+		p.fail(s.dev.Ink2SigmoidMul(x, gate, p.T*n))
+	}
+	return p.mm(m, x)
+}
+
+// rmsRows RMS-normalizes rows contiguous rows of x by w in one launch.
+func (p *ink2Prefill) rmsRows(x, w ink2Ref, rows, n int, eps float32) ink2Ref {
+	y := p.tmp(rows * n)
+	if p.s.err == nil {
+		p.fail(p.s.dev.Ink2RMS(x, w, y, rows, n, eps))
+	}
+	return y
+}
+
+func (p *ink2Prefill) rms(x, w ink2Ref, n int, eps float32) ink2Ref {
+	y := p.tmp(p.T * n)
+	p.rmsInto(x, w, y, n, eps)
+	return y
+}
+
+// rmsInto RMS-normalizes the chunk's rows of x by w into y. A verify chunk keeps the
+// decode kernel: its tokens must be the decode step's, which the prompt kernels'
+// fp32 reductions do not promise.
+func (p *ink2Prefill) rmsInto(x, w, y ink2Ref, n int, eps float32) {
+	switch {
+	case p.s.err != nil:
+	case p.verify:
+		p.fail(p.s.dev.Ink2RMS(x, w, y, p.T, n, eps))
+	default:
+		p.fail(p.pd.Ink2PRMS(x, w, y, p.T, n, eps))
+	}
+}
+
+// mixNorm is mix with query q RMS-normalized by norms[q] (norms nil: no norm). A
+// verify chunk runs both in one cluster launch per token row.
+func (p *ink2Prefill) mixNorm(states []ink2Ref, queries ink2Ref, nq int, norms []ink2Ref) []ink2Ref {
+	states = p.readKeepSlice(states)
+	s := p.s
+	h := s.hp.Hidden
+	if p.vd != nil && s.err == nil {
+		out := p.tmp(nq * p.T * h)
+		ok, err := p.vd.Ink2VMix(states, queries, nq, norms, s.hp.NormEps, out, h, p.T)
+		if err != nil || ok {
+			p.fail(err)
+			refs := make([]ink2Ref, nq)
+			for q := range refs {
+				refs[q] = at(out, q*p.T*h)
+			}
+			return refs
+		}
+	}
+	refs := p.mixPlain(states, queries, nq)
+	for q := range refs {
+		if q < len(norms) {
+			refs[q] = p.rms(refs[q], norms[q], h, s.hp.NormEps)
+		}
+	}
+	return refs
+}
+
+// mix returns the nq query outputs, each a [T][hidden] matrix.
+func (p *ink2Prefill) mix(states []ink2Ref, queries ink2Ref, nq int) []ink2Ref {
+	return p.mixNorm(states, queries, nq, nil)
+}
+
+func (p *ink2Prefill) mixPlain(states []ink2Ref, queries ink2Ref, nq int) []ink2Ref {
+	h := p.s.hp.Hidden
+	out := p.tmp(nq * p.T * h)
+	if p.s.err == nil {
+		p.fail(p.pd.Ink2PMix(states, queries, nq, out, h, p.T))
+	}
+	refs := make([]ink2Ref, nq)
+	for q := range refs {
+		refs[q] = at(out, q*p.T*h)
+	}
+	return refs
+}
+
+// controls runs controllers 0..len(cur)-1 of c on (cur[j], msg[j]) in one launch per
+// stage, the result of each equal to control's.
+func (p *ink2Prefill) controls(cur, msg []ink2Ref, c *ink2Ctrl) []ink2Ref {
+	return p.controlsAt(cur, msg, c, 0)
+}
+
+// controlsAt is controls for controllers j0..j0+len(cur)-1, each with the decode
+// controller's float64 tanh.
+func (p *ink2Prefill) controlsAt(cur, msg []ink2Ref, c *ink2Ctrl, j0 int) []ink2Ref {
+	h := p.s.hp.Hidden
+	J := len(cur)
+	g, out := make([]ink2Ref, J), make([]ink2Ref, J)
+	// the outputs are contiguous, so one rms can normalize them all
+	gs, outs := p.tmp(J*p.T*c.rank), p.tmp(J*p.T*h)
+	for j := range g {
+		g[j], out[j] = at(gs, j*p.T*c.rank), at(outs, j*p.T*h)
+	}
+	if p.s.err == nil {
+		p.fail(p.vd.Ink2PControlMulti(cur, msg, c.down[j0:j0+J], c.gain[j0:j0+J], c.forget[j0:j0+J], g, out, h, c.rank, p.T))
+	}
+	return out
+}
+
+// controlBatch runs controllers 0..len(cur)-1 of c on the prefill controller
+// kernels in one grid per stage, each output equal to control's; ok is false when
+// the device or the toggle does not offer it.
+func (p *ink2Prefill) controlBatch(cur, msg []ink2Ref, c *ink2Ctrl) ([]ink2Ref, bool) {
+	bd, ok := p.pd.(compute.Inkling2PrefillControlBatchDevice)
+	if !ok || !inkling2PrefillControlBatch() {
+		return nil, false
+	}
+	h := p.s.hp.Hidden
+	J := len(cur)
+	g, outs := p.tmp(J*p.T*c.rank), p.tmp(J*p.T*h)
+	if p.s.err == nil {
+		p.fail(bd.Ink2PCtrlBatch(cur, msg, c.down[:J], c.gain[:J], c.forget[:J], g, outs, h, c.rank, p.T))
+	}
+	out := make([]ink2Ref, J)
+	for j := range out {
+		out[j] = at(outs, j*p.T*h)
+	}
+	return out, true
+}
+
+func (p *ink2Prefill) control(cur, msg ink2Ref, c *ink2Ctrl, j int) ink2Ref {
+	h := p.s.hp.Hidden
+	g := p.tmp(p.T * c.rank)
+	if p.s.err == nil {
+		p.fail(p.pd.Ink2PCtrlDown(cur, msg, c.down[j], g, h, c.rank, p.T))
+	}
+	out := p.tmp(p.T * h)
+	if p.s.err == nil {
+		p.fail(p.pd.Ink2PCtrlApply(cur, msg, g, c.gain[j], c.forget[j], out, h, c.rank, p.T))
+	}
+	return out
+}
+
+func (p *ink2Prefill) conv(slot int, x, weight, dyn, resid ink2Ref, n, heads, offset int, keep bool) ink2Ref {
+	s := p.s
+	kn := s.hp.ConvKernel
+	norm := float32(1 / math.Sqrt(float64(kn+1)))
+	if dyn.T.Buf() != nil {
+		norm = float32(1 / math.Sqrt(float64(2*kn+1)))
+	}
+	var out ink2Ref
+	keepFP8 := keep && p.fp8Arena != nil && !p.verify
+	if keepFP8 {
+		out = p.tmp(p.T * n)
+	} else if keep {
+		out = p.hold(p.T * n)
+	} else {
+		out = p.tmp(p.T * n)
+	}
+	if s.err == nil && p.cohort != nil {
+		p.cohort.conv(p, slot, x, weight, dyn, resid, out, n, max(heads, 1), offset, norm)
+	} else if s.err == nil && p.verify {
+		L := kn - 1 + p.T
+		p.fail(p.vd.Ink2PConvLog(x, weight, dyn, at(s.hist[slot], offset*(kn-1)), at(s.convLog[slot], offset*L), out, resid,
+			n, max(heads, 1), kn, norm, p.T))
+	} else if s.err == nil {
+		p.fail(p.pd.Ink2PConv(x, weight, dyn, at(s.hist[slot], offset*(kn-1)), out, resid, n, max(heads, 1), kn, norm, p.T))
+	}
+	if keepFP8 {
+		return p.quantizeKeep(out, p.T, n)
+	}
+	return out
+}
+
+// convKV runs a verify chunk's logged k and v short convs in one launch; each equals
+// the conv call it replaces.
+func (p *ink2Prefill) convKV(slot int, kx, vx ink2Ref, l *ink2Layer, kDyn, vDyn ink2Ref) (ink2Ref, ink2Ref) {
+	s := p.s
+	hp := s.hp
+	kn := hp.ConvKernel
+	kvDim := hp.KVHeads * hp.HeadDim
+	L := kn - 1 + p.T
+	k, v := p.tmp(p.T*kvDim), p.tmp(p.T*kvDim)
+	if s.err == nil {
+		p.fail(p.vd.Ink2PConvPairLog(
+			[]ink2Ref{kx, vx}, []ink2Ref{l.kconvW, l.vconvW}, []ink2Ref{kDyn, vDyn},
+			[]ink2Ref{s.hist[slot], at(s.hist[slot], kvDim*(kn-1))},
+			[]ink2Ref{s.convLog[slot], at(s.convLog[slot], kvDim*L)},
+			[]ink2Ref{k, v}, []float32{inkling2ConvNorm(kn, kDyn), inkling2ConvNorm(kn, vDyn)},
+			kvDim, hp.KVHeads, kn, p.T))
+	}
+	return k, v
+}
+
+func (p *ink2Prefill) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, msgs []ink2Ref, c *ink2Ctrl) ink2Ref {
+	s := p.s
+	hp := s.hp
+	l := &s.layers[ip]
+	local := hp.LocalLayer[ip]
+	h := hp.Hidden
+	kvDim := hp.KVHeads * hp.HeadDim
+	curKeep := cur
+	cur = p.readKeep(cur)
+	inpSA := cur
+
+	in := [3]ink2Ref{cur, cur, cur}
+	// without a controller between them the input norms fold into the mix
+	normed := false
+	if l.resQRows > 0 {
+		var norms []ink2Ref
+		if msgs == nil {
+			normed = true
+			norms = []ink2Ref{l.qNorm, l.kNorm, l.vNorm}
+			if local {
+				norms = []ink2Ref{l.attnNorm}
+			}
+		}
+		if local {
+			m := p.mixNorm(with(*blocks, cur), l.resQ, 1, norms)
+			in = [3]ink2Ref{m[0], m[0], m[0]}
+		} else {
+			m := p.mixNorm(with(*blocks, cur), l.resQ, 3, norms)
+			in = [3]ink2Ref{m[0], m[1], m[2]}
+		}
+	}
+	if msgs != nil {
+		if p.verify {
+			o := p.controls(in[:], msgs[:3], c)
+			in = [3]ink2Ref{o[0], o[1], o[2]}
+		} else if o, ok := p.controlBatch(in[:], msgs[:3], c); ok {
+			in = [3]ink2Ref{o[0], o[1], o[2]}
+		} else {
+			for j := 0; j < 3; j++ {
+				in[j] = p.control(in[j], msgs[j], c, j)
+			}
+		}
+	}
+	switch {
+	case normed:
+	case local && msgs != nil && p.verify:
+		o := p.rmsRows(in[0], l.attnNorm, 3*p.T, h, hp.NormEps)
+		in = [3]ink2Ref{o, at(o, p.T*h), at(o, 2*p.T*h)}
+	case local && msgs != nil:
+		for j := 0; j < 3; j++ {
+			in[j] = p.rms(in[j], l.attnNorm, h, hp.NormEps)
+		}
+	case local:
+		n0 := p.rms(in[0], l.attnNorm, h, hp.NormEps)
+		in = [3]ink2Ref{n0, n0, n0}
+	default:
+		in[0] = p.rms(in[0], l.qNorm, h, hp.NormEps)
+		in[1] = p.rms(in[1], l.kNorm, h, hp.NormEps)
+		in[2] = p.rms(in[2], l.vNorm, h, hp.NormEps)
+	}
+
+	// every product of the visit's attention inputs
+	gate, joinGate, gateAux := p.auxBranchGate(l.gate, in[0])
+	fm := []ink2Mat{l.wq, l.wk, l.wv, l.rel, l.sink}
+	fx := []ink2Ref{in[0], in[1], in[2], in[0], in[0]}
+	if !gateAux {
+		fm = append(fm, l.gate)
+		fx = append(fx, in[0])
+	}
+	convBase := len(fm)
+	if !local {
+		fm = append(fm, l.kconv, l.vconv)
+		fx = append(fx, in[1], in[2])
+	}
+	fy := p.mmMany(fm, fx)
+	q, r, sinks := fy[0], fy[3], fy[4]
+	if !gateAux {
+		gate = fy[5]
+	}
+	var kDyn, vDyn ink2Ref
+	if !local {
+		kDyn, vDyn = fy[convBase], fy[convBase+1]
+	}
+	var k, v ink2Ref
+	if p.verify {
+		k, v = p.convKV(slot, fy[1], fy[2], l, kDyn, vDyn)
+	} else {
+		k = p.conv(slot, fy[1], l.kconvW, kDyn, ink2Ref{}, kvDim, hp.KVHeads, 0, false)
+		v = p.conv(slot, fy[2], l.vconvW, vDyn, ink2Ref{}, kvDim, hp.KVHeads, kvDim, false)
+	}
+
+	ap := compute.Ink2AttnParams{
+		Heads: hp.Heads, KVHeads: hp.KVHeads, HeadDim: hp.HeadDim, RelLen: hp.RelLength,
+		QKClip: hp.QKClip, RelClip: hp.RelClip, Eps: hp.NormEps, Global: !local,
+		Alpha: hp.LogScaleAlpha, Floor: hp.LogScaleFloor, Scale: float32(1 / math.Sqrt(float64(hp.HeadDim))),
+	}
+	cap := s.caps[slot]
+	extent, window := hp.RelExtent, 0
+	if local {
+		extent, window = hp.SlidingWindow, hp.SlidingWindow
+	}
+	if s.err == nil && p.verify {
+		switch {
+		case s.kvNVFP4Slot(slot):
+			p.fail(p.vnvfp4.Ink2PQKVPostNVFP4Dev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, s.verifyPos, ap, cap, p.T))
+		case s.kvFP8Slot(slot):
+			p.fail(p.vfp8.Ink2PQKVPostFP8Dev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, s.verifyPos, ap, cap, p.T))
+		case s.kvHalfSlot(slot):
+			p.fail(p.vhalf.Ink2PQKVPostHalfDev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.verifyPos, ap, cap, p.T))
+		default:
+			p.fail(p.vd.Ink2PQKVPostDev(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.verifyPos, ap, cap, p.T))
+		}
+	} else if s.err == nil && p.cohort == nil && s.kvAsymSlot(slot) {
+		p.fail(p.asym.Ink2PQKVPostAsym(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, ap, cap, p.pos0, p.T))
+	} else if s.err == nil && p.cohort == nil && s.kvNVFP4Slot(slot) {
+		p.fail(p.nvfp4.Ink2PQKVPostNVFP4(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, ap, cap, p.pos0, p.T))
+	} else if s.err == nil && p.cohort == nil && s.kvFP8Slot(slot) {
+		p.fail(p.fp8.Ink2PQKVPostFP8(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, ap, cap, p.pos0, p.T))
+	} else if s.err == nil && p.cohort == nil && s.kvHalfSlot(slot) {
+		p.fail(p.half.Ink2PQKVPostHalf(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], ap, cap, p.pos0, p.T))
+	} else if s.err == nil && p.cohort == nil {
+		p.fail(p.pd.Ink2PQKVPost(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], ap, cap, p.pos0, p.T))
+	}
+	attn := p.tmp(p.T * hp.Heads * hp.HeadDim)
+	if s.err == nil && p.cohort != nil {
+		p.cohort.attend(p, slot, l, q, r, k, v, sinks, attn, ap, extent, window)
+	} else if s.err == nil && p.verify {
+		switch {
+		case s.kvNVFP4Slot(slot):
+			p.fail(p.vnvfp4.Ink2PAttendNVFP4Dev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
+		case s.kvFP8Slot(slot):
+			p.fail(p.vfp8.Ink2PAttendFP8Dev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
+		case s.kvHalfSlot(slot):
+			p.fail(p.vhalf.Ink2PAttendHalfDev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
+		default:
+			p.fail(p.vd.Ink2PAttendDev(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], attn, s.verifyPos, ap, extent, window, cap, p.T))
+		}
+	} else if s.err == nil && s.kvAsymSlot(slot) {
+		p.fail(p.asym.Ink2PAttendAsym(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, ap, extent, window, cap, p.pos0, p.T))
+	} else if s.err == nil && s.kvNVFP4Slot(slot) {
+		p.fail(p.nvfp4.Ink2PAttendNVFP4(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, ap, extent, window, cap, p.pos0, p.T))
+	} else if s.err == nil && s.kvFP8Slot(slot) {
+		p.fail(p.fp8.Ink2PAttendFP8(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], attn, ap, extent, window, cap, p.pos0, p.T))
+	} else if s.err == nil && s.kvHalfSlot(slot) {
+		p.fail(p.half.Ink2PAttendHalf(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], attn, ap, extent, window, cap, p.pos0, p.T))
+	} else if s.err == nil {
+		p.fail(p.pd.Ink2PAttend(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], attn, ap, extent, window, cap, p.pos0, p.T))
+	}
+	if joinGate != nil {
+		joinGate()
+	}
+	o := p.mmGated(l.wo, attn, gate, hp.Heads*hp.HeadDim)
+	if ip%hp.AttnResBlock == 0 {
+		*blocks = append(*blocks, curKeep)
+		cur = p.conv(slot, o, l.attnPostConv, ink2Ref{}, ink2Ref{}, h, 0, 2*kvDim, false)
+	} else {
+		cur = p.conv(slot, o, l.attnPostConv, ink2Ref{}, inpSA, h, 0, 2*kvDim, false)
+	}
+	ffnInp := cur
+
+	var x ink2Ref
+	if msgs != nil {
+		x = p.mix(with(*blocks, cur), l.ffnResQ, 1)[0]
+		if p.verify {
+			x = p.controlsAt([]ink2Ref{x}, msgs[3:4], c, 3)[0]
+		} else {
+			x = p.control(x, msgs[3], c, 3)
+		}
+		x = p.rms(x, l.ffnNorm, h, hp.NormEps)
+	} else {
+		x = p.mixNorm(with(*blocks, cur), l.ffnResQ, 1, []ink2Ref{l.ffnNorm})[0]
+	}
+	down, wts := p.moeRows(l, x)
+	if p.verify && s.err == nil {
+		// the combine is folded into the logged post conv
+		kn := hp.ConvKernel
+		out := p.hold(p.T * h)
+		offset := 2*kvDim + h
+		p.fail(p.vd.Ink2PCombineConvLog(down, wts, hp.ExpertsUsed, l.ffnPostConv, at(s.hist[slot], offset*(kn-1)),
+			at(s.convLog[slot], offset*(kn-1+p.T)), out, ffnInp, h, kn, inkling2ConvNorm(kn, ink2Ref{}), p.T))
+		return out
+	}
+	x = p.tmp(p.T * h)
+	if s.err == nil {
+		p.fail(p.pd.Ink2PCombine(down, wts, x, hp.ExpertsUsed, h, p.T))
+	}
+	return p.conv(slot, x, l.ffnPostConv, ink2Ref{}, ffnInp, h, 0, 2*kvDim+h, true)
+}
+
+// ink2Bucket is the device bucketing of one layer's routed ids, shared by its
+// gate/up and down expert GEMMs.

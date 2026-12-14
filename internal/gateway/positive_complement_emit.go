@@ -1,0 +1,196 @@
+package gateway
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"firstfoundation.si/trantor/internal/chatabi"
+	"firstfoundation.si/trantor/internal/negframe"
+)
+
+var positiveComplementSubstitutions atomic.Uint64
+var negframeRewriteSubstitutions atomic.Uint64
+var negationOperatorSubstitutions atomic.Uint64
+
+func positiveComplementEmitEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_POSITIVE_COMPLEMENT"))) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func negframeRewriteEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_NEGFRAME_REWRITE"))) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func negationOperatorEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_NEGATION_OP"))) {
+	case "off", "0", "false", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+func applyNegframeRequestPass(messages []chatabi.Message, traceID string) []chatabi.Message {
+	enabled := negationOperatorEnabled()
+	result := negframe.ReframeResult{}
+	if enabled {
+		messages, result = applyEmitNegationPass(messages)
+		messages = applyPositiveComplementEmit(messages, positiveComplementEmitEnabled())
+		messages = applyMechanicalNegframeRewrite(messages, negframeRewriteEnabled())
+	}
+	if path := reframeJournalPath(); path != "" {
+		arm := "treatment"
+		if !enabled {
+			arm = "control"
+			result.ResidualNegatives = countMessageNegatives(messages)
+		}
+		_ = negframe.AppendReframeJournal(path, negframe.NewReframeJournalSiteRow(traceID, "gateway.negation_operator", arm, result, time.Now()), negframe.DefaultJournalMaxRows)
+	}
+	return messages
+}
+
+func applyEmitNegationPass(messages []chatabi.Message) ([]chatabi.Message, negframe.ReframeResult) {
+	result := negframe.ReframeResult{}
+	for i := range messages {
+		text := messages[i].Content
+		text, admitted, refused := applyRegisteredL1(text)
+		text, exact := substituteRegisteredComplements(text)
+		if admitted+exact > 0 {
+			messages[i].Content = text
+		}
+		result.Applied += admitted + exact
+		result.VerbatimFallback += refused
+	}
+	result.ResidualNegatives = countMessageNegatives(messages)
+	if result.Applied > 0 {
+		negationOperatorSubstitutions.Add(uint64(result.Applied))
+	}
+	return messages, result
+}
+
+func applyRegisteredL1(text string) (string, int, int) {
+	for _, domain := range negframe.Domains() {
+		r := negframe.RewriteL1(text, domain)
+		if r.Admitted > 0 {
+			return r.Text, r.Admitted, r.Refused
+		}
+	}
+	// A structurally recognized but unprovable clause is one refusal, not one per registry domain.
+	for _, domain := range negframe.Domains() {
+		if r := negframe.RewriteL1(text, domain); r.Refused > 0 {
+			return text, 0, 1
+		}
+	}
+	return text, 0, 0
+}
+
+func countMessageNegatives(messages []chatabi.Message) int {
+	total := 0
+	for _, message := range messages {
+		total += len(negframe.Classify("gateway-managed-turn", message.Content))
+	}
+	return total
+}
+
+func applyMechanicalNegframeRewrite(messages []chatabi.Message, enabled bool) []chatabi.Message {
+	if !enabled {
+		return messages
+	}
+	for i := range messages {
+		result := negframe.ReframePass(messages[i].Content)
+		if result.Applied == 0 {
+			continue
+		}
+		messages[i].Content = result.Text
+		negframeRewriteSubstitutions.Add(uint64(result.Applied))
+	}
+	return messages
+}
+
+func applyPositiveComplementEmit(messages []chatabi.Message, enabled bool) []chatabi.Message {
+	if !enabled {
+		return messages
+	}
+	for i := range messages {
+		text, count := substituteRegisteredComplements(messages[i].Content)
+		if count == 0 {
+			continue
+		}
+		messages[i].Content = text
+		positiveComplementSubstitutions.Add(uint64(count))
+	}
+	return messages
+}
+
+func substituteRegisteredComplements(text string) (string, int) {
+	if text == "" {
+		return text, 0
+	}
+	out := text
+	count := 0
+	for _, domain := range negframe.Domains() {
+		for _, member := range domain.Members {
+			pattern := regexp.MustCompile(`(?i)\bnot\s+` + regexp.QuoteMeta(member) + `\b`)
+			out = rewriteProseMatches(out, pattern, func(match string) string {
+				resolution := negframe.ResolvePositive(match, domain)
+				if !resolution.Exact {
+					return match
+				}
+				count++
+				return strings.Join(resolution.Members, " or ")
+			})
+		}
+	}
+	return out, count
+}
+
+// rewriteProseMatches preserves fenced and inline code as opaque request spans.
+func rewriteProseMatches(text string, pattern *regexp.Regexp, replace func(string) string) string {
+	lines := strings.SplitAfter(text, "\n")
+	inFence := false
+	for i, raw := range lines {
+		line, suffix := strings.TrimSuffix(raw, "\n"), ""
+		if strings.HasSuffix(raw, "\n") {
+			suffix = "\n"
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		parts := strings.Split(line, "`")
+		for j := 0; j < len(parts); j += 2 {
+			parts[j] = pattern.ReplaceAllStringFunc(parts[j], replace)
+		}
+		lines[i] = strings.Join(parts, "`") + suffix
+	}
+	return strings.Join(lines, "")
+}
+
+func writePositiveComplementMetrics(b *strings.Builder) {
+	writeHelpType(b, "trantor_positive_complement_substitutions_total",
+		"Exact finite-domain positive complements substituted on the model request path.", "counter")
+	fmt.Fprintf(b, "trantor_positive_complement_substitutions_total %d\n", positiveComplementSubstitutions.Load())
+	writeHelpType(b, "trantor_negframe_rewrite_substitutions_total",
+		"Mechanical negframe substitutions applied on the model request path.", "counter")
+	fmt.Fprintf(b, "trantor_negframe_rewrite_substitutions_total %d\n", negframeRewriteSubstitutions.Load())
+	writeHelpType(b, "trantor_negation_operator_substitutions_total",
+		"Positive-state substitutions applied by the default-on managed-turn negation operator.", "counter")
+	fmt.Fprintf(b, "trantor_negation_operator_substitutions_total %d\n", negationOperatorSubstitutions.Load())
+}

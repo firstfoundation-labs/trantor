@@ -1,0 +1,194 @@
+package selfquery
+
+import (
+	"errors"
+	"strings"
+
+	"firstfoundation.si/trantor/internal/capindex"
+	"firstfoundation.si/trantor/internal/strmatch"
+)
+
+// capabilities.go answers #1500 (C2 of the #1494 "trantor can answer 'what can I
+// do?'" epic): `trantor capabilities [<intent>]` / trantor_capabilities. Unlike `trantor
+// feature query` (Query/Cards above), which surfaces the FULL catalog — dev
+// facts, context-plan/ask-policy cards, every registered MCP tool, capability
+// skills — this surface is deliberately narrower and memory-forward: exactly
+// the three families #1500 names (the memq memory algebra, the self-index
+// verbs, and the kernel shared-path verbs trantor_changes/dos_arbitrate), each
+// carrying the exact call to make. It reuses memoryCards/devSurfaceCards
+// rather than re-deriving them, so the two surfaces never disagree about what
+// a memory driver or a self-index verb IS — they differ only in which cards
+// they choose to rank and how a memory-driver card's Request is shaped.
+//
+// Two request-shape differences from the generic feature-query view matter for
+// #1500's proof criterion:
+//   - a memory-driver card here carries a ready trantor_memory_run call (driver +
+//     intent + apply=false), where trantor feature query deliberately points at
+//     trantor_memory_explain first (see memoryCards' Note) — #1500 explicitly asks
+//     for "a copy-pasteable trantor_memory_run call".
+//   - the two "context hygiene" drivers (clean, compact) get synonym tags
+//     naming the family they belong to, so an intent like "compact my context"
+//     surfaces the driver whose NAME wasn't in the query at all — BOTH ranked to
+//     the top, as the proof asks, not just the one named. As of #3235 rankCards
+//     is the hybrid BM25 + stemming ranker (ranker.go), which now handles the
+//     ubiquitous-tag and morphological cases corpus-wide; this seed is retained
+//     only for the cross-driver SEMANTIC cluster (compact <-> clean), which is
+//     not a morphological variant and so is beyond pure lexical stemming — the
+//     one case still needing a hand link, pending the follow-on embeddings rung.
+
+// CapabilitiesRequest is a capabilities query: Query is optional (an empty
+// query returns every card in stable source/kind/name order, mirroring
+// `trantor index verbs` with no filter); Limit optionally caps the result count.
+type CapabilitiesRequest struct {
+	Query string
+	Limit int
+}
+
+// CapabilitiesResponse is the ranked (or, for an empty query, stably sorted)
+// toolbelt: runtime product outcomes, memory drivers, self-index verbs, and
+// kernel shared-path verbs.
+type CapabilitiesResponse struct {
+	Query string        `json:"query"`
+	Cards []FeatureCard `json:"cards"`
+}
+
+// memoryHygieneSynonyms names, for the two memory drivers that reduce context
+// bloat, the sibling tags that let an intent naming only ONE of them ("compact
+// my context") still surface the other. This is additive to memoryCards'
+// existing tags — it does not change what `trantor feature query` sees, since that
+// surface builds its own card set from c.memoryCards() independently of this
+// augmentation.
+//
+// Post-#3235 this is a DOCUMENTED SEED, not a growing per-driver list: the
+// hybrid ranker's IDF + stemming rungs generalize what a hand list used to do
+// for ubiquitous tags and morphological variants. What survives here is only
+// the compact <-> clean SEMANTIC link (different words, same intent family),
+// which lexical stemming cannot bridge. Do not extend this map to paper over a
+// ranking miss a corpus-wide rung should own; the embeddings follow-on is where
+// broader semantic proximity belongs.
+var memoryHygieneSynonyms = map[string][]string{
+	"clean":   {"context", "hygiene", "compact", "cleanup", "trim"},
+	"compact": {"context", "hygiene", "clean", "cleanup", "trim", "consolidate"},
+}
+
+// Capabilities returns the outcome-forward toolbelt view: runtime product
+// capabilities, memq drivers, `trantor index *` self-index verbs, and kernel
+// shared-path verbs (trantor_changes, dos_arbitrate), ranked by req.Query when
+// non-empty.
+func (c *Catalog) Capabilities(req CapabilitiesRequest) (CapabilitiesResponse, error) {
+	if req.Limit < 0 {
+		return CapabilitiesResponse{}, errors.New("capabilities limit must be non-negative")
+	}
+	q := strings.TrimSpace(req.Query)
+	// Runtime product outcomes lead this query surface. Historically the
+	// command returned only memory algebra and repository-development verbs, so
+	// direct questions such as "token savings" or "turn control" could not
+	// discover trantor's shipped cache, routing, or session-control features.
+	all := runtimeOutcomeCards()
+	for _, card := range c.memoryCards() {
+		all = append(all, withCapabilitiesMemoryRequest(withHygieneSynonyms(card), strmatch.FirstTrimmed(q, "the task at hand")))
+	}
+	all = append(all, c.devSurfaceCards()...)
+	all = append(all, kernelVerbCards()...)
+
+	var cards []FeatureCard
+	if q == "" {
+		cards = append([]FeatureCard(nil), all...)
+		sortCards(cards)
+	} else {
+		cards = rankCards(all, q)
+	}
+	if req.Limit > 0 && len(cards) > req.Limit {
+		cards = cards[:req.Limit]
+	}
+	return CapabilitiesResponse{Query: q, Cards: cards}, nil
+}
+
+// withHygieneSynonyms adds the cross-driver family tags (see
+// memoryHygieneSynonyms) to a memory-driver card; cards for drivers with no
+// entry in the map are returned unchanged.
+func withHygieneSynonyms(c FeatureCard) FeatureCard {
+	driver := strings.TrimPrefix(c.Name, "memory-driver:")
+	extra, ok := memoryHygieneSynonyms[driver]
+	if !ok {
+		return c
+	}
+	c.Tags = cleanTags(append(append([]string(nil), c.Tags...), extra...))
+	return c
+}
+
+// withCapabilitiesMemoryRequest replaces a memory-driver card's Request with a
+// ready-to-run trantor_memory_run call (driver + intent + apply=false — a mutation
+// stays a proposal until an operator authorizes apply=true), per #1500's proof
+// criterion ("a copy-pasteable trantor_memory_run call"). trantor feature query keeps
+// its own explain-first Request untouched; this only affects the card copy
+// returned from Capabilities.
+func withCapabilitiesMemoryRequest(c FeatureCard, intent string) FeatureCard {
+	driver := strings.TrimPrefix(c.Name, "memory-driver:")
+	c.Request = RequestShape{
+		Route:   "mcp/tools-call",
+		MCPTool: "trantor_memory_run",
+		Command: []string{"trantor", "memory", "run", "--driver", driver, "--intent", intent},
+		Arguments: map[string]any{
+			"driver": driver,
+			"intent": intent,
+			"apply":  false,
+		},
+		Note:     "apply=false proposes the effect; pass --apply (or apply=true) to enact it",
+		Executed: false,
+	}
+	return c
+}
+
+// runtimeOutcomeCards adapts the one runtime-safe product catalog into the
+// richer repository self-query shape. Product truth lives in capindex so the
+// installed `trantor capabilities` and `trantor-dev capabilities` cannot drift.
+func runtimeOutcomeCards() []FeatureCard {
+	outcomes := capindex.ProductOutcomes()
+	cards := make([]FeatureCard, 0, len(outcomes))
+	for _, outcome := range outcomes {
+		cards = append(cards, FeatureCard{
+			Kind:      "runtime-capability",
+			Name:      outcome.Name,
+			Summary:   outcome.Summary,
+			Tags:      append([]string(nil), outcome.Tags...),
+			DetailRef: outcome.Detail,
+			Effect:    Effect(outcome.Effect),
+			Source:    "runtime",
+			Witness:   outcome.Witness,
+			Request: RequestShape{
+				Route:    "cli",
+				Command:  append([]string(nil), outcome.Command...),
+				Note:     strings.Join(outcome.Command, " "),
+				Executed: false,
+			},
+		})
+	}
+	return cards
+}
+
+// kernelVerbCards describes the kernel shared-path verbs #1500 names by name:
+// trantor_changes (trantor's own cross-agent change feed) and dos_arbitrate (the
+// external DOS admission kernel's lane-lease verb, which trantor's guard floor
+// allows through read-only but does not implement itself — so it cannot come
+// from toolCards, which only sees trantor's own registered MCP tools).
+func kernelVerbCards() []FeatureCard {
+	return []FeatureCard{
+		card("kernel-verb", "trantor_changes",
+			"drain cross-agent mutation/revocation events since a cursor — reach for this before re-planning a cache over a session shared with other agents",
+			[]string{"live", "kernel", "shared-path", "changes", "cache", "coherence"},
+			"mcp:trantor_changes", EffectRead, "", "gateway.wire", digestOf("kernel-verb:trantor_changes"),
+			RequestShape{Route: "mcp/tools-call", MCPTool: "trantor_changes", Arguments: map[string]any{"since": 0}, Executed: false}),
+		card("kernel-verb", "dos_arbitrate",
+			"ask the external DOS admission kernel whether two workers may run concurrently on this tree without colliding — reach for this before a multi-agent fan-out",
+			[]string{"live", "kernel", "shared-path", "dos", "arbitrate", "lane", "concurrency"},
+			"mcp:dos_arbitrate", EffectRead, "", "dos (external MCP server)", digestOf("kernel-verb:dos_arbitrate"),
+			RequestShape{
+				Route:     "mcp/tools-call",
+				MCPTool:   "dos_arbitrate",
+				Arguments: map[string]any{"lane": "<lane>"},
+				Note:      "external DOS MCP server tool, not implemented by trantor — trantor's guard floor allows it through as a read-only DOS verb",
+				Executed:  false,
+			}),
+	}
+}

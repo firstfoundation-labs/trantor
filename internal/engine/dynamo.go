@@ -1,0 +1,285 @@
+package engine
+
+// dynamo.go - NVIDIA Dynamo interop for issue #38.
+//
+// Dynamo is treated as an external serving control plane. trantor does not fork or
+// import Dynamo internals; it only speaks Dynamo's public OpenAI-compatible
+// frontend for generation and Prometheus metrics for observation. The selected
+// posture is trantor-governs / Dynamo-routes: Dynamo owns P/D worker placement and KV
+// transport, while trantor supplies the EngineDriver dispatch point plus governance and
+// normalized serving telemetry around that ridden pool.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	"firstfoundation.si/trantor/internal/abi"
+
+	"firstfoundation.si/trantor/internal/strmatch"
+)
+
+// DynamoEngineID is the registered engine id for a Dynamo-managed P/D pool.
+const DynamoEngineID = "dynamo"
+
+// DynamoConfig wires one Dynamo frontend through public surfaces only: the
+// OpenAI-compatible /v1 routes for generation and Prometheus /metrics for P/D
+// worker observation.
+type DynamoConfig struct {
+	BaseURL    string
+	Model      string
+	APIKey     string
+	WorkerID   string
+	MetricsURL string
+	Client     *http.Client
+}
+
+// EnvDynamoConfig returns the default Dynamo driver configuration. TRANTOR_DYNAMO_BASE_URL
+// should point at Dynamo's OpenAI-compatible frontend root, usually http://host:port/v1.
+func EnvDynamoConfig() DynamoConfig {
+	return DynamoConfig{
+		BaseURL:    os.Getenv("TRANTOR_DYNAMO_BASE_URL"),
+		Model:      os.Getenv("TRANTOR_DYNAMO_MODEL"),
+		APIKey:     os.Getenv("TRANTOR_DYNAMO_API_KEY"),
+		WorkerID:   envDefault("TRANTOR_DYNAMO_WORKER_ID", "dynamo"),
+		MetricsURL: os.Getenv("TRANTOR_DYNAMO_METRICS_URL"),
+	}
+}
+
+type dynamoEngineState struct {
+	cfg    DynamoConfig
+	client *http.Client
+}
+
+// DynamoEngine is an abi.EngineDriver/LifecycleEngine adapter for a Dynamo-managed
+// P/D serving pool.
+type DynamoEngine struct {
+	oneShotLifecycle[dynamoEngineState]
+}
+
+// NewDynamoEngine builds a Dynamo driver over public Dynamo surfaces.
+func NewDynamoEngine(cfg DynamoConfig) *DynamoEngine {
+	cfg.WorkerID = defaultWorkerID(cfg.WorkerID, "dynamo")
+	client := defaultHTTPClient(cfg.Client)
+	return &DynamoEngine{oneShotLifecycle: newOneShotLifecycle(dynamoEngineState{cfg: cfg, client: client})}
+}
+
+// Caps advertises Dynamo ride-mode support: OpenAI-compatible frontend dispatch,
+// lifecycle streaming, Dynamo metrics normalization, and the honest whole-prefix
+// governance boundary for a ridden engine whose exact KV span API is not exposed.
+func (e *DynamoEngine) Caps() []abi.Capability {
+	return []abi.Capability{
+		"engine.dynamo",
+		"engine.openai",
+		"engine.dynamo.pd-router",
+		"engine.dynamo.metrics",
+		"engine.cache.whole-prefix",
+		abi.EngineLifecycleCap,
+	}
+}
+
+// WeightBearing declares that Dynamo dispatch runs a model-forward, not a deterministic tool.
+func (e *DynamoEngine) WeightBearing() bool { return true }
+
+// Admit submits one request to Dynamo's OpenAI-compatible frontend with stream=true
+// and returns a live request handle. Dynamo owns routing across its P/D pool behind
+// that frontend; trantor stays in front as the governance plane.
+func (e dynamoEngineState) admit(ctx context.Context, c *abi.ToolCall) (abi.EngineRequest, error) {
+	if strings.TrimSpace(e.cfg.BaseURL) == "" {
+		return nil, errors.New("dynamo: TRANTOR_DYNAMO_BASE_URL or DynamoConfig.BaseURL is required")
+	}
+	endpoint, kind, body, err := buildOpenAIRequest(ctx, e.cfg.BaseURL, e.cfg.Model, c)
+	if err != nil {
+		return nil, err
+	}
+	cctx, cancel, resp, err := postStreamingRequest(ctx, e.client, endpoint, e.cfg.APIKey, body, "dynamo", kind)
+	if err != nil {
+		return nil, err
+	}
+	r := &vllmRequest{
+		tokens:   make(chan abi.EngineToken),
+		done:     make(chan struct{}),
+		cancel:   cancel,
+		body:     resp.Body,
+		kind:     kind,
+		call:     c,
+		putCtx:   ctx,
+		engine:   DynamoEngineID,
+		workerID: e.cfg.WorkerID,
+		model:    e.cfg.Model,
+	}
+	go r.pump(cctx)
+	return r, nil
+}
+
+func (e *DynamoEngine) metricsURL() (string, error) {
+	return deriveMetricsURL(e.state.cfg.MetricsURL, e.state.cfg.BaseURL, "dynamo", "TRANTOR_DYNAMO_METRICS_URL", true)
+}
+
+// ScrapeServingMetrics reads Dynamo's Prometheus endpoint and returns one normalized
+// trantor_serving_* row per observed worker.
+func (e *DynamoEngine) ScrapeServingMetrics(ctx context.Context) (DynamoServingMetrics, error) {
+	metricsURL, err := e.metricsURL()
+	if err != nil {
+		return DynamoServingMetrics{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL, nil)
+	if err != nil {
+		return DynamoServingMetrics{}, err
+	}
+	if e.state.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+e.state.cfg.APIKey)
+	}
+	resp, err := e.state.client.Do(req)
+	if err != nil {
+		return DynamoServingMetrics{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return DynamoServingMetrics{}, fmt.Errorf("dynamo: metrics returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	raw, err := readHTTPAdapterResponse(resp.Body, maxHTTPAdapterResponseBytes)
+	if err != nil {
+		return DynamoServingMetrics{}, err
+	}
+	return ParseDynamoPrometheus(e.state.cfg.WorkerID, string(raw)), nil
+}
+
+// DynamoServingMetrics is Dynamo's multi-worker view normalized into trantor's L2
+// serving schema.
+type DynamoServingMetrics struct {
+	Rows []ServingMetricsSnapshot
+}
+
+func (m DynamoServingMetrics) Prometheus() string {
+	return ServingMetricsSnapshots(m.Rows).Prometheus()
+}
+
+// ParseDynamoPrometheus maps Dynamo public Prometheus metrics into trantor_serving_*.
+// It accepts current Dynamo frontend/worker names and a few stable label aliases so
+// the adapter is tolerant of deployment relabeling while still ignoring unknown
+// Dynamo-only metrics.
+func ParseDynamoPrometheus(defaultWorker, text string) DynamoServingMetrics {
+	rows := map[string]*ServingMetricsSnapshot{}
+	type avg struct {
+		sum   float64
+		count float64
+	}
+	prefixRatio := map[string]avg{}
+
+	rowFor := func(s promMetricSample) *ServingMetricsSnapshot {
+		worker := strmatch.FirstNonEmpty(s.labels["worker"], s.labels["worker_id"], s.labels["worker_name"], s.labels["instance"], s.labels["pod"], defaultWorker, "dynamo")
+		role := dynamoRole(strmatch.FirstNonEmpty(s.labels["role"], s.labels["worker_type"], s.labels["component"], s.labels["dynamo_component"], s.labels["worker_role"]))
+		key := worker + "\x00" + role
+		row := rows[key]
+		if row == nil {
+			row = &ServingMetricsSnapshot{Engine: DynamoEngineID, WorkerID: worker, WorkerRole: role}
+			rows[key] = row
+		}
+		return row
+	}
+
+	for _, line := range strings.Split(text, "\n") {
+		s, ok := parsePromMetricSample(line)
+		if !ok {
+			continue
+		}
+		row := rowFor(s)
+		switch s.name {
+		case "dynamo_frontend_worker_last_time_to_first_token_seconds":
+			row.TTFT.Sum += s.value
+			row.TTFT.Count++
+		case "dynamo_frontend_worker_last_inter_token_latency_seconds":
+			row.ITL.Sum += s.value
+			row.ITL.Count++
+			row.TPOT.Sum += s.value
+			row.TPOT.Count++
+		case "dynamo_frontend_worker_active_decode_blocks":
+			addServingGauge(&row.ActiveDecodeBlocks, s.value)
+			row.RequestsRunning += s.value
+		case "dynamo_frontend_worker_active_prefill_tokens":
+			addServingGauge(&row.ActivePrefillTokens, s.value)
+			row.RequestsWaiting += s.value
+		case "dynamo_component_inflight_requests":
+			row.RequestsRunning += s.value
+		case "dynamo_component_requests_total":
+			row.RequestSuccesses += s.value
+		case "dynamo_component_request_duration_seconds_sum":
+			row.Queue.Sum += s.value
+		case "dynamo_component_request_duration_seconds_count":
+			row.Queue.Count += s.value
+		case "dynamo_component_router_kv_hit_rate_sum":
+			a := prefixRatio[servingSnapshotKey(*row)]
+			a.sum += s.value
+			prefixRatio[servingSnapshotKey(*row)] = a
+		case "dynamo_component_router_kv_hit_rate_count":
+			a := prefixRatio[servingSnapshotKey(*row)]
+			a.count += s.value
+			prefixRatio[servingSnapshotKey(*row)] = a
+		case "dynamo_frontend_router_kv_hit_rate":
+			v := s.value
+			if v > 1 && v <= 100 {
+				v = v / 100
+			}
+			row.PrefixCacheHitRatio = &v
+		case "dynamo_frontend_router_queue_pending_requests":
+			row.RequestsWaiting += s.value
+		}
+	}
+
+	out := make([]ServingMetricsSnapshot, 0, len(rows))
+	for _, row := range rows {
+		if a := prefixRatio[servingSnapshotKey(*row)]; a.count > 0 {
+			v := a.sum / a.count
+			if v > 1 && v <= 100 {
+				v = v / 100
+			}
+			row.PrefixCacheHitRatio = &v
+		}
+		out = append(out, *row)
+	}
+	out = sortedServingSnapshots(out)
+	return DynamoServingMetrics{Rows: out}
+}
+
+func addServingGauge(dst **float64, value float64) {
+	if *dst == nil {
+		v := 0.0
+		*dst = &v
+	}
+	**dst += value
+}
+
+func servingSnapshotKey(row ServingMetricsSnapshot) string {
+	return strmatch.FirstNonEmpty(row.Engine, VLLMEngineID) + "\x00" + strmatch.FirstNonEmpty(row.WorkerID, "vllm") + "\x00" + row.WorkerRole
+}
+
+func dynamoRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "prefill", "prefill_worker", "prefill-worker", "prefillworker":
+		return "prefill"
+	case "decode", "backend", "decode_worker", "decode-worker", "decodeworker":
+		return "decode"
+	case "frontend", "front-end", "router":
+		return "router"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+// DefaultDynamoEngine is registered under "dynamo". It is inert until configured
+// with TRANTOR_DYNAMO_BASE_URL or replaced in tests via NewDynamoEngine.
+var DefaultDynamoEngine = NewDynamoEngine(EnvDynamoConfig())
+
+func init() {
+	abi.RegisterEngine(DynamoEngineID, DefaultDynamoEngine)
+}
+
+var (
+	_ abi.LifecycleEngine = (*DynamoEngine)(nil)
+)

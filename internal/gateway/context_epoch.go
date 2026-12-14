@@ -1,0 +1,477 @@
+package gateway
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"firstfoundation.si/trantor/internal/agent"
+)
+
+const contextEpochPartSeparator = "\n\n"
+
+const contextEpochMaxSessions = 4096
+
+// ContextEpochSource is one independently refreshable system-context source: how to
+type ContextEpochSource struct {
+	// Key is the source's stable namespaced identity.
+	Key string
+	// Load observes the source now.
+	Load func(ctx context.Context) (value string, unavailable bool)
+	// Baseline renders the source's contribution to a fresh baseline generation.
+	Baseline func(value string) string
+	Decode   func(stored string) (value string, ok bool)
+	// Update renders the mid-conversation system message when the value changed but the
+	Update func(previous, current string) string
+	// Removed renders a source that disappeared from the context. A nil Removed means
+	Removed func(previous string) string
+}
+
+// ContextEpochSnapshot is the durable comparison state for one admitted source.
+type ContextEpochSnapshot struct {
+	Value   string
+	Removed string
+}
+
+type ContextEpochGeneration struct {
+	Baseline string
+	Snapshot map[string]ContextEpochSnapshot
+}
+
+type ContextEpochOutcome uint8
+
+const (
+	ContextEpochUnchanged ContextEpochOutcome = iota
+	ContextEpochUpdated
+	ContextEpochReplacementReady
+	ContextEpochReplacementBlocked
+	ContextEpochInitializationBlocked
+)
+
+// ContextEpochObservation is the result of observing every source once.
+type ContextEpochObservation struct {
+	Outcome     ContextEpochOutcome
+	Text        string // Outcome == ContextEpochUpdated
+	Snapshot    map[string]ContextEpochSnapshot
+	Generation  ContextEpochGeneration // Outcome == ContextEpochReplacementReady
+	BlockedKeys []string
+}
+
+type ContextEpoch struct {
+	SessionID   string
+	Baseline    string
+	Snapshot    map[string]ContextEpochSnapshot
+	BaselineSeq int64
+}
+
+// ContextEpochPrepared is one turn's epoch decision.
+type ContextEpochPrepared struct {
+	Epoch       ContextEpoch
+	Outcome     ContextEpochOutcome
+	Turnover    bool     // the baseline was replaced this turn
+	Update      string   // mid-conversation system message; empty when none
+	BlockedKeys []string // sources that withheld a decision; empty when none
+}
+
+// ContextEpochStore holds one ContextEpoch per session.
+type ContextEpochStore struct {
+	mu     sync.Mutex
+	epochs map[string]ContextEpoch
+}
+
+// NewContextEpochStore returns an empty store.
+func NewContextEpochStore() *ContextEpochStore {
+	return &ContextEpochStore{epochs: make(map[string]ContextEpoch)}
+}
+
+func (s *ContextEpochStore) Prepare(ctx context.Context, sessionID string, sources []ContextEpochSource, replacementSeq, latestSeq int64) ContextEpochPrepared {
+	if s == nil || strings.TrimSpace(sessionID) == "" {
+		return ContextEpochPrepared{Outcome: ContextEpochInitializationBlocked}
+	}
+	stored, ok := s.Lookup(sessionID)
+	if !ok {
+		obs := RenderContextEpochBaseline(ctx, sources)
+		if obs.Outcome != ContextEpochReplacementReady {
+			// An incomplete baseline is never persisted; the next turn retries.
+			return ContextEpochPrepared{Outcome: obs.Outcome, BlockedKeys: obs.BlockedKeys}
+		}
+		epoch := ContextEpoch{
+			SessionID:   sessionID,
+			Baseline:    obs.Generation.Baseline,
+			Snapshot:    obs.Generation.Snapshot,
+			BaselineSeq: latestSeq,
+		}
+		s.store(epoch)
+		return ContextEpochPrepared{Epoch: epoch, Outcome: ContextEpochReplacementReady, Turnover: true}
+	}
+
+	// Compaction only forces replacement once it has passed the epoch's baseline.
+	if replacementSeq > 0 && replacementSeq <= stored.BaselineSeq {
+		replacementSeq = 0
+	}
+	var obs ContextEpochObservation
+	if replacementSeq > 0 {
+		obs = ReplaceContextEpoch(ctx, sources, stored.Snapshot)
+	} else {
+		obs = ReconcileContextEpoch(ctx, sources, stored.Snapshot)
+	}
+	switch obs.Outcome {
+	case ContextEpochUnchanged, ContextEpochReplacementBlocked, ContextEpochInitializationBlocked:
+		return ContextEpochPrepared{Epoch: stored, Outcome: obs.Outcome, BlockedKeys: obs.BlockedKeys}
+	case ContextEpochReplacementReady:
+		seq := replacementSeq
+		if seq == 0 {
+			seq = latestSeq
+		}
+		epoch := ContextEpoch{
+			SessionID:   sessionID,
+			Baseline:    obs.Generation.Baseline,
+			Snapshot:    obs.Generation.Snapshot,
+			BaselineSeq: seq,
+		}
+		s.store(epoch)
+		return ContextEpochPrepared{Epoch: epoch, Outcome: ContextEpochReplacementReady, Turnover: true}
+	default: // ContextEpochUpdated
+		stored.Snapshot = obs.Snapshot
+		s.store(stored)
+		return ContextEpochPrepared{Epoch: stored, Outcome: ContextEpochUpdated, Update: obs.Text}
+	}
+}
+
+func (s *ContextEpochStore) Reset(sessionID string) {
+	if s == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.epochs, sessionID)
+}
+
+// Lookup returns the session's current epoch.
+func (s *ContextEpochStore) Lookup(sessionID string) (ContextEpoch, bool) {
+	if s == nil {
+		return ContextEpoch{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	epoch, ok := s.epochs[sessionID]
+	return epoch, ok
+}
+
+func (s *ContextEpochStore) store(epoch ContextEpoch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epochs == nil {
+		s.epochs = make(map[string]ContextEpoch)
+	}
+	if _, ok := s.epochs[epoch.SessionID]; !ok && len(s.epochs) >= contextEpochMaxSessions {
+		evictOne(s.epochs)
+	}
+	s.epochs[epoch.SessionID] = epoch
+}
+
+func RenderContextEpochBaseline(ctx context.Context, sources []ContextEpochSource) ContextEpochObservation {
+	entries, blocked := observeContextEpochSources(ctx, sources)
+	if len(blocked) > 0 {
+		return ContextEpochObservation{Outcome: ContextEpochInitializationBlocked, BlockedKeys: blocked}
+	}
+	if dup, ok := duplicateContextEpochKey(sources); ok {
+		return ContextEpochObservation{Outcome: ContextEpochReplacementBlocked, BlockedKeys: []string{dup}}
+	}
+	return ContextEpochObservation{Outcome: ContextEpochReplacementReady, Generation: initializeContextEpoch(entries)}
+}
+
+func ReconcileContextEpoch(ctx context.Context, sources []ContextEpochSource, previous map[string]ContextEpochSnapshot) ContextEpochObservation {
+	entries, _ := observeContextEpochSources(ctx, sources)
+	obs := reconcileContextEpochObservation(entries, previous)
+	if obs.Outcome == ContextEpochUnchanged || obs.Outcome == ContextEpochUpdated {
+		return obs
+	}
+	return replaceContextEpochObservation(entries, previous)
+}
+
+func ReplaceContextEpoch(ctx context.Context, sources []ContextEpochSource, previous map[string]ContextEpochSnapshot) ContextEpochObservation {
+	entries, _ := observeContextEpochSources(ctx, sources)
+	return replaceContextEpochObservation(entries, previous)
+}
+
+type contextEpochEntry struct {
+	source  ContextEpochSource
+	value   string
+	loaded  bool
+	renders string
+}
+
+// observeContextEpochSources loads every source once and names the unavailable keys.
+func observeContextEpochSources(ctx context.Context, sources []ContextEpochSource) ([]contextEpochEntry, []string) {
+	entries := make([]contextEpochEntry, 0, len(sources))
+	var blocked []string
+	for _, source := range sources {
+		entry := contextEpochEntry{source: source}
+		if source.Load != nil {
+			value, unavailable := source.Load(ctx)
+			if unavailable {
+				blocked = append(blocked, source.Key)
+			} else {
+				entry.value, entry.loaded = value, true
+			}
+		} else {
+			blocked = append(blocked, source.Key)
+		}
+		entries = append(entries, entry)
+	}
+	sort.Strings(blocked)
+	return entries, blocked
+}
+
+// initializeContextEpoch renders every loaded entry into a baseline and snapshot.
+func initializeContextEpoch(entries []contextEpochEntry) ContextEpochGeneration {
+	var parts []string
+	snapshot := make(map[string]ContextEpochSnapshot, len(entries))
+	for _, entry := range entries {
+		if !entry.loaded {
+			continue
+		}
+		rendered, ok := entry.renderBaseline()
+		if !ok {
+			return ContextEpochGeneration{}
+		}
+		parts = append(parts, rendered)
+		snapshot[entry.source.Key] = entry.snapshotOf(entry.value)
+	}
+	return ContextEpochGeneration{Baseline: strings.Join(parts, contextEpochPartSeparator), Snapshot: snapshot}
+}
+
+func replaceContextEpochObservation(entries []contextEpochEntry, previous map[string]ContextEpochSnapshot) ContextEpochObservation {
+	var blocked []string
+	for _, entry := range entries {
+		if !entry.loaded {
+			if _, admitted := previous[entry.source.Key]; admitted {
+				blocked = append(blocked, entry.source.Key)
+			}
+		}
+	}
+	if len(blocked) > 0 {
+		sort.Strings(blocked)
+		return ContextEpochObservation{Outcome: ContextEpochReplacementBlocked, BlockedKeys: blocked}
+	}
+	generation := initializeContextEpoch(entries)
+	if generation.Baseline == "" {
+		return ContextEpochObservation{Outcome: ContextEpochReplacementBlocked}
+	}
+	return ContextEpochObservation{Outcome: ContextEpochReplacementReady, Generation: generation}
+}
+
+func reconcileContextEpochObservation(entries []contextEpochEntry, previous map[string]ContextEpochSnapshot) ContextEpochObservation {
+	live := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		live[entry.source.Key] = true
+		if !entry.loaded {
+			continue
+		}
+		stored, admitted := previous[entry.source.Key]
+		if !admitted {
+			continue
+		}
+		if _, ok := entry.compare(stored); !ok {
+			return ContextEpochObservation{Outcome: ContextEpochReplacementReady}
+		}
+	}
+	for _, key := range sortedContextEpochKeys(previous) {
+		if live[key] {
+			continue
+		}
+		if previous[key].Removed == "" {
+			return ContextEpochObservation{Outcome: ContextEpochReplacementReady}
+		}
+	}
+
+	snapshot := make(map[string]ContextEpochSnapshot, len(entries))
+	var updates []string
+	for _, entry := range entries {
+		stored, admitted := previous[entry.source.Key]
+		if !entry.loaded {
+			if admitted {
+				snapshot[entry.source.Key] = stored
+			}
+			continue
+		}
+		if !admitted {
+			rendered, ok := entry.renderBaseline()
+			if !ok {
+				return ContextEpochObservation{Outcome: ContextEpochReplacementBlocked, BlockedKeys: []string{entry.source.Key}}
+			}
+			updates = append(updates, rendered)
+			snapshot[entry.source.Key] = entry.snapshotOf(entry.value)
+			continue
+		}
+		previousValue, ok := entry.compare(stored)
+		if !ok {
+			return ContextEpochObservation{Outcome: ContextEpochReplacementReady}
+		}
+		if previousValue == entry.value {
+			snapshot[entry.source.Key] = stored
+			continue
+		}
+		if entry.source.Update == nil {
+			return ContextEpochObservation{Outcome: ContextEpochReplacementReady}
+		}
+		text, rendered := entry.renderUpdate(previousValue, entry.value)
+		if !rendered {
+			return ContextEpochObservation{Outcome: ContextEpochReplacementBlocked, BlockedKeys: []string{entry.source.Key}}
+		}
+		updates = append(updates, text)
+		snapshot[entry.source.Key] = entry.snapshotOf(entry.value)
+	}
+	for _, key := range sortedContextEpochKeys(previous) {
+		if live[key] {
+			continue
+		}
+		updates = append(updates, previous[key].Removed)
+	}
+	if len(updates) == 0 {
+		return ContextEpochObservation{Outcome: ContextEpochUnchanged}
+	}
+	return ContextEpochObservation{
+		Outcome:  ContextEpochUpdated,
+		Text:     strings.Join(updates, contextEpochPartSeparator),
+		Snapshot: snapshot,
+	}
+}
+
+func (e contextEpochEntry) compare(stored ContextEpochSnapshot) (string, bool) {
+	if e.source.Decode != nil {
+		return e.source.Decode(stored.Value)
+	}
+	return stored.Value, true
+}
+
+func (e contextEpochEntry) snapshotOf(value string) ContextEpochSnapshot {
+	snap := ContextEpochSnapshot{Value: value}
+	if e.source.Removed != nil {
+		snap.Removed = e.source.Removed(value)
+	}
+	return snap
+}
+
+func (e contextEpochEntry) renderBaseline() (string, bool) {
+	if e.source.Baseline == nil {
+		return "", false
+	}
+	return requireContextEpochText(e.source.Key, e.source.Baseline(e.value))
+}
+
+func (e contextEpochEntry) renderUpdate(previous, current string) (string, bool) {
+	return requireContextEpochText(e.source.Key, e.source.Update(previous, current))
+}
+
+func requireContextEpochText(key, text string) (string, bool) {
+	if strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	return text, true
+}
+
+func duplicateContextEpochKey(sources []ContextEpochSource) (string, bool) {
+	seen := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		if seen[source.Key] {
+			return source.Key, true
+		}
+		seen[source.Key] = true
+	}
+	return "", false
+}
+
+func sortedContextEpochKeys(snapshot map[string]ContextEpochSnapshot) []string {
+	keys := make([]string, 0, len(snapshot))
+	for key := range snapshot {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+type ContextEpochGate struct {
+	armed bool
+	store *ContextEpochStore
+	seq   atomic.Int64
+}
+
+func newContextEpochGate(armed bool) *ContextEpochGate {
+	if !armed {
+		return &ContextEpochGate{}
+	}
+	return &ContextEpochGate{armed: true, store: NewContextEpochStore()}
+}
+
+func (g *ContextEpochGate) isArmed() bool { return g != nil && g.armed }
+
+func (g *ContextEpochGate) bind(ctx context.Context, messages []agent.Message) context.Context {
+	if !g.isArmed() || ctx == nil {
+		return ctx
+	}
+	session := prefixReuseSessionFromContext(ctx)
+	if session == "" {
+		return ctx
+	}
+	prepared := g.store.Prepare(ctx, session, gatewayContextEpochSources(messages), 0, g.seq.Add(1))
+	if prepared.Outcome == ContextEpochInitializationBlocked {
+		return ctx
+	}
+	tag := contextEpochCacheTag(session, prepared.Epoch)
+	ctx = withContextEpochTag(ctx, tag)
+	if owner, ok := agent.PrefixCacheIdentityFromContext(ctx); ok {
+		ctx = agent.WithPrefixCacheIdentityEpoch(ctx, owner.Tenant, owner.Agent, tag)
+	}
+	return ctx
+}
+
+func gatewayContextEpochSources(messages []agent.Message) []ContextEpochSource {
+	return []ContextEpochSource{{
+		Key: "gateway/system",
+		Load: func(context.Context) (string, bool) {
+			return leadingSystemContext(messages), leadingSystemContext(messages) == ""
+		},
+		Baseline: func(value string) string { return value },
+		Removed:  func(string) string { return "gateway/system removed" },
+	}}
+}
+
+func leadingSystemContext(messages []agent.Message) string {
+	var parts []string
+	for _, message := range messages {
+		if message.Role != agent.RoleSystem {
+			break
+		}
+		if strings.TrimSpace(message.Content) == "" {
+			continue
+		}
+		parts = append(parts, message.Content)
+	}
+	return strings.Join(parts, contextEpochPartSeparator)
+}
+
+func contextEpochCacheTag(session string, epoch ContextEpoch) string {
+	return session + "@" + strconv.FormatInt(epoch.BaselineSeq, 10)
+}
+
+type contextEpochTagKey struct{}
+
+func withContextEpochTag(ctx context.Context, tag string) context.Context {
+	if ctx == nil || strings.TrimSpace(tag) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, contextEpochTagKey{}, tag)
+}
+
+func contextEpochTagFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tag, _ := ctx.Value(contextEpochTagKey{}).(string)
+	return tag
+}

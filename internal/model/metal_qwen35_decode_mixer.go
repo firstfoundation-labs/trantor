@@ -1,0 +1,56 @@
+//go:build darwin && arm64 && cgo
+
+package model
+
+import (
+	"fmt"
+
+	"firstfoundation.si/trantor/internal/metalgemm"
+)
+
+func (b *metalQwen35GDNSequenceBackend) Qwen35MetalDecodeMixer(s *Session, layer int, xn []float32) ([]float32, qwen35DecodeMixerReceipt, bool, error) {
+	if s == nil || s.M == nil || s.Backend != nil || !s.Q4K || !s.MetalQ4K || s.qwen35HAL == nil ||
+		!s.qwen35HAL.decodeAccepted || layer < 0 || layer >= len(s.qwen35HAL.sequenceLayers) || !s.M.Cfg.isLinearAttnLayer(layer) {
+		return nil, qwen35DecodeMixerReceipt{}, false, nil
+	}
+	if _, err := qwen38MetalQ8RuntimeNames(s.M.Cfg); err != nil {
+		return nil, qwen35DecodeMixerReceipt{}, false, nil
+	}
+	state := b.state(s.qwen35HAL.sequenceLayers[layer])
+	if state == nil {
+		return nil, qwen35DecodeMixerReceipt{}, false, nil
+	}
+	weights, ok := s.M.qwen35MixerDecodeWeights(layer)
+	if !ok {
+		return nil, qwen35DecodeMixerReceipt{}, false, nil
+	}
+	cfg := s.M.Cfg
+	if len(xn) != cfg.HiddenSize {
+		return nil, qwen35DecodeMixerReceipt{}, false, nil
+	}
+	p := func(suffix string) string { return layerName(layer, suffix) }
+	result, nativeReceipt, accepted, err := metalgemm.RunQwen35Decode(metalgemm.Qwen35DecodeRequest{
+		Input:   xn,
+		Weights: weights,
+		State:   state,
+		Panel: metalgemm.GDNPanel{
+			Tokens: 1, Conv1D: s.M.tensor(p("linear_attn.conv1d.weight")), ALog: s.M.tensor(p("linear_attn.A_log")),
+			DTBias: s.M.tensor(p("linear_attn.dt_bias")), Norm: s.M.tensor(p("linear_attn.norm.weight")),
+			RMSNormEpsilon: float32(cfg.RMSNormEps),
+		},
+	})
+	if accepted {
+		s.countMetalGraphCommandBuffer(nativeReceipt.CommandBuffers)
+	}
+	receipt := qwen35DecodeMixerReceipt{
+		CommandBuffers: nativeReceipt.CommandBuffers, Commits: nativeReceipt.Commits, CompletionWaits: nativeReceipt.CompletionWaits,
+		ProjectionDispatches: nativeReceipt.ProjectionDispatches, Quantizers: nativeReceipt.Quantizers, GDNEncoders: nativeReceipt.GDNEncoders,
+		InputUploads: nativeReceipt.InputUploads, FinalReadbacks: nativeReceipt.FinalReadbacks,
+		IntermediateReadbacks: nativeReceipt.IntermediateReadbacks, StateH2DTransfers: nativeReceipt.StateH2DTransfers, StateD2HTransfers: nativeReceipt.StateD2HTransfers,
+		Encoders: nativeReceipt.Encoders, Committed: nativeReceipt.Committed, CompletedWait: nativeReceipt.CompletedWait,
+	}
+	if err == nil && accepted && len(result) != cfg.HiddenSize {
+		return nil, receipt, true, fmt.Errorf("metalgemm: Qwen decode mixer output elements=%d, want %d", len(result), cfg.HiddenSize)
+	}
+	return result, receipt, accepted, err
+}

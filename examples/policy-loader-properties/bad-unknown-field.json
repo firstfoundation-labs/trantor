@@ -1,0 +1,4 @@
+{
+  "version": "trantor-policy/v1",
+  "allows": ["search_web"]
+}

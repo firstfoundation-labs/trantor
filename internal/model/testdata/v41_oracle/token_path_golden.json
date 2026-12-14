@@ -1,0 +1,52 @@
+{
+  "revision": "dba1be0a40aa45a94ad051997016db3960a90277",
+  "note": "Expected token-path values produced by the INDEPENDENT scalar oracle in v41_oracle_test.go (oracleV41* / cpuOracle*) over the reduced in-memory V4.1 fixture built by v41ReducedModel. Never derived from the production forward under test.",
+  "ids": [
+    1,
+    3,
+    5,
+    7
+  ],
+  "vocab": 8,
+  "hidden": 64,
+  "argmax": [
+    0,
+    3,
+    3,
+    6
+  ],
+  "logits": [
+    0.38399535,
+    -0.7093099,
+    0.24614331,
+    -0.35543308,
+    0.015935943,
+    0.089390725,
+    -0.013906404,
+    -0.02659439,
+    -0.6709014,
+    -0.19428518,
+    -0.031568877,
+    0.8269013,
+    -0.6485549,
+    -0.31885424,
+    0.19258419,
+    -0.45229444,
+    0.10638341,
+    0.30277234,
+    -0.8057141,
+    0.6102948,
+    0.47102416,
+    -0.036304627,
+    -0.10195531,
+    -0.011375007,
+    -0.44825393,
+    -0.25027534,
+    -0.5913689,
+    -0.15426415,
+    -0.17270504,
+    0.8634665,
+    0.90589106,
+    -0.7378459
+  ]
+}

@@ -1,0 +1,1001 @@
+// chat.go is the planner seam: provider transcript adapters + a typed
+// message/tool vocabulary + the Planner interface both the live client and the
+// offline mock satisfy. See doc.go for the package's trust framing (this is the
+// host-side loop, not the guarded guest) and the A/B-loop purpose.
+
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"firstfoundation.si/trantor/internal/abi"
+	"firstfoundation.si/trantor/internal/cachemeta"
+	capmatrix "firstfoundation.si/trantor/internal/capabilitymatrix"
+	"firstfoundation.si/trantor/internal/chatabi"
+	"firstfoundation.si/trantor/internal/httptrust"
+	"firstfoundation.si/trantor/internal/model"
+	"firstfoundation.si/trantor/internal/modelroute"
+)
+
+const (
+	RoleSystem    = chatabi.RoleSystem
+	RoleUser      = chatabi.RoleUser
+	RoleAssistant = chatabi.RoleAssistant
+	RoleTool      = chatabi.RoleTool
+	RoleGoal      = chatabi.RoleGoal
+)
+
+type ToolCall = chatabi.ToolCall
+type Func = chatabi.Func
+type Message = chatabi.Message
+type CacheControl = chatabi.CacheControl
+type ToolDef = chatabi.ToolDef
+type ToolDefFunction = chatabi.ToolDefFunction
+
+func AutoWantsGrammar(tools []ToolDef) bool {
+	return chatabi.AutoWantsGrammar(tools)
+}
+
+// Completion is a planner's response for one turn.
+type Completion struct {
+	// NativeBeamSearch is emitted only by the explicit owned CPU search path.
+	NativeBeamSearch *NativeBeamSearchReceipt
+
+	Message            Message
+	FinishReason       string
+	Usage              Usage
+	ProviderCache      *cachemeta.Entry
+	CacheHint          *CacheHintResult // requested/emitted/effective provider-cache receipt
+	Raw                []byte           // the raw response body (transcript witness for the live seam)
+	PreSendQuarantines int              // tool-result payloads held out before provider serialization
+	// PreSendRedactions counts the outbound messages whose content was span-redacted
+	// (rung 5, #572) before provider serialization on the re-marshal path. It mirrors
+	// PreSendQuarantines so a caller can observe that something was redacted, not only
+	// that something was held out. Zero on the default-inert path (TRANTOR_WIRE_REDACT
+	// unset → wirescreen.ActiveRedactor() nil) and on the Anthropic raw-passthrough
+	// path (which forwards req.Raw verbatim and never re-marshals these messages).
+	PreSendRedactions int
+	// PreSendRedactionRecords are the full reversible records behind PreSendRedactions
+	// (#882): each carries the message index, the redactor, the redacted spans, and a
+	// CAS handle to the UNREDACTED original (wirescreen.Restore(ctx, .Original) returns
+	// it byte-exact) — the reversible-on-audit data a count alone cannot give. Nil on
+	// the default-inert and Anthropic-passthrough paths, exactly like the count.
+	PreSendRedactionRecords []TranscriptRedaction
+
+	// Timings is the per-request prefill/decode split a native planner measured,
+	// in llama.cpp server's `timings` shape. Nil when the planner cannot see the
+	// prefill boundary (a buffered remote provider).
+	Timings *Timings
+
+	// NativeDecode is the in-kernel engine's per-request decode anatomy (which
+	// decode path ran, the cohort it rode, its own speculative rounds). Nil for
+	// any planner that is not the native engine.
+	NativeDecode *NativeDecodeSummary
+
+	// Model is the model id the UPSTREAM reported it served this completion with
+	// (the provider response's `model` field), or "" when the provider omitted it.
+	// The /v1/chat/completions proxy echoes this as the response `model` so a client
+	// sees what actually served its request, not merely what the gateway is
+	// configured for — the response half of the request-model pass-through (#82).
+	Model string
+
+	// ToolCallsDropped is the tool-call CONFORMANCE signal: the upstream's raw
+	// finish_reason said it was making tool calls ("tool_calls" / "function_call")
+	// but ZERO structured calls survived parsing + the text-lift fallback. That is
+	// the silent-no-op a non-OpenAI-shaped emitter (e.g. a GLM-5.2 variant that
+	// buries calls in reasoning_content or a non-standard wrapper) would cause:
+	// the agent would proceed as if no tool was invoked and adjudication would be
+	// skipped. Callers MUST treat a dropped turn as a fail-closed condition, not a
+	// benign empty turn — the kernel's permission floor must never be bypassed by a
+	// format it failed to parse. Set by normalizeCompletionToolCalls.
+	ToolCallsDropped bool
+	// ToolCallsDroppedReason is the CLOSED abi.ReasonCode naming WHY a dropped
+	// tool call could not be recovered. It is the typed companion to
+	// ToolCallsDropped so the conformance gate can render a typed refusal with a
+	// closed reason token instead of an opaque gateway error. ReasonNone means
+	// "unspecified" (the generic unparseable-format case); ReasonMalformed names
+	// the specific case of a forced tool_choice whose advertised schema declared
+	// no required properties, so the runtime could not synthesize arguments
+	// (#2088). Set alongside ToolCallsDropped.
+	ToolCallsDroppedReason abi.ReasonCode
+	// ToolCallsDroppedNames lists the unoffered tool names refused when the reason is
+	// ReasonUnknownTool, so the loop can tell the model which call was refused.
+	ToolCallsDroppedNames []string
+	ServiceTier           modelroute.ServiceMode
+	// NativeInference is populated only when the caller explicitly requested a
+	// receipt and this planner executed the model math in-kernel. It is captured at
+	// the logits/decode seam, never reconstructed from text or gateway timing.
+	NativeInference *model.NativeInferenceReceipt
+	InKernelBatch   *InKernelBatchReceipt
+	// VulkanMTP is populated only when this request selected the resident Vulkan
+	// MTP route. It reports actual execution or a typed target-decode downgrade;
+	// callers must not infer execution from planner configuration.
+	VulkanMTP *VulkanMTPExecution
+	// DecodeTrace is populated only for an explicitly requested in-kernel decode.
+	// Its events are authored at the native token-commit seam; proxy text and SSE
+	// fragments are never eligible sources.
+	DecodeTrace *NativeDecodeTrace
+	// NativeDecodeTokenIDs is the lightweight token-ID companion to DecodeTrace.
+	// It is captured at the same commit seam without inspecting logits.
+	NativeDecodeTokenIDs *NativeDecodeTokenIDs
+	// NativeDecodeTopLogprobs is populated only when the caller asked for
+	// per-token top-k logprobs; rows are computed from the sampled logits.
+	NativeDecodeTopLogprobs *NativeDecodeTopLogprobs
+}
+
+const (
+	NativeDecodeTraceSchema      = "trantor.native-decode-trace/1"
+	NativeDecodeTraceEngine      = "trantor-native"
+	NativeDecodeTokenIDsSchema   = "trantor.native-decode-token-ids/1"
+	NativeDecodeTokenIDsEngine   = "trantor-native"
+	NativeForwardSessionStep     = "session_step"
+	NativeForwardStepBatchActive = "step_batch_active"
+	NativeForwardV41BatchStep    = "v41_batch_step"
+)
+
+// NativeDecodeTrace is the versioned, engine-authored timeline of generated-token
+// commits for one buffered in-kernel completion.
+type NativeDecodeTrace struct {
+	Schema string                   `json:"schema"`
+	Engine string                   `json:"engine"`
+	Events []NativeDecodeTraceEvent `json:"events"`
+}
+
+// NativeDecodeTraceEvent records one non-stop generated token after it has been
+// emitted and counted. TokenIndex is 1-based and consecutive within the attempt.
+type NativeDecodeTraceEvent struct {
+	TokenIndex int                  `json:"token_index"`
+	ElapsedNS  int64                `json:"elapsed_ns"`
+	Forward    *NativeForwardTiming `json:"forward,omitempty"`
+}
+
+// NativeForwardTiming binds the direct model-forward wall time to the committed
+// token which caused it. A batch duration is one shared batch wall time;
+// ActiveLanes records how many lanes shared that call.
+type NativeForwardTiming struct {
+	Kind        string `json:"kind"`
+	DurationNS  int64  `json:"duration_ns"`
+	ActiveLanes int    `json:"active_lanes"`
+}
+
+// NativeDecodeTokenIDs is a lightweight ordered receipt for tokens already
+// selected by native decode. It deliberately carries no timing or logprobs;
+// callers bind TokenIDs[i] to the trace event whose TokenIndex is i+1.
+type NativeDecodeTokenIDs struct {
+	Schema   string `json:"schema"`
+	Engine   string `json:"engine"`
+	TokenIDs []int  `json:"token_ids"`
+}
+
+// SampleParams are the per-request sampling overrides a CALLER may attach to one
+// Complete turn. A nil pointer / nil slice means "the caller did not specify this"
+// — the planner keeps its configured default, so an omitted field is byte-for-byte
+// the pre-seam behavior. The pointer fields (not bare values) are what let an
+// EXPLICIT temperature:0 be distinguished from an omitted one: a fixed-default
+// planner like HTTPPlanner already runs temperature 0, so the two only differ when
+// the caller also wants top_p/stop, and a bare float64 could not carry that intent.
+func (c *Completion) ToolCallDropReason() abi.ReasonCode {
+	if c == nil {
+		return abi.ReasonNone
+	}
+	return c.ToolCallsDroppedReason
+}
+
+func (c *Completion) CompletionTokenCount() int {
+	if c == nil {
+		return 0
+	}
+	return c.Usage.CompletionTokens
+}
+
+type SampleParams = chatabi.SampleParams
+
+// Planner is the seam both the live HTTP client and the offline mock satisfy. One
+// Complete call == one model TURN.
+type Planner interface {
+	// Complete sends the running message list + the tool catalog and returns the
+	// assistant's next message (tool calls or a final answer). The optional
+	// SampleOpts carry per-request sampling overrides (max_tokens, temperature,
+	// top_p, top_k, stop) plus the structured/guided-decode carriers (response_format,
+	// logit_bias, provider-native guided fields); with none passed, the planner uses
+	// its configured defaults.
+	Complete(ctx context.Context, messages []Message, tools []ToolDef, opts ...SampleOpt) (*Completion, error)
+	// Model is the model id (for provenance).
+	Model() string
+}
+
+// NativeDecodeTracePlanner marks planners which author token traces at their own
+// native decode seam. Callers use this capability before inference so a proxy or
+// wrapper cannot be mistaken for a native trace source.
+type NativeDecodeTracePlanner interface {
+	Planner
+	NativeDecodeTraceSupported() bool
+}
+
+// ---------------------------------------------------------------------------
+// Live planner — provider API client.
+// ---------------------------------------------------------------------------
+
+// HTTPPlanner drives closed-API and OpenAI-compatible chat endpoints through a
+// provider transcript adapter. base_url selects the provider root; Provider
+// selects the wire shape.
+type HTTPPlanner struct {
+	BaseURL string
+	ModelID string
+	APIKey  string
+	// APIKeyFunc, when non-nil, supplies the upstream credential FRESH on every request
+	// instead of the frozen APIKey string. It is the fix for a short-lived bearer (a Claude
+	// Pro/Max subscription OAuth access token, which the provider rotates roughly hourly):
+	// a planner built once at `trantor guard` startup would otherwise pin the boot-time token
+	// for the whole session and 401 the moment it expires — even after the user re-logs in,
+	// because the refreshed token lands in the on-disk credential file the frozen string
+	// never re-reads. With APIKeyFunc set, the auth path re-resolves the token per request,
+	// so a long session always sends the live credential. A non-empty per-request
+	// UpstreamAPIKey (the transparent passthrough hop) still wins over both; an empty/failed
+	// APIKeyFunc result falls back to the static APIKey. nil leaves the static-key path
+	// byte-for-byte unchanged.
+	APIKeyFunc func() string
+	// ExtraHeaders are trusted host-supplied upstream headers applied after the adapter's
+	// normal auth/content headers. They are for provider account-routing metadata that is
+	// not part of the generic adapter contract, e.g. the ChatGPT-Account-Id header the
+	// Codex ChatGPT backend requires beside its bearer token. Copied per request so callers
+	// can keep their config map immutable by convention.
+	ExtraHeaders map[string]string
+	// ExtraHeadersFunc supplies fresh upstream headers per request, paired with APIKeyFunc
+	// for rotating subscription credentials whose routing metadata lives in the same file
+	// as the token. Dynamic headers override ExtraHeaders on matching names. nil leaves the
+	// static/no-extra-header path unchanged.
+	ExtraHeadersFunc func() map[string]string
+	// AnthropicAuthScheme declares how the Anthropic wire presents this planner's
+	// credential. The zero value (AnthropicAuthAuto) sniffs the token shape, which is
+	// correct for first-party api.anthropic.com and is byte-for-byte the pre-field
+	// behavior. Set AnthropicAuthBearer when BaseURL points at a THIRD-PARTY
+	// Anthropic-compatible endpoint whose tenant credential is not an sk-ant-* token and
+	// is accepted only as a bearer — otherwise the sniff sends x-api-key and the call
+	// 401s. Ignored for every non-Anthropic provider.
+	AnthropicAuthScheme AnthropicAuthScheme
+	// ForceResponsesStream asks a Responses upstream for SSE even when the caller used the
+	// buffered Complete path. Codex's ChatGPT-subscription backend requires stream=true;
+	// ordinary OpenAI API-key Responses traffic leaves this false.
+	ForceResponsesStream bool
+	Provider             Provider
+	Adapter              TranscriptAdapter
+	ExtraBody            json.RawMessage
+	CompletionTokenField string
+	// CacheIntent negotiates provider-owned prompt-cache behavior. Nil preserves the legacy wire.
+	CacheIntent *CacheIntent
+	// OpenAIToolMessagesAsText is an opt-in compatibility mode for OpenAI-compatible
+	// upstreams whose chat template accepts Qwen text tool blocks but rejects native
+	// role=tool continuation messages. Default false preserves the normal OpenAI wire.
+	OpenAIToolMessagesAsText bool
+	SystemPlacement          SystemPlacement
+	Temperature              float64
+	MaxTokens                int
+	// MaxTokensCap clamps the outbound provider request's output-token ceiling after
+	// caller/session sampling overrides. Zero leaves the request unchanged. This is for
+	// OpenAI-compatible providers that reject Claude Code's large default max_tokens even
+	// when the account has no token-rate quota.
+	MaxTokensCap int
+	// ContextWindow is the upstream model's total-token window. Zero means unknown: the
+	// output ceiling is then passed through and recorded with clamp_source window_unknown.
+	// Set by whoever builds the planner, the same way MaxTokensCap is passed in.
+	ContextWindow int
+	// StreamStallTimeout is the inter-byte IDLE-READ deadline on streamed upstream reads
+	// (CompleteStream and StreamAnthropicRaw), replacing the retired TRANTOR_STREAM_STALL_TIMEOUT_S
+	// ambient input (#13608). Zero (unconfigured) defaults to DefaultStreamStallTimeout (60s).
+	// Explicit values in [StreamStallMinTimeout, StreamStallMaxTimeout] ([5s, 600s]) are
+	// honored verbatim; non-positive or out-of-band values fall back to DefaultStreamStallTimeout.
+	// Resolved by streamStallWindow / ResolveStreamStallTimeout.
+	StreamStallTimeout time.Duration
+	// FirstTokenTimeout is the explicit buffered FIRST-TOKEN watchdog override on this planner,
+	// replacing the retired TRANTOR_STREAM_STALL_TIMEOUT_S ambient input (#13608). Zero (unset)
+	// resolves to DefaultStreamStallTimeout (60s, source FirstTokenWatchdogSourceDefault) off-CPU
+	// and CPUBackendFirstTokenWatchdogTimeout (600s, source FirstTokenWatchdogSourceCPUBackend) on
+	// a CPU backend; explicit values in [StreamStallMinTimeout, StreamStallMaxTimeout] ([5s, 600s])
+	// win with FirstTokenWatchdogSourceExplicit, while out-of-band values fall back to the backend
+	// default. Resolved by (*HTTPPlanner).ResolveFirstTokenWatchdog / ResolveFirstTokenWatchdog.
+	FirstTokenTimeout time.Duration
+	// StreamProgressTimeout is the streaming CONTENT-progress deadline (#5486): how long a
+	// stream may stay WARM — keepalives arriving, so the inter-byte deadline never fires —
+	// without one frame that advances the turn. It is the CONFIG-SURFACE home for that knob,
+	// the same shape MaxTokensCap and ForceResponsesStream take: the value is passed IN by
+	// whoever builds the planner (gateway.newConfiguredHTTPPlanner threads every such knob
+	// through in one place) rather than re-read from the process environment.
+	//
+	// Zero — every planner nobody configures — means DefaultStreamProgressTimeout. A NEGATIVE
+	// value DISABLES the deadline, the one escape hatch for a provider whose prefill
+	// legitimately outlasts the window. A positive value outside the [5s, 600s] band falls
+	// back to the default: a window past `trantor guard`'s 600s whole-request ceiling could never
+	// fire, and one under the idle deadline would only mislabel a plain dead socket.
+	// Resolved by streamProgressWindow.
+	StreamProgressTimeout time.Duration
+	// StreamSoftProgressTimeout is the streaming SOFT no-progress DIAGNOSTIC deadline (#10638):
+	// how long a stream may stay silent (no turn-advancing frame, keepalives ignored) before the
+	// gateway captures an elapsed-since-progress / retry-attempt receipt WITHOUT ending a healthy
+	// turn. It always fires BEFORE the destructive StreamProgressTimeout above, which remains the
+	// hard client-survivable ceiling. Zero derives it from the hard window (hard/3); a NEGATIVE
+	// value disables the diagnostic; a positive value is honored when it lands in [5s, hard).
+	// Resolved by streamSoftProgressWindow.
+	StreamSoftProgressTimeout time.Duration
+	// SoftStallNotify, when non-nil, receives the soft-deadline diagnostic described above. It
+	// is the config-surface hook the gateway wires to write a durable incident/checkpoint packet;
+	// nil (every planner nobody configures) means the soft deadline is armed but silently drops
+	// its strike, so behavior is unchanged for callers that never opted in.
+	SoftStallNotify func(SoftProgressStall)
+	Client          *http.Client
+	// MaxBufferedResponseBytes caps buffered upstream HTTP 200 response bodies read by
+	// Complete and CompleteStream's non-SSE fallback before parsing or completion delivery.
+	// Zero or negative values use DefaultMaxBufferedResponseBytes (8 MiB).
+	MaxBufferedResponseBytes int64
+	QuarantineTranscript     bool
+	// LocalFitDisabled keeps a local endpoint's transcript exactly as the caller sent it:
+	// no per-result byte bound, no whole-prompt fit, and no compacted retry. The gateway
+	// sets it because it forwards a client's transcript and owns its own context paging.
+	LocalFitDisabled bool
+	// LlamaSlotAffinity opts this planner into the advisory llama-server prompt-cache hint
+	// (llama_slot_affinity.go): a background GET /props discovers total_slots and, once
+	// known, requests carry cache_prompt:true and no id_slot, leaving slot choice to the
+	// upstream. False (the zero value) sends no probe and leaves the body untouched, so
+	// generic OpenAI-compatible upstreams never see it.
+	LlamaSlotAffinity bool
+	// LlamaSoftSlot opts this planner into soft per-conversation slot choice
+	// (llama_soft_slot.go): id_slot names the conversation's last slot, or the least
+	// recently used idle one, only while that slot is idle; otherwise it is omitted.
+	LlamaSoftSlot bool
+	// LlamaSoftSlotPolicy is SoftSlotPolicyLRU (default, "") or SoftSlotPolicyWait.
+	LlamaSoftSlotPolicy string
+
+	// CoherenceShaper, when non-nil, is applied to the outbound messages just before
+	// the request is marshaled — the GLM52-HOSTED-CACHE-COHERENCE §A4 hook. The agent
+	// loop sets it to a closure that runs SegmentsFromMessages -> ShapeGLMTurnSegment
+	// Witnessed(..., vdso.Default.Revoked) and re-emits the shaped turn, so a refuted
+	// world witness breaks the now-stale provider-prefix span. nil = behavior unchanged
+	// (the default): no shaping, byte-for-byte the prior request path.
+	CoherenceShaper func([]Message) []Message
+
+	// RetryNotify, when non-nil, is called ONCE before each retry of Complete's backoff loop
+	// (i.e. on attempt 1..N-1, never on the first try), with the upcoming attempt index, the
+	// status that triggered the retry (the upstream HTTP status for a 429/5xx, or 0 for a
+	// transient transport error), and the backoff wait about to elapse. It is the observability
+	// hook for the otherwise-INVISIBLE retry window: a 429/5xx storm used to burn up to ~8s of
+	// silent backoff with no log, metric, or debug line. The gateway sets it to a closure that
+	// bumps a retry counter and prints a `trantor-turn … retry` debug line, so an operator sees the
+	// backoff happening instead of a frozen terminal. nil = behavior byte-for-byte unchanged.
+	RetryNotify func(attempt int, status int, wait time.Duration)
+
+	// PendingTurnCheckpoint, when non-nil, is called at the retry boundary of Complete's backoff
+	// loop (on attempt 1..N-1, BEFORE the otherwise-invisible sleep), with the 1-based attempt now
+	// in progress, the last upstream status observed (the 429/5xx that triggered the retry, or 0
+	// for a transient transport error), and the wall-clock instant this turn began (unix nanos).
+	// It is the WRITE-AHEAD durable twin of RetryNotify (#1363, epic #1193): where RetryNotify is
+	// observability that evaporates on exit, this hook records how far the in-flight turn had gotten
+	// so a kill -9 mid-retry resumes at the checkpointed attempt instead of a fresh turn-0. The
+	// agent loop binds it (RunArm) to a closure that writes session.Table.SetPendingTurn keyed on
+	// the run's trace; chat.go stays decoupled from internal/session behind this scalar seam, exactly
+	// like RetryNotify. nil = behavior byte-for-byte unchanged (no checkpoint is written).
+	PendingTurnCheckpoint func(attempt int, lastStatus int, startedAtUnixNano int64)
+
+	// AuthRefreshNotify, when non-nil, is called when a 401 on the rotating-subscription path
+	// is handled — separately from RetryNotify so a token-expiry self-heal is never conflated
+	// with a 429/5xx backoff (different cause, different metric). outcome is "recovered" when a
+	// fresh token was adopted and the call re-sent in place (the live session healed across a
+	// re-login), or "exhausted" when no fresher token appeared within the grace window and the
+	// 401 is about to surface to the wrapped agent (the session is about to drop into its own
+	// /login). It is the observability hook for the otherwise-INVISIBLE token-rotation event —
+	// the single most operationally important guard credential signal. The gateway sets it to a
+	// closure that bumps a per-outcome counter and prints a "trantor-turn auth-refresh" line. nil =
+	// behavior byte-for-byte unchanged (the self-heal itself is independent of the hook).
+	AuthRefreshNotify func(outcome string, attempt int)
+
+	// ForbiddenRetryNotify, when non-nil, is called when a 403's bounded recovery arm resolves —
+	// separately from RetryNotify and AuthRefreshNotify so a transient-permission flap is never
+	// conflated with a 429/5xx backoff or a 401 token rotation (three different causes, three
+	// different metrics). outcome is "recovered" when a retry within the short window returned
+	// 200 (a transient abuse/capacity gate cleared and the live session healed in place instead
+	// of dropping into a spurious /login), or "exhausted" when the window/attempts elapsed still
+	// 403ing (the denial is the permanent entitlement kind and now surfaces with the actionable
+	// answer). It is the observability hook for the otherwise-INVISIBLE transient-403 event that
+	// the 2026-07-03 gem8 storm made visible. The gateway sets it to a closure that bumps a
+	// per-outcome counter and prints a "trantor-turn forbidden-retry" line. nil = behavior
+	// byte-for-byte unchanged (the recovery arm itself is independent of the hook).
+	ForbiddenRetryNotify func(outcome string, attempt int)
+
+	// AccountFailoverFunc, when non-nil, supplies a REPLACEMENT upstream credential when the
+	// current one hits an ACCOUNT-SCOPED wall — a 403 whose body says this credential's
+	// organization (or region/billing) is denied, even though the credential itself is valid
+	// (see classifyUpstream -> RemedyFailoverAccount; the canonical case is the org-OAuth-
+	// disabled 403). No retry or re-login on THIS account can clear such a wall, so the arm
+	// asks for a different account whose org still permits the request. reason is a classified
+	// enum label (never the raw upstream body — the body must not cross this boundary), telling
+	// the func WHY the swap is needed. It returns the new credential (a permitted sibling
+	// account's live token) and ok=true when a failover target exists, or ok=false when there is
+	// none (every sibling is walled/absent) — in which case the 403 surfaces terminally with the
+	// actionable message, exactly as before. The guard builds this closure to enumerate sibling
+	// config homes, pick one on a different, permitted, non-demoted org, and return its live
+	// token; it also STICKILY redirects the per-request APIKeyFunc to the adopted account so the
+	// swap persists across turns (the session heals in place, no restart). nil leaves every path
+	// byte-for-byte unchanged.
+	AccountFailoverFunc func(reason string) (newCred string, ok bool)
+
+	// TransientTargetFunc supplies a distinct replacement credential after a transient
+	// upstream 5xx/529 survives one quick same-target retry. Unlike AccountFailoverFunc,
+	// it MUST NOT mark the current account permanently walled.
+	TransientTargetFunc func(status int) (newCred string, ok bool)
+
+	// IdenticalRetryLimit bounds re-sends of a byte-identical request body after a
+	// generation-class failure: a retryable 500/502/504 or a transport/read error,
+	// including the client timeout. 0 keeps the legacy behaviour (unbounded within the
+	// retry budget); N > 0 allows at most N re-sends, then the call returns
+	// *IdenticalRetryError. A local model that failed to decode a request will fail
+	// the same way again, so resending it only multiplies the wasted decode time.
+	// Backpressure statuses (408/429/503/529), credential rewinds and transient-target
+	// failover keep their existing behaviour.
+	IdenticalRetryLimit int
+
+	// AccountFailoverNotify, when non-nil, is called when the account-failover arm resolves —
+	// separately from the other three notify hooks so an org/region/billing failover is never
+	// conflated with a 429/5xx backoff, a 401 token rotation, or a transient-403 flap (four
+	// distinct causes, four metrics). outcome is "recovered" when a permitted sibling credential
+	// was adopted and the call re-sent in place (the walled session healed onto a working
+	// account), or "exhausted" when no failover target existed and the account-scoped 403 is
+	// about to surface. It is the observability hook for the otherwise-INVISIBLE account-swap
+	// event. The gateway sets it to a per-outcome counter + a "trantor-turn account-failover" line.
+	// nil = behavior byte-for-byte unchanged (the arm itself is independent of the hook).
+	AccountFailoverNotify func(outcome string, attempt int)
+
+	// failoverExhausted is sticky: set once an account-failover attempt reports
+	// AccountFailoverExhausted, read through FailoverExhausted (stop_source.go).
+	failoverExhausted bool
+}
+
+// FailoverExhausted reports whether any account-failover attempt on this planner ended with
+// no replacement target. It is sticky for the planner's lifetime.
+func (p *HTTPPlanner) FailoverExhausted() bool {
+	return p != nil && p.failoverExhausted
+}
+
+// NewHTTPPlanner builds a live planner with a bounded timeout. The per-request
+// timeout defaults to 60s but is overridable via TRANTOR_PLANNER_TIMEOUT_S — a small
+// CPU-served local model (e.g. a 3B through the transformers shim) can take
+// minutes per turn, so the benchmark needs a longer ceiling than a hosted API.
+func NewHTTPPlanner(baseURL, model, apiKey string) *HTTPPlanner {
+	// #8172: Client is built through httptrust, so a declared corporate CA bundle
+	// (TRANTOR_CA_BUNDLE) is honored on the ONE outbound model client — which covers BOTH
+	// paths that reach an upstream, `trantor guard`'s gateway and `trantor serve --stdio`'s MCP
+	// planner. With nothing declared this is byte-for-byte the historical
+	// &http.Client{Timeout: plannerTimeout()}, nil Transport included.
+	return &HTTPPlanner{
+		BaseURL:              baseURL,
+		ModelID:              model,
+		APIKey:               apiKey,
+		Provider:             ProviderOpenAI,
+		Temperature:          0, // as deterministic as a live model allows
+		MaxTokens:            1024,
+		Client:               httptrust.Client(plannerTimeout()),
+		QuarantineTranscript: true,
+	}
+}
+
+// NewProviderHTTPPlanner selects a native provider transcript adapter while
+// preserving NewHTTPPlanner's OpenAI-compatible default.
+func NewProviderHTTPPlanner(provider, baseURL, model, apiKey string) (*HTTPPlanner, error) {
+	pv, ok := ParseProvider(provider)
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q", provider)
+	}
+	p := NewHTTPPlanner(baseURL, model, apiKey)
+	p.Provider = pv
+	if raw := os.Getenv("TRANTOR_PROVIDER_EXTRA_BODY_JSON"); raw != "" {
+		if err := p.SetExtraBodyJSON(raw); err != nil {
+			return nil, err
+		}
+	}
+	if pv == ProviderOpenAI || pv == ProviderXAI {
+		p.OpenAIToolMessagesAsText = envTruthy("TRANTOR_OPENAI_TOOL_MESSAGES_AS_TEXT")
+	}
+	p.MaxTokensCap = envPositiveInt("TRANTOR_PROVIDER_MAX_TOKENS")
+	// A local endpoint's tool call can carry a whole file, past the hosted-API default.
+	if n := envPositiveInt("TRANTOR_PROVIDER_DEFAULT_MAX_TOKENS"); n > 0 {
+		p.MaxTokens = n
+	}
+	return p, nil
+}
+
+func envTruthy(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func envPositiveInt(key string) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// effectiveAPIKey is the credential the upstream hop authenticates with when the
+// caller did not supply a per-request override. It prefers a live APIKeyFunc result
+// (the rotating-token path — see APIKeyFunc) and falls back to the static APIKey when
+// the func is nil or returns empty, so a transient credential-read miss degrades to the
+// boot-time token rather than dropping auth entirely.
+func (p *HTTPPlanner) effectiveAPIKey() string {
+	if p.APIKeyFunc != nil {
+		if k := p.APIKeyFunc(); k != "" {
+			return k
+		}
+	}
+	return p.APIKey
+}
+
+func (p *HTTPPlanner) effectiveExtraHeaders() map[string]string {
+	var out map[string]string
+	add := func(in map[string]string) {
+		for k, v := range in {
+			if strings.TrimSpace(k) == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]string, len(in))
+			}
+			out[k] = v
+		}
+	}
+	add(p.ExtraHeaders)
+	if p.ExtraHeadersFunc != nil {
+		add(p.ExtraHeadersFunc())
+	}
+	return out
+}
+
+// SetExtraBodyJSON validates and installs provider-specific top-level request
+// fields. It is intentionally additive: callers cannot override the canonical
+// model/messages/tools fields that the adapter owns.
+func (p *HTTPPlanner) SetExtraBodyJSON(raw string) error {
+	extra, err := ParseExtraBodyJSON(raw)
+	if err != nil {
+		return err
+	}
+	p.ExtraBody = extra
+	return nil
+}
+
+// ParseExtraBodyJSON validates a JSON object that will be merged into
+// OpenAI-compatible request bodies for serving engines such as vLLM/SGLang.
+func ParseExtraBodyJSON(raw string) (json.RawMessage, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return nil, fmt.Errorf("provider extra body: %w", err)
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("provider extra body must be a JSON object")
+	}
+	for k := range obj {
+		if reservedExtraBodyKey(k) {
+			return nil, fmt.Errorf("provider extra body must not override %q", k)
+		}
+	}
+	normalized, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return normalized, nil
+}
+
+func mergeGuidedDecodeExtraBody(extra json.RawMessage, guided map[string]json.RawMessage) (json.RawMessage, error) {
+	if len(guided) == 0 {
+		return extra, nil
+	}
+	obj := map[string]json.RawMessage{}
+	if len(extra) > 0 {
+		if err := json.Unmarshal(extra, &obj); err != nil {
+			return nil, fmt.Errorf("provider extra body: %w", err)
+		}
+	}
+	for k, v := range guided {
+		if len(v) == 0 {
+			continue
+		}
+		if reservedExtraBodyKey(k) {
+			return nil, fmt.Errorf("provider extra body must not override %q", k)
+		}
+		if _, exists := obj[k]; exists {
+			return nil, fmt.Errorf("provider extra body must not override %q", k)
+		}
+		obj[k] = append(json.RawMessage(nil), v...)
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	normalized, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return normalized, nil
+}
+
+var ErrUnsupportedSamplingParam = errors.New("sampling parameter unsupported for model")
+
+func validateModelSamplingParams(modelID string, explicitTemp bool, topP *float64, extraBody json.RawMessage) error {
+	caps := capmatrix.Lookup(modelID)
+	if explicitTemp && !caps.SupportsSamplingParam("temperature") {
+		return fmt.Errorf("provider request for model %q: %w: %q is not supported", modelID, ErrUnsupportedSamplingParam, "temperature")
+	}
+	if topP != nil && !caps.SupportsSamplingParam("top_p") {
+		return fmt.Errorf("provider request for model %q: %w: %q is not supported", modelID, ErrUnsupportedSamplingParam, "top_p")
+	}
+	if len(extraBody) > 0 {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(extraBody, &obj); err == nil && len(obj) > 0 {
+			keys := make([]string, 0, len(obj))
+			for k := range obj {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if !caps.SupportsSamplingParam(k) {
+					return fmt.Errorf("provider request for model %q: %w: %q is not supported", modelID, ErrUnsupportedSamplingParam, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func reservedExtraBodyKey(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "model", "messages", "input", "tools", "tool_choice", "temperature",
+		"max_tokens", "max_completion_tokens", "max_output_tokens", "top_p", "stop", "stop_sequences",
+		"stream", "stream_options", "store":
+		return true
+	default:
+		return false
+	}
+}
+
+// plannerTimeout is the per-request HTTP timeout, 60s unless TRANTOR_PLANNER_TIMEOUT_S
+// overrides it (clamped to a sane [5s, 1h] band).
+func plannerTimeout() time.Duration {
+	return envClampedTimeout("TRANTOR_PLANNER_TIMEOUT_S", 60*time.Second, 5, 3600)
+}
+
+// Model returns the planner's configured model id (for provenance).
+func (p *HTTPPlanner) Model() string { return p.ModelID }
+
+// ProbeReachability performs a bounded, zero-generation request against the exact
+// configured provider endpoint. It validates the network hop and authentication
+// without creating a model turn: 2xx and request-shape 4xx responses prove the
+// route answered, while auth, throttling, 5xx, and transport failures do not.
+func (p *HTTPPlanner) ProbeReachability(ctx context.Context) (int, error) {
+	adapter, err := NewTranscriptAdapter(p.Provider)
+	if err != nil {
+		return 0, err
+	}
+	endpoint := adapter.Endpoint(p.BaseURL, p.ModelID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodOptions, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	for key, value := range adapter.Headers(p.effectiveAPIKey()) {
+		if !strings.EqualFold(key, "Content-Type") {
+			req.Header.Set(key, value)
+		}
+	}
+	for key, value := range p.effectiveExtraHeaders() {
+		req.Header.Set(key, value)
+	}
+	client := p.Client
+	if client == nil {
+		// A planner built by hand rather than through NewHTTPPlanner still probes over
+		// the declared trust source (#8172); an unconfigured box gets the same plain
+		// client as before.
+		client = httptrust.Client(plannerTimeout())
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode >= 200 && resp.StatusCode < 500 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, fmt.Errorf("provider endpoint returned %s", resp.Status)
+}
+
+// Complete performs one chat-completions round-trip with one backoff retry on a
+// transport error. The optional SampleOpts override the planner's configured
+// sampling defaults for THIS request only: a caller-supplied max_tokens replaces
+// the fixed 1024 ceiling, temperature/top_p/top_k/stop are forwarded to the provider
+// wire. top_k rides only on the providers with a native field (Anthropic, Gemini);
+// OpenAI/xAI/Responses have none, so a top_k for them must go via ExtraBody. An
+// omitted field keeps the planner default, so a no-opt call is identical to the
+// pre-seam behavior.
+func (p *HTTPPlanner) Complete(ctx context.Context, messages []Message, tools []ToolDef, opts ...SampleOpt) (*Completion, error) {
+	comp, err := p.completeOnce(ctx, messages, tools, opts...)
+	if p.localContextRetry(ctx, err) {
+		return p.completeOnce(withLocalCompact(ctx), messages, tools, opts...)
+	}
+	return comp, err
+}
+
+func (p *HTTPPlanner) completeOnce(ctx context.Context, messages []Message, tools []ToolDef, opts ...SampleOpt) (*Completion, error) {
+	offered := offeredToolsFor(ctx, tools)
+	call, err := p.prepareUpstreamContext(ctx, messages, tools, false, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer call.releaseSlot()
+	// Retry on a TRANSIENT transport error OR a retryable status (429 rate-limit,
+	// 5xx overload) with exponential backoff — the live-API-limit failure mode. A
+	// 4xx other than 429 is a request error and is NOT retried. A DETERMINISTIC
+	// transport failure (connection refused, DNS NXDOMAIN, TLS handshake) is a
+	// misconfiguration that a retry cannot fix, so it fails fast without burning the
+	// ~8s backoff budget and is tagged so the gateway can surface its cause (#346).
+	// maxAttempts is the TOTAL number of tries (first attempt + retries). The default is
+	// deliberately generous and operator-tunable (TRANTOR_PLANNER_MAX_ATTEMPTS): a fleet
+	// sharing one upstream account rides out a long 429/529 overload window far better with
+	// more, longer-spaced retries than with a fast give-up.
+	turnStart := time.Now()
+	maxAttempts, deadline, budgetOn := retryBounds(turnStart)
+	_, attemptsPinned := plannerMaxAttemptsPinned()
+	if call != nil && call.maxAttempts > 0 {
+		maxAttempts = call.maxAttempts
+		attemptsPinned = true
+		budgetOn = false
+		deadline = time.Time{}
+	}
+	var rs retryState // shared between-attempt truth (#1358, #1362) — see retry_state.go
+	// A 401 on the pinned/rotating subscription path is recoverable ONCE: the on-disk
+	// OAuth token may have rotated (or been briefly torn) between resolve and send, so we
+	// re-read it fresh and retry. triedAuthRefresh caps that at a single extra attempt so a
+	// genuinely-bad credential still fails fast instead of looping.
+	triedAuthRefresh := false
+	// A 403 gets a bounded, SEPARATE recovery arm (see retry.go): a transient abuse/capacity
+	// gate clears in seconds, so retry a few times across a short window before surfacing the
+	// 403 terminally. fbState tracks that arm's own attempt count + deadline, independent of the
+	// 429/5xx budget so a permanent entitlement 403 can never inherit the multi-hour window.
+	var fbState forbiddenRetryState
+	// A 403 that names an ACCOUNT-SCOPED wall (org OAuth disabled, region, billing) is recoverable
+	// ONCE by swapping to a permitted sibling account — no retry or re-login on THIS credential can
+	// clear it. triedFailover caps that at a single account swap so a run of walled siblings still
+	// fails fast instead of looping through the roster. failoverPending is set when a swap has
+	// happened but is not yet confirmed by a 200, so the "recovered" notify reports a CONFIRMED
+	// heal (fired at the next success), never an optimistic one — mirroring the forbidden arm.
+	triedFailover := false
+	failoverPending := false
+	// A 429 that classifies as an ACCOUNT CAP (session/weekly/usage — isAccountCap429) is
+	// recoverable ONCE by REHOMING the session to a permitted sibling seat: such a cap can hold
+	// for the full 5h/7d reset window (and is often a multi-account/billing condition longer than
+	// it looks), so waiting on the capped seat toward its named reset is expensive when a free
+	// sibling seat could serve the turn now. triedRehome caps that at a single seat swap so a run
+	// of capped siblings still falls through to the cap-aware backoff instead of looping the
+	// roster; rehomePending defers the "rehomed" notify to the confirming 200, mirroring the 403
+	// failover arm. A transient rate_limited throttle (capWait "") never triggers this — it keeps
+	// its seat and rides the short backoff.
+	triedRehome := false
+	rehomePending := false
+	triedTransientRetry := false
+	triedTransientTarget := false
+	// A stream-required refusal is recoverable ONCE by reissuing the same turn as a stream
+	// (see the non-200 branch below). triedStreamRequired caps that at a single reissue so a
+	// genuinely-streaming-but-still-failing upstream surfaces its real error instead of
+	// bouncing between the buffered and streamed arms.
+	triedStreamRequired := false
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			// Write-ahead durable checkpoint (#1363): record how far this turn has gotten
+			// BEFORE the backoff sleep, so a kill -9 during the wait resumes at this attempt
+			// instead of a fresh turn-0. attempt+1 is the 1-based try now in progress (the
+			// PendingTurn.Attempt convention where 1 = first attempt); rs.lastStatus is the
+			// 429/5xx that triggered this retry. nil hook = unchanged.
+			if p.PendingTurnCheckpoint != nil {
+				p.PendingTurnCheckpoint(attempt+1, rs.lastStatus, turnStart.UnixNano())
+			}
+		}
+		// Surface the retry before the silent backoff sleep. A spent time budget stops the
+		// loop, while a cancelled context returns the classified pending status (#2257).
+		stop, err := p.waitBeforeAttempt(ctx, attempt, &rs, deadline, budgetOn)
+		if err != nil {
+			return nil, err
+		}
+		if stop {
+			break
+		}
+		resp, err := p.doAttemptRequest(ctx, call, &rs)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+				if rs.lastStatusErr != nil {
+					return nil, &RetryInterruptedError{Cause: rs.lastStatusErr, Err: ctxErr}
+				}
+				return nil, ctxErr
+			}
+			if uerr := classifyDoError(err, &rs); uerr != nil {
+				return nil, uerr
+			}
+			if ierr := rs.noteIdenticalFailure(ctx, p, call.body, 0, err); ierr != nil {
+				return nil, ierr
+			}
+			continue
+		}
+		var raw []byte
+		if resp.StatusCode != http.StatusOK {
+			raw, _ = io.ReadAll(io.LimitReader(resp.Body, p.maxRejectedResponseBytes()))
+			resp.Body.Close()
+			// A stream-required refusal (a stream-only OpenAI-compatible gateway rejecting a
+			// buffered request) is NOT a backoff: reissue the IDENTICAL turn with stream:true.
+			// Delegate to CompleteStream, which re-runs prepareUpstream with the stream flag and
+			// parses the SSE into the same Completion shape — so the buffered caller self-heals
+			// on a wire it already knows how to read, exactly once, instead of resending the
+			// unacceptable buffered body until the retry budget drains. Only a streaming-capable
+			// planner can heal this way; an incapable one falls through to the classified error.
+			if !triedStreamRequired && p.StreamingSupported() &&
+				classifyUpstream(resp.StatusCode, raw, resp.Header) == RemedyStreamRequired {
+				triedStreamRequired = true
+				notifyImmediateStatusRetry(p, attempt, resp.StatusCode)
+				return p.CompleteStream(ctx, nil, messages, tools, func(dst *SampleParams) { *dst = call.sampleParams })
+			}
+			transientRetryTried := triedTransientRetry
+			transientTargetTried := triedTransientTarget
+			retry, rewind, statusErr := call.handleRejectedResponse(ctx, p, &rs, resp, raw, attempt, rejectedResponseRetry{
+				triedAuthRefresh: &triedAuthRefresh, forbidden: &fbState,
+				triedRehome: &triedRehome, rehomePending: &rehomePending,
+				triedFailover: &triedFailover, failoverPending: &failoverPending,
+				triedTransientRetry: &triedTransientRetry, triedTransientTarget: &triedTransientTarget,
+				recordRefreshState: true, bodyCap: 200,
+			})
+			if statusErr != nil {
+				return nil, statusErr
+			}
+			if rewind && (!attemptsPinned || (p.TransientTargetFunc != nil && (!transientRetryTried || !transientTargetTried))) {
+				attempt--
+			}
+			if retry {
+				continue
+			}
+		} else {
+			var readErr error
+			raw, readErr = readBufferedResponseBody(resp.Body, p.maxBufferedResponseBytes(), call.adapter.Provider(), resp.StatusCode)
+			resp.Body.Close()
+			if readErr != nil {
+				if errors.Is(readErr, context.Canceled) {
+					return nil, readErr
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+					return nil, ctxErr
+				}
+				if errors.Is(readErr, ErrUpstreamResponseTooLarge) {
+					return nil, readErr
+				}
+				// A 200 with a truncated/unreadable body has not produced a completion yet,
+				// so it is safe to spend the same shared attempt budget used for a
+				// transport glitch. The successful status supersedes any older retryable
+				// status: if every remaining read fails, surface this final wrapped cause.
+				rs.noteTransportGlitch(fmt.Errorf("planner: %s: read body: %w", call.adapter.Provider(), readErr))
+				rs.lastStatusErr = nil
+				if ierr := rs.noteIdenticalFailure(ctx, p, call.body, 0, rs.lastErr); ierr != nil {
+					return nil, ierr
+				}
+				continue
+			}
+		}
+		// A 200 after the 403 arm fired is a CONFIRMED transient-403 self-heal: the abuse/capacity
+		// gate cleared and the live session healed in place instead of dropping into a spurious
+		// /login. Report it once (fired is one-way, so a later success cannot double-count).
+		fbState.noteRecovered(p, attempt)
+		// A 200 after an account swap is a CONFIRMED failover heal: the walled session adopted a
+		// permitted sibling account and completed the turn in place instead of surfacing a futile
+		// /login. Report it once (failoverPending is one-way here).
+		if failoverPending {
+			notifyAccountFailover(p, AccountFailoverRecovered, attempt)
+			failoverPending = false
+		}
+		// A 200 after a 429-account-cap seat rehome is a CONFIRMED rehome: the capped session
+		// adopted a permitted sibling seat and completed the turn in place instead of sleeping
+		// toward a hours-away reset. Report it once (rehomePending is one-way here).
+		notifyRehomeRecovered(p, &rehomePending, attempt)
+		if call.responsesStreamed {
+			decoded, derr := openAIResponsesSSEFinalResponse(raw)
+			if derr != nil {
+				return nil, fmt.Errorf("planner: %s stream: %w", call.adapter.Provider(), derr)
+			}
+			raw = decoded
+		}
+		comp, err := p.finalizeBufferedCompletion(call, raw, offered)
+		if err != nil {
+			return nil, err
+		}
+		return comp, nil
+	}
+	return nil, rs.exhausted("planner: failed after retries")
+}
+
+func (p *HTTPPlanner) doAttemptRequest(ctx context.Context, call *upstreamCall, rs *retryState) (*http.Response, error) {
+	if err := call.admitSoftResidency(ctx, p); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", call.url, bytes.NewReader(call.body))
+	if err != nil {
+		return nil, err
+	}
+	call.applyHeaders(req)
+	finishProvider := BeginProviderCall(req)
+	if call.responsesStreamed {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	rs.markAttemptStart()
+	resp, err := p.Client.Do(req)
+	finishProvider(providerResponseStatus(resp), err)
+	return resp, err
+}
+
+func (p *HTTPPlanner) finalizeBufferedCompletion(call *upstreamCall, raw []byte, offered OfferedTools) (*Completion, error) {
+	var comp *Completion
+	var err error
+	if fields, ok := call.adapter.(responseFieldsParser); ok {
+		comp, err = fields.parseResponseFields(raw)
+	} else {
+		comp, err = call.adapter.ParseResponse(raw)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("planner: %s: %w", call.adapter.Provider(), err)
+	}
+	comp = normalizeCompletionToolCalls(comp, offered)
+	attachProviderReportedCost(comp, raw)
+	p.attachProviderCacheTelemetry(comp, call.body, call.adapter.Provider())
+	if call.cacheHint.Requested != nil {
+		hint := call.cacheHint
+		comp.CacheHint = &hint
+	}
+	comp.Raw = raw
+	comp.PreSendQuarantines = call.quarantined
+	comp.PreSendRedactions = call.redacted
+	comp.PreSendRedactionRecords = call.redactions
+	if p.PendingTurnCheckpoint != nil {
+		p.PendingTurnCheckpoint(0, 0, 0)
+	}
+	return comp, nil
+}
+
+func (p *HTTPPlanner) transcriptAdapter() (TranscriptAdapter, error) {
+	if p.Adapter != nil {
+		return p.Adapter, nil
+	}
+	// An explicitly declared Anthropic auth scheme has to reach the adapter, which is
+	// the only place the credential is turned into a header. An empty scheme falls
+	// through to the generic constructor, so the default path is unchanged.
+	if p.Provider == ProviderAnthropic && p.AnthropicAuthScheme != AnthropicAuthAuto {
+		return NewAnthropicTranscriptAdapter(p.AnthropicAuthScheme), nil
+	}
+	return NewTranscriptAdapter(p.Provider)
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) > n {
+		return string(b[:n]) + "..."
+	}
+	return string(b)
+}

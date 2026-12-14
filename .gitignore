@@ -1,0 +1,22 @@
+# Local runtime and state
+.trantor/
+*.log
+*.tmp
+
+# Build artifacts and binaries
+/trantor
+/trantor.exe
+/trantor-engine
+/trantor-engine.exe
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

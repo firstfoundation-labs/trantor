@@ -1,0 +1,297 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"firstfoundation.si/trantor/internal/compute"
+)
+
+type v41RouterTopKFunc func(layer int, logits, correctionBias []float32, cfg v41RouterConfig, full bool) ([]routePick, error)
+
+var errV41DeviceRouteResult = errors.New("model: invalid selected V4.1 device route result")
+
+func v41RouteForGeometryWith(layer int, logits, correctionBias []float32, cfg v41RouterConfig, full bool, device v41RouterTopKFunc) ([]routePick, error) {
+	if device == nil {
+		return v41RouteForGeometry(logits, correctionBias, cfg, full)
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	picks, err := device(layer, logits, correctionBias, cfg, full)
+	if err != nil {
+		return nil, err
+	}
+	if len(picks) != cfg.TopK {
+		return nil, &v4RouteError{Field: "device_route", Reason: errV41DeviceRouteResult.Error()}
+	}
+	return picks, nil
+}
+
+func v41DeviceRoute(op compute.V41RouterTopKBackend, logits, bias compute.Tensor, rows int, cfg v41RouterConfig, full, hasBias bool) ([][]routePick, error) {
+	rowsOut, _, err := v41DeviceRouteCore(op, logits, bias, rows, cfg, full, hasBias)
+	return rowsOut, err
+}
+
+func v41DeviceRouteCore(op compute.V41RouterTopKBackend, logits, bias compute.Tensor, rows int, cfg v41RouterConfig, full, hasBias bool) ([][]routePick, bool, error) {
+	got, err := op.V41RouterTopK(logits, bias, rows, cfg.Experts, cfg.TopK, cfg.RouteScale, full, hasBias)
+	var fault *compute.V41RouterTopKFault
+	numericFault := errors.As(err, &fault)
+	completed := err == nil || numericFault
+	if numericFault {
+		return nil, completed, v41RouterFaultError(fault)
+	}
+	if err != nil {
+		return nil, completed, err
+	}
+	out, err := v41RoutePicksFromDevice(got, rows, cfg)
+	return out, completed, err
+}
+
+func v41RoutePicksFromDevice(got compute.V41RouterPicks, rows int, cfg v41RouterConfig) ([][]routePick, error) {
+	if len(got.Experts) != rows*cfg.TopK || len(got.Weights) != rows*cfg.TopK {
+		return nil, &v4RouteError{Field: "device_route", Reason: errV41DeviceRouteResult.Error()}
+	}
+	out := make([][]routePick, rows)
+	picks := make([]routePick, len(got.Experts))
+	for row := range out {
+		start, end := row*cfg.TopK, (row+1)*cfg.TopK
+		out[row] = picks[start:end:end]
+		for slot := range out[row] {
+			i := row*cfg.TopK + slot
+			e, w := int(got.Experts[i]), got.Weights[i]
+			if e < 0 || e >= cfg.Experts || !finite32(w) {
+				return nil, &v4RouteError{Field: "device_route", Reason: errV41DeviceRouteResult.Error()}
+			}
+			out[row][slot] = routePick{expert: e, weight: w}
+		}
+	}
+	return out, nil
+}
+
+func v41RouterFaultError(f *compute.V41RouterTopKFault) error {
+	switch f.Stage {
+	case compute.V41RouterTopKStageLogit:
+		return &v4RouteError{Field: "logits", Reason: fmt.Sprintf("non-finite value at expert %d", f.Expert)}
+	case compute.V41RouterTopKStageScore:
+		return &v4RouteError{Field: "logits", Reason: fmt.Sprintf("non-finite score at expert %d", f.Expert)}
+	case compute.V41RouterTopKStageBias:
+		return &v4RouteError{Field: "correction_bias", Reason: fmt.Sprintf("non-finite value at expert %d", f.Expert)}
+	case compute.V41RouterTopKStageSelection:
+		return &v4RouteError{Field: "selection_score", Reason: fmt.Sprintf("non-finite value at expert %d", f.Expert)}
+	case compute.V41RouterTopKStageNormalization:
+		return &v4RouteError{Field: "normalization", Reason: "selected score sum must be finite and positive"}
+	case compute.V41RouterTopKStageWeight:
+		return &v4RouteError{Field: "weight", Reason: fmt.Sprintf("non-finite result for expert %d", f.Expert)}
+	}
+	return &v4RouteError{Field: "device_route", Reason: f.Error()}
+}
+
+func (s *Session) v41RouterTopKFunc() v41RouterTopKFunc { return s.v41BindRouterTopK().ordinary }
+
+func (s *Session) v41BindRouterTopK() v41BoundRouterTopK {
+	if !s.v41DeviceSumAvailable() {
+		return v41BoundRouterTopK{}
+	}
+	boundBackend := s.Backend
+	op, ok := boundBackend.(compute.V41RouterTopKBackend)
+	if !ok || !op.V41RouterTopKAvailable() {
+		return v41BoundRouterTopK{}
+	}
+	core := func(layer int, logits, correctionBias []float32, cfg v41RouterConfig, full bool, residentInput *v41RouterResidentInput) ([]routePick, error) {
+		rows, err := v41SelectedRouterRows(s, op, layer, logits, correctionBias, 1, cfg, full, residentInput, nil)
+		if err != nil {
+			return nil, err
+		}
+		return rows[0], nil
+	}
+	ordinary := func(layer int, logits, bias []float32, cfg v41RouterConfig, full bool) ([]routePick, error) {
+		return core(layer, logits, bias, cfg, full, nil)
+	}
+	return v41BoundRouterTopK{ordinary: ordinary, core: core, owner: s, model: s.M, backend: boundBackend}
+}
+
+func v41SelectedRouterRows(s *Session, op compute.V41RouterTopKBackend, layer int, logits, correctionBias []float32, count int, cfg v41RouterConfig, full bool, residentInput *v41RouterResidentInput, scopeValid func() bool) ([][]routePick, error) {
+	return v41SelectedDeviceCall(s, layer, "v41-router-topk", func(stage *string) (result [][]routePick, cause error) {
+		ownerBackend := s.Backend
+		ownedComplete := false
+		if residentInput != nil {
+			defer func() {
+				failed := !ownedComplete || cause != nil
+				if failed {
+					defer func() { _ = recover() }()
+				}
+				value, present := residentInput.loan.releasePresent()
+				if !failed && present {
+					panic(value)
+				}
+			}()
+		}
+		result, cause = func() (result [][]routePick, cause error) {
+			var owned []compute.Tensor
+			bodyComplete := false
+			defer func() {
+				failed := !bodyComplete || cause != nil
+				var cleanup v41ProjectionCleanup
+				for i := len(owned) - 1; i >= 0; i-- {
+					func() {
+						complete := false
+						defer func() {
+							value := recover()
+							if !complete && !cleanup.present {
+								cleanup.value, cleanup.present = value, true
+							}
+						}()
+						if scopeValid != nil {
+							ownerBackend.Free(owned[i])
+						} else {
+							s.Backend.Free(owned[i])
+						}
+						complete = true
+					}()
+				}
+				if !failed && cleanup.present {
+					panic(cleanup.value)
+				}
+				if !failed && scopeValid != nil && !scopeValid() {
+					cause = errV41RouterProjectionScope
+				}
+			}()
+			result, cause = func() ([][]routePick, error) {
+				if scopeValid != nil && !scopeValid() {
+					return nil, errV41RouterProjectionScope
+				}
+				if err := cfg.validate(); err != nil {
+					return nil, err
+				}
+				width := len(logits)
+				if count != 1 {
+					n, ok := checkedMulInt(count, cfg.Experts)
+					if count <= 0 || !ok || residentInput != nil || len(logits) != n {
+						return nil, errV41DeviceRouteResult
+					}
+					width = cfg.Experts
+				}
+				if residentInput != nil {
+					if residentInput.loan.valid == nil || !residentInput.loan.valid() {
+						return nil, errV41RouterProjectionScope
+					}
+					lt := residentInput.tensor
+					if lt.Buf() == nil || lt.Backend() != s.Backend || lt.Dtype != compute.F32 || lt.Layout != compute.RowMajor || lt.Quant != nil || len(lt.Shape) != 2 || lt.Shape[0] != 1 {
+						return nil, errV41DeviceRouteResult
+					}
+					width = lt.Shape[1]
+				}
+				if width != cfg.Experts {
+					return nil, &v4RouteError{Field: "logits", Reason: fmt.Sprintf("width %d, want %d", width, cfg.Experts)}
+				}
+				hasBias := len(correctionBias) != 0
+				if hasBias && len(correctionBias) != cfg.Experts {
+					return nil, &v4RouteError{Field: "correction_bias", Reason: fmt.Sprintf("width %d does not match experts width %d", len(correctionBias), cfg.Experts)}
+				}
+				var lt compute.Tensor
+				if residentInput == nil {
+					*stage = "logit upload"
+					lt = s.uploadHostF32([]int{count, cfg.Experts}, logits, compute.MemoryActivation, "V4.1 router logits")
+					owned = append(owned, lt)
+				} else {
+					lt = residentInput.tensor
+				}
+				if scopeValid != nil && !scopeValid() {
+					return nil, errV41RouterProjectionScope
+				}
+				*stage = "bias upload"
+				bt, transient := s.v41RouterBiasTensor(layer, correctionBias)
+				if transient {
+					owned = append(owned, bt)
+				}
+				if scopeValid != nil && !scopeValid() {
+					return nil, errV41RouterProjectionScope
+				}
+				*stage = "router-topk"
+				if residentInput != nil {
+					*stage = "projection/router command window"
+				}
+				rows, completed, err := v41DeviceRouteCore(op, lt, bt, count, cfg, full, hasBias)
+				if residentInput != nil {
+					*residentInput.completed = completed
+				}
+				if err != nil {
+					return nil, err
+				}
+				if residentInput != nil && !residentInput.loan.valid() {
+					return nil, errV41RouterProjectionScope
+				}
+				if scopeValid != nil && !scopeValid() {
+					return nil, errV41RouterProjectionScope
+				}
+				return rows, nil
+			}()
+			bodyComplete = true
+			return
+		}()
+		ownedComplete = true
+		return
+	})
+}
+
+func (s *Session) v41RouterBiasTensor(layer int, correctionBias []float32) (bt compute.Tensor, transient bool) {
+	bias := []float32{0}
+	hasBias := len(correctionBias) != 0
+	if hasBias {
+		bias = correctionBias
+	}
+	name := layerName(layer, "ffn.gate.e_score_correction_bias")
+	if hasBias && s.modelWeightsHeld && s.halW != nil {
+		meta, present := s.M.manifest[name]
+		bytes, valid := checkedMulInt(len(bias), 4)
+		if present && valid && strings.EqualFold(meta.Dtype, "F32") &&
+			len(meta.Shape) == 1 && meta.Shape[0] == len(bias) && meta.Nbytes == bytes &&
+			meta.Offset >= 0 && meta.Offset <= len(s.M.raw) && bytes <= len(s.M.raw)-meta.Offset {
+			canonical := s.M.tensor(name)
+			if &canonical[0] == &bias[0] {
+				return s.weightHAL(name), false
+			}
+		}
+	}
+	return s.uploadHostF32([]int{len(bias)}, bias, compute.MemoryActivation, "V4.1 router correction bias"), true
+}
+
+func (m *Model) v41ColdRouterPanel(layer int, logits, bias []float32, rows int, cfg v41RouterConfig, full bool, scratch *v41ProjScratch) ([][]routePick, bool, error) {
+	if rows <= 1 || scratch == nil || m.expertRouteObs != nil || m.expertRouteEventObs != nil || strings.TrimSpace(os.Getenv(ExpertRouteTraceEnv)) != "" {
+		return nil, false, nil
+	}
+	count, ok := checkedMulInt(rows, cfg.Experts)
+	if !ok || len(logits) != count {
+		return nil, false, nil
+	}
+	binding := scratch.projectionRoute
+	s := binding.nativeOwner(m, scratch, cfg, full, layer)
+	if s == nil || processExpertRouteSink() != nil {
+		return nil, false, nil
+	}
+	op, ok := binding.nativeRouter.backend.(compute.V41RouterTopKBackend)
+	if !ok {
+		return nil, false, nil
+	}
+	state, scope, epoch, backend := s.v41Forward, s.backendExecutionScope, s.cacheGeometryEpoch, s.Backend
+	valid := func() bool {
+		return binding.nativeOwner(m, scratch, cfg, full, layer) == s && s.v41Forward == state && s.backendExecutionScope == scope &&
+			s.cacheGeometryEpoch == epoch && s.Backend == backend && m.expertRouteObs == nil && m.expertRouteEventObs == nil &&
+			strings.TrimSpace(os.Getenv(ExpertRouteTraceEnv)) == "" && processExpertRouteSink() == nil
+	}
+	out := make([][]routePick, rows)
+	for start := 0; start < rows; {
+		n := min(v41ProjPanelRowChunk, rows-start)
+		end := start + n
+		picks, err := v41SelectedRouterRows(s, op, layer, logits[start*cfg.Experts:end*cfg.Experts], bias, n, cfg, full, nil, valid)
+		if err != nil {
+			return nil, true, err
+		}
+		copy(out[start:end], picks)
+		start = end
+	}
+	return out, true, nil
+}

@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to Trantor are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Initial public release preparation.
+
+## [v0.1.0] - 2026-12-14
+
+### Added
+- Single-binary Go+CUDA/Metal local inference runtime (`firstfoundation.si/trantor/cmd/trantor`).
+- Fail-closed tool-call policy floors (`policy.json`).
+- Measured benchmark suite (`docs/benchmarks/README.md`).
