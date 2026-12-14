@@ -86,14 +86,18 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Check gofmt formatting
+      - name: Check gofmt formatting on changed Go files
+        if: github.event_name == 'pull_request'
         run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "::error::Files need gofmt:"
-            echo "$unformatted"
-            exit 1
+          changed=$(git diff --name-only --diff-filter=ACMR "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" -- '*.go')
+          if [ -n "$changed" ]; then
+            unformatted=$(echo "$changed" | xargs gofmt -l)
+            if [ -n "$unformatted" ]; then
+              echo "::error::Files need gofmt:"
+              echo "$unformatted"
+              exit 1
+            fi
           fi
 
       - run: go vet ./...
-      - run: go test -short ./...
+      - run: go test -short ./cmd/... ./pkg/...

@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release preparation.
 
+## [v0.1.1] - 2026-12-14
+
+### Fixed
+- Scrubbed remaining internal companion repository references from public export strings.
+- Fixed `pr-target-guard.yml` YAML block scalar indentation and `public-ci.yml` branch triggers (`release`, `next`, `nightly`).
+
 ## [v0.1.0] - 2026-12-14
 
 ### Added

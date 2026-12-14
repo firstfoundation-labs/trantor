@@ -29,7 +29,6 @@ jobs:
           gh api "repos/${REPO}/pulls/${PR_NUMBER}" -X PATCH -f base="next"
           MARKER="<!-- trantor-retarget-to-next -->"
           if ! gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq '.[].body' | grep -Fq "${MARKER}"; then
-            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body \
-              "${MARKER}
-Thanks for contributing to Trantor! Because \`${ORIG_BASE}\` is an automated release channel (\`release\` holds milestone tags and \`nightly\` is a rolling daily snapshot), we retargeted this pull request to \`next\` (our human integration branch)."
+            BODY=$(printf '%s\nThanks for contributing to Trantor! Because `%s` is an automated release channel (`release` holds milestone tags and `nightly` is a rolling daily snapshot), we retargeted this pull request to `next` (our human integration branch).' "${MARKER}" "${ORIG_BASE}")
+            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "${BODY}"
           fi

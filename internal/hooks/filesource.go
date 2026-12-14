@@ -223,10 +223,10 @@ func classifyFileWith(fp fileProbe, p string) string {
 
 func opsArtifactReason(fp fileProbe, p string) string {
 	if opsMarkerFile(fp, p) {
-		return "operational status/reservation artifact (trantor:operator-private / trantor:operator-private marker) — move to trantor-companion / trantor-private or keep it gitignored"
+		return "operational status/reservation artifact (trantor:operator-private / trantor:operator-private marker) — move to trantor-companion / trantor-companion or keep it gitignored"
 	}
 	if opsLooseDoc(p) {
-		return "operational status/reservation artifact (loose ops doc) — mark it trantor:operator-private and move to trantor-companion / trantor-private, or put a curated note under docs/notes/"
+		return "operational status/reservation artifact (loose ops doc) — mark it trantor:operator-private and move to trantor-companion / trantor-companion, or put a curated note under docs/notes/"
 	}
 	return ""
 }
