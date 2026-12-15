@@ -93,6 +93,7 @@ func (v *VDSO) Revoke(witness string) (evicted int) {
 	v.ensureRevokedStateLocked()
 	epoch := atomic.AddUint64(&v.trustEpoch, 1)
 	v.rememberRevokedLocked(witness, epoch)
+	v.clearInflightLocked()
 	var revokedJobs []emitJob
 	for el := v.lru.Front(); el != nil; {
 		next := el.Next() // capture before Remove unlinks el

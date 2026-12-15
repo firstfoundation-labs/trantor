@@ -11,15 +11,26 @@ import (
 // LockSchema is the schema identifier for generated engine.lock.json files.
 const LockSchema = "trantor.engine.lock/v1"
 
+// LockSchemaV2 is the schema identifier for OCI-backed engine.lock.json v2 files.
+const LockSchemaV2 = "trantor.engine.lock/v2"
+
 // ComponentLock records the resolved version and pin state for one engine component.
 type ComponentLock struct {
-	ID              string      `json:"id"`
-	Plane           EnginePlane `json:"plane"`
-	Version         string      `json:"version,omitempty"`
-	PinMode         PinMode     `json:"pin_mode,omitempty"`
-	Pin             string      `json:"pin,omitempty"`
-	Override        string      `json:"override,omitempty"`
-	ResolvedVersion string      `json:"resolved_version,omitempty"`
+	ID              string               `json:"id"`
+	Plane           EnginePlane          `json:"plane"`
+	Version         string               `json:"version,omitempty"`
+	PinMode         PinMode              `json:"pin_mode,omitempty"`
+	Pin             string               `json:"pin,omitempty"`
+	Override        string               `json:"override,omitempty"`
+	ResolvedVersion string               `json:"resolved_version,omitempty"`
+	Kind            PackageKind          `json:"kind,omitempty"`
+	Source          string               `json:"source,omitempty"`
+	Digest          string               `json:"digest,omitempty"`
+	Target          *PackageTarget       `json:"target,omitempty"`
+	TrustClass      PackageTrustClass    `json:"trust_class,omitempty"`
+	ReceiptReferrer string               `json:"receipt_referrer,omitempty"`
+	WitnessClass    string               `json:"witness_class,omitempty"`
+	Commercial      *ComponentCommercial `json:"commercial,omitempty"`
 }
 
 // Lockfile records the provenance, ownership contract, and lifecycle commands
@@ -29,8 +40,12 @@ type Lockfile struct {
 	Generator       string            `json:"generator"`
 	FAKModule       string            `json:"trantor_module"`
 	FAKVersion      string            `json:"trantor_version"`
+	TrantorModule   string            `json:"trantor_module,omitempty"`
+	TrantorVersion  string            `json:"trantor_version,omitempty"`
 	ContractVersion string            `json:"contract_version"`
 	SpecDigest      string            `json:"spec_digest"`
+	FloorDigest     string            `json:"floor_digest,omitempty"`
+	LockedFloors    []string          `json:"locked_floors,omitempty"`
 	Preset          string            `json:"preset,omitempty"`
 	Components      []ComponentLock   `json:"components,omitempty"`
 	Ownership       map[string]string `json:"ownership"`

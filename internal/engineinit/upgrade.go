@@ -58,7 +58,7 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	}
 
 	if opts.ToVersion == "" {
-		opts.ToVersion = DefaultFAKVersion
+		opts.ToVersion = DefaultModuleVersion()
 	}
 
 	lock, err := readLockfile(root)
@@ -170,12 +170,15 @@ func RunUpgrade(stdout, stderr io.Writer, argv []string) int {
 	fs := flag.NewFlagSet("engine upgrade", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", ".", "engine module directory")
-	to := fs.String("to", DefaultFAKVersion, "target trantor module version")
+	to := fs.String("to", DefaultModuleVersion(), "target trantor module version")
 	dryRun := fs.Bool("dry-run", false, "preview upgrade without writing files")
 	verify := fs.String("verify", "", "verification command to run after upgrade")
 	rollback := fs.Bool("rollback", false, "restore files from the previous upgrade backup")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 

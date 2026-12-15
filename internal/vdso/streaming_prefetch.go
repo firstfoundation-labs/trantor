@@ -188,6 +188,7 @@ func (sp *StreamingPrefetcher) evaluateAndWarm(
 		rec.CacheHit = true
 		return rec
 	}
+	defer sp.vdso.AbortLookup(ctx, call)
 
 	if sp.exec == nil {
 		rec.Error = "no prefetch executor configured"

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.1.6] - 2026-12-14
+
+### Added
+- `trantor-engine dev`, `reload`, `rollback`, `watch`, and live `components --url` CLI verbs plus full `/v1/engine/*` control-plane mounting on `trantor-engine serve` and automatic module-version pinning via build info.
+
+### Changed
+- Restructured public `README.md` to lead with the closed-ratchet loop, capabilities, and matched RTX 5080 silicon receipts before CLI commands, and aligned `trantor-engine` commands with the real live-dev watcher and `engine.lock.json` upgrade/rollback lifecycle.
+
 ## [v0.1.5] - 2026-12-14
 
 ### Changed

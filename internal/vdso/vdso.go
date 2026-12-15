@@ -145,6 +145,9 @@ type VDSO struct {
 	// path-scope invalidation (#11492).
 	searchCache *SearchCache
 
+	inflight      map[inflightKey]*inflightEntry
+	inflightCount int64
+
 	// promoted tracks dynamically promoted read-only tools based on verified idempotency receipts.
 	promotedMu sync.RWMutex
 	promoted   *PromotedRegistry
@@ -273,6 +276,25 @@ type entry struct {
 	isDir               bool                    // true for directory validation (Glob/Grep)
 }
 
+type inflightKey struct {
+	worldVer   uint64
+	trustEpoch uint64
+	key        string
+}
+
+type inflightEntry struct {
+	done       chan struct{}
+	stopCancel func() bool
+}
+
+type tier2CheckStatus uint8
+
+const (
+	tier2Miss tier2CheckStatus = iota
+	tier2Hit
+	tier2Revoked
+)
+
 // clock reads the vDSO's time source (injectable for tests; time.Now in production).
 func (v *VDSO) clock() time.Time {
 	if v.now != nil {
@@ -304,6 +326,7 @@ func New(capacity int) *VDSO {
 		revokedIndex:  map[string]*list.Element{},
 		fileWitnesses: map[string]map[string]struct{}{},
 		searchCache:   NewSearchCache(capacity),
+		inflight:      map[inflightKey]*inflightEntry{},
 		promoted:      NewPromotedRegistry(),
 	}
 }
@@ -538,6 +561,10 @@ func servedTaint(c *abi.ToolCall) abi.TaintLabel {
 // Lookup is the FastPath entry (consulted after adjudication admits the call,
 // #14514). It tries tier 1, then tier 3, then tier 2; a miss returns ok=false.
 func (v *VDSO) Lookup(ctx context.Context, c *abi.ToolCall) (result *abi.Result, hit bool) {
+	return v.lookup(ctx, c, true)
+}
+
+func (v *VDSO) lookup(ctx context.Context, c *abi.ToolCall, coalesce bool) (result *abi.Result, hit bool) {
 	var historicalEngineNS int64
 	if receipt := lookupReceiptFromContext(ctx); receipt != nil {
 		receipt.snapshot.Store(nil)
@@ -587,108 +614,214 @@ func (v *VDSO) Lookup(ctx context.Context, c *abi.ToolCall) (result *abi.Result,
 		if v.resourceMisnamed(c, args) {
 			return v.missed(c, MissResourceMisnamed)
 		}
-		// Tier-2 search cache memoization (#11492)
-		if v.searchCache != nil && (IsSearchTool(c.Tool) || ExtractToolPattern(args) != "") {
+		isSearch := v.searchCache != nil && (IsSearchTool(c.Tool) || ExtractToolPattern(args) != "")
+		if isSearch {
 			if res, ok := v.searchCache.Get(c, args); ok {
 				atomic.AddInt64(&v.hits, 1)
 				return res, true
 			}
-			return v.missed(c, MissNotCached)
 		}
+
 		v.mu.Lock()
 		key := v.keyLocked(c, args)
-		if el, ok := v.cache[key]; ok {
-			e := el.Value.(*entry)
-			// Integrity gate (revoke.go): an entry admitted under a now-REFUTED external
-			// witness is evicted on the spot and treated as a miss — the durable CAS would
-			// otherwise re-serve the same poisoned bytes the consistency key still matches.
-			// Sound: this only ever turns a hit into a miss (-> engine, fresh).
-			if v.revokedLocked(e.witness) {
-				v.lru.Remove(el)
-				delete(v.cache, e.key)
-				v.untrackFileWitnessLocked(e.filePath, e.witness)
-				abi.UnpinResolved(e.ref) // left the cache (under v.mu) -> release its CAS pin
-				rk, rref, rwit := e.key, e.ref, e.witness
-				v.mu.Unlock()
-				v.emitCache(CacheRevoke, rk, rref, rwit)
-				return v.missed(c, MissWitnessRevoked)
-			}
-			// Disk verification gate: verify file exists and read mtime / content hash so cache
-			// is strictly invalidated if file changes on disk.
-			if !v.checkDiskFreshnessLocked(e) {
-				v.lru.Remove(el)
-				delete(v.cache, e.key)
-				v.untrackFileWitnessLocked(e.filePath, e.witness)
-				abi.UnpinResolved(e.ref)
-				rk, rref, rwit := e.key, e.ref, e.witness
-				if rwit != "" {
-					epoch := atomic.AddUint64(&v.trustEpoch, 1)
-					v.rememberRevokedLocked(rwit, epoch)
-				}
-				v.mu.Unlock()
-				if rwit != "" {
-					v.emitCache(CacheRevoke, rk, rref, rwit)
+		wv := atomic.LoadUint64(&v.worldVer)
+		te := atomic.LoadUint64(&v.trustEpoch)
+		if !isSearch {
+			if res, engineNS, status := v.checkTier2Locked(c, key); status != tier2Miss {
+				if status == tier2Hit {
+					historicalEngineNS = engineNS
+					return res, true
 				}
 				return v.missed(c, MissWitnessRevoked)
 			}
-			v.lru.MoveToFront(el)
-			ref := e.ref
-			hk, href, hwit := e.key, e.ref, e.witness
-			filledAt := e.filledAt
-			replication := e.replication
-			producerDiagnostics := e.producerDiagnostics
-			historicalEngineNS = e.historicalEngineNS
-			fPath := e.filePath
-			cHash := e.contentHash
-			v.mu.Unlock()
+		}
 
-			// Fast-path freshness is verified under lock via mtime and size. If explicit
-			// content-hash verification is requested, verify outside the critical section
-			// without holding v.mu.
-			if (metaTrue(c, "verify_content_hash") || metaTrue(c, "verifyContentHash")) && cHash != "" && fPath != "" {
-				b, err := os.ReadFile(fPath)
-				h := sha256.Sum256(b)
-				if err != nil || hex.EncodeToString(h[:])[:24] != cHash {
-					v.mu.Lock()
-					if el2, ok := v.cache[hk]; ok {
-						v.lru.Remove(el2)
-						delete(v.cache, hk)
-						v.untrackFileWitnessLocked(fPath, hwit)
-						abi.UnpinResolved(href)
-						if hwit != "" {
-							epoch := atomic.AddUint64(&v.trustEpoch, 1)
-							v.rememberRevokedLocked(hwit, epoch)
-						}
-					}
-					v.mu.Unlock()
-					if hwit != "" {
-						v.emitCache(CacheRevoke, hk, href, hwit)
-					}
-					return v.missed(c, MissWitnessRevoked)
+		if !coalesce {
+			v.mu.Unlock()
+			return v.missed(c, MissNotCached)
+		}
+
+		ik := inflightKey{worldVer: wv, trustEpoch: te, key: key}
+		if ie, exists := v.inflight[ik]; exists {
+			done := ie.done
+			v.mu.Unlock()
+			if ctx != nil && ctx.Done() != nil {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return v.missed(c, MissNotCached)
 				}
+			} else {
+				<-done
 			}
-			atomic.AddInt64(&v.hits, 1)
-			// §2.5 consumer tracking: a HIT names the agent/turn that reused the entry
-			// (consumerOpt is nil for an anonymous call, so no empty consumer is recorded).
-			v.emitCache(CacheHit, hk, href, hwit, consumerOpt(c))
-			// age_ms lets a consumer (the served-inline renderer) tell the model how stale
-			// this cached read is, so the model can force a fresh read if it matters. Computed
-			// once at hit time off the injectable clock; clamped at 0 against a backwards clock.
-			ageMs := v.clock().Sub(filledAt).Milliseconds()
-			if ageMs < 0 {
-				ageMs = 0
+			v.mu.Lock()
+			if atomic.LoadUint64(&v.worldVer) != wv || atomic.LoadUint64(&v.trustEpoch) != te || v.keyLocked(c, args) != key {
+				v.mu.Unlock()
+				return v.missed(c, MissNotCached)
 			}
-			meta := map[string]string{"served_by": "vdso", "tier": "2",
-				"age_ms":              strconv.FormatInt(ageMs, 10),
-				MetaResultReplication: string(replication)}
-			if producerDiagnostics != "" {
-				meta[MetaProducerDiagnostics] = producerDiagnostics
+			if isSearch {
+				v.mu.Unlock()
+				if res, ok := v.searchCache.Get(c, args); ok {
+					atomic.AddInt64(&v.hits, 1)
+					return res, true
+				}
+				return v.missed(c, MissNotCached)
 			}
-			return &abi.Result{Call: c, Payload: ref, Status: abi.StatusOK, Meta: meta}, true
+			if res, engineNS, status := v.checkTier2Locked(c, key); status != tier2Miss {
+				if status == tier2Hit {
+					historicalEngineNS = engineNS
+					return res, true
+				}
+				return v.missed(c, MissWitnessRevoked)
+			}
+			v.mu.Unlock()
+			return v.missed(c, MissNotCached)
+		}
+
+		if ctx == nil || ctx.Err() == nil {
+			if v.inflight == nil {
+				v.inflight = map[inflightKey]*inflightEntry{}
+			}
+			ie := &inflightEntry{done: make(chan struct{})}
+			v.inflight[ik] = ie
+			atomic.AddInt64(&v.inflightCount, 1)
+			if ctx != nil && ctx.Done() != nil {
+				ie.stopCancel = context.AfterFunc(ctx, func() {
+					v.mu.Lock()
+					v.closeInflightLocked(ik, ie)
+					v.mu.Unlock()
+				})
+			}
 		}
 		v.mu.Unlock()
+		return v.missed(c, MissNotCached)
 	}
 	return v.gateMiss(c)
+}
+
+// checkTier2Locked keeps v.mu held on tier2Miss and unlocks it on tier2Hit/tier2Revoked.
+func (v *VDSO) checkTier2Locked(c *abi.ToolCall, key string) (*abi.Result, int64, tier2CheckStatus) {
+	el, ok := v.cache[key]
+	if !ok {
+		return nil, 0, tier2Miss
+	}
+	e := el.Value.(*entry)
+	if v.revokedLocked(e.witness) {
+		v.lru.Remove(el)
+		delete(v.cache, e.key)
+		v.untrackFileWitnessLocked(e.filePath, e.witness)
+		abi.UnpinResolved(e.ref)
+		rk, rref, rwit := e.key, e.ref, e.witness
+		v.mu.Unlock()
+		v.emitCache(CacheRevoke, rk, rref, rwit)
+		return nil, 0, tier2Revoked
+	}
+	if !v.checkDiskFreshnessLocked(e) {
+		v.lru.Remove(el)
+		delete(v.cache, e.key)
+		v.untrackFileWitnessLocked(e.filePath, e.witness)
+		abi.UnpinResolved(e.ref)
+		rk, rref, rwit := e.key, e.ref, e.witness
+		if rwit != "" {
+			epoch := atomic.AddUint64(&v.trustEpoch, 1)
+			v.rememberRevokedLocked(rwit, epoch)
+			v.clearInflightLocked()
+		}
+		v.mu.Unlock()
+		if rwit != "" {
+			v.emitCache(CacheRevoke, rk, rref, rwit)
+		}
+		return nil, 0, tier2Revoked
+	}
+	v.lru.MoveToFront(el)
+	ref := e.ref
+	hk, href, hwit := e.key, e.ref, e.witness
+	filledAt := e.filledAt
+	replication := e.replication
+	producerDiagnostics := e.producerDiagnostics
+	historicalEngineNS := e.historicalEngineNS
+	fPath := e.filePath
+	cHash := e.contentHash
+	v.mu.Unlock()
+
+	if (metaTrue(c, "verify_content_hash") || metaTrue(c, "verifyContentHash")) && cHash != "" && fPath != "" {
+		b, err := os.ReadFile(fPath)
+		h := sha256.Sum256(b)
+		if err != nil || hex.EncodeToString(h[:])[:24] != cHash {
+			v.mu.Lock()
+			if el2, ok := v.cache[hk]; ok {
+				v.lru.Remove(el2)
+				delete(v.cache, hk)
+				v.untrackFileWitnessLocked(fPath, hwit)
+				abi.UnpinResolved(href)
+				if hwit != "" {
+					epoch := atomic.AddUint64(&v.trustEpoch, 1)
+					v.rememberRevokedLocked(hwit, epoch)
+					v.clearInflightLocked()
+				}
+			}
+			v.mu.Unlock()
+			if hwit != "" {
+				v.emitCache(CacheRevoke, hk, href, hwit)
+			}
+			return nil, 0, tier2Revoked
+		}
+	}
+	atomic.AddInt64(&v.hits, 1)
+	v.emitCache(CacheHit, hk, href, hwit, consumerOpt(c))
+	ageMs := v.clock().Sub(filledAt).Milliseconds()
+	if ageMs < 0 {
+		ageMs = 0
+	}
+	meta := map[string]string{"served_by": "vdso", "tier": "2",
+		"age_ms":              strconv.FormatInt(ageMs, 10),
+		MetaResultReplication: string(replication)}
+	if producerDiagnostics != "" {
+		meta[MetaProducerDiagnostics] = producerDiagnostics
+	}
+	return &abi.Result{Call: c, Payload: ref, Status: abi.StatusOK, Meta: meta}, historicalEngineNS, tier2Hit
+}
+
+func (v *VDSO) closeInflightLocked(ik inflightKey, ie *inflightEntry) {
+	if cur, ok := v.inflight[ik]; !ok || cur != ie {
+		return
+	}
+	delete(v.inflight, ik)
+	atomic.AddInt64(&v.inflightCount, -1)
+	if ie.stopCancel != nil {
+		ie.stopCancel()
+		ie.stopCancel = nil
+	}
+	close(ie.done)
+}
+
+func (v *VDSO) clearInflightLocked() {
+	for ik, ie := range v.inflight {
+		v.closeInflightLocked(ik, ie)
+	}
+}
+
+func (v *VDSO) finishInflight(c *abi.ToolCall) {
+	if c == nil || atomic.LoadInt64(&v.inflightCount) == 0 || !toolCacheIdentityKnown(c) {
+		return
+	}
+	args := v.bytes(context.Background(), c.Args)
+	v.mu.Lock()
+	if len(v.inflight) > 0 {
+		ik := inflightKey{
+			worldVer:   atomic.LoadUint64(&v.worldVer),
+			trustEpoch: atomic.LoadUint64(&v.trustEpoch),
+			key:        v.keyLocked(c, args),
+		}
+		if ie, ok := v.inflight[ik]; ok {
+			v.closeInflightLocked(ik, ie)
+		}
+	}
+	v.mu.Unlock()
+}
+
+func (v *VDSO) AbortLookup(_ context.Context, c *abi.ToolCall) {
+	v.finishInflight(c)
 }
 
 // served wraps a locally-computed tier-1/tier-3 answer. tierN tags which tier
@@ -744,7 +877,11 @@ func (v *VDSO) keyLocked(c *abi.ToolCall, args []byte) string {
 // calls and bumps the world-version on any write-shaped completion (cache
 // invalidation, unit 28).
 func (v *VDSO) Emit(ev abi.Event) {
-	if ev.Kind != abi.EvComplete || ev.Call == nil || ev.Result == nil {
+	if ev.Kind != abi.EvComplete || ev.Call == nil {
+		return
+	}
+	defer v.finishInflight(ev.Call)
+	if ev.Result == nil {
 		return
 	}
 	c, r := ev.Call, ev.Result
@@ -804,6 +941,7 @@ func (v *VDSO) Emit(ev abi.Event) {
 func (v *VDSO) BumpWorld() {
 	v.mu.Lock()
 	atomic.AddUint64(&v.worldVer, 1)
+	v.clearInflightLocked()
 	v.mu.Unlock()
 	// The search-result memoization cache (#11492) keys on tool/pattern/dir/principal
 	// and does NOT bind the world epoch, so bumping the epoch alone would leave a

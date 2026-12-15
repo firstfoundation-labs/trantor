@@ -1,6 +1,10 @@
 package agent
 
-import "log"
+import (
+	"log"
+
+	"firstfoundation.si/trantor/internal/ctxmmu"
+)
 
 // windowHistoryResidentSharePercent is the share of the room left after the
 // output and tool-definition reserve that conversation history may occupy
@@ -36,6 +40,11 @@ func historyBudgetForWindow(window, maxTokens, toolDefTokens int) int {
 // context_length_exceeded. A per-request WithCompactHistoryBudget override
 // wins; an unknown window (0) leaves the messages untouched.
 func (p *HTTPPlanner) compactHistoryToWindow(messages []Message, tools []ToolDef, sp SampleParams) []Message {
+	if twoTierOut, twoTierRes, err := RunTwoTierRollover(messages, ctxmmu.DefaultTwoTierConfig(), "", ""); err == nil && twoTierRes.Tier != ctxmmu.RolloverTierNone {
+		log.Printf("history two-tier compact: tier=%s tokens_before=%d tokens_after=%d cleared_outputs=%d cleared_batches=%d dropped_turns=%d",
+			twoTierRes.Tier, twoTierRes.TokensBefore, twoTierRes.TokensAfter, twoTierRes.ClearedToolOutputs, twoTierRes.ClearedBatches, twoTierRes.DroppedTurns)
+		messages = twoTierOut
+	}
 	budget := 0
 	if sp.CompactHistoryBudget != nil && *sp.CompactHistoryBudget > 0 {
 		budget = *sp.CompactHistoryBudget

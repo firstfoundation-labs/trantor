@@ -4,29 +4,9 @@
 
 ![Trantor perpetual live-dev hot-reload loop](assets/trantor-hotreload-loop.jpg)
 
-Static inference servers lock knobs behind startup flags and go stale the week a new model, quantization, or agent workload arrives. Trantor (`firstfoundation.si/trantor`) pairs a native Go+CUDA runtime with an 8-plane Engine Kit (`pkg/enginekit`) and configurable tool-call policy floors (`default_open` by default, with opt-in `--posture fail_closed` and pinned `policy.json` floors), so agents tune kernels, routing, and KV policies live while humans lock the invariants.
+Static inference servers lock knobs behind startup flags, wipe warm KV caches on every cold restart, and force teams to choose between fork-hell and throwaway wrapper scripts. Trantor (`firstfoundation.si/trantor`) pairs a single zero-Python Go+CUDA binary with an 8-plane Engine Kit (`pkg/enginekit`) and human-owned policy floors (`default_open` by default for zero-friction local serving, with opt-in `--posture fail_closed` and pinned `policy.json` floors), so agents tune kernels, routing, and KV policies live while humans lock the invariants.
 
-## Category-Defining Capabilities
-
-- **Perpetual self-optimizing hot reload:** Swap CUDA PTX kernels (`rmsnorm`, `swiglu`, `add`, `argmax`, `rope`, `q4k_gemv`, `q8_0_gemv`, `flash_attention`, `gdn_decode`, `routed_expert_gemv`), scheduling policies, and routing rules inside a running server. Candidates compile in-process via NVRTC (`~6 ms`), pass device parity probes with `0 GiB` weight re-upload, and promote live with `0` dropped requests or auto-roll back in `<0.1 ms` on regression.
-- **Engine Kit built for agents (`pkg/enginekit` + `trantor-engine`):** Compose custom engines across 8 Go planes (`hardware`, `model`, `kvmmu`, `scheduler`, `decoding`, `cybernetics`, `cyber`, `surface`) from 6 built-in presets. `engine.lock.json` separates your owned code (`engine/spec.go`, `engine/hooks.go`) from runtime upgrades. Agents read `/v1/engine/schema`, operate 9 typed MCP tools on `/v1/engine/mcp`, and stream live SSE telemetry with no restart.
-- **Human-owned policy floors:** Autonomous tuning stays bounded by locked invariants. Trantor runs `default_open` by default for zero-friction local serving (with the compiled-in structural safety floor active). Pass `--posture fail_closed` or pin invariants (`zero_egress`, `quarantine`, `tenant_isolation`, `signed_receipts`) and numeric `ControlGuardrails` in `policy.json` or `engine.lock.json`. Any attempt to weaken a pinned floor returns `HTTP 403 policy_violation`.
-- **One zero-Python binary from 16 GB GPUs to cluster fronting:** Ship a single compiled Go+CUDA binary with zero Python runtime or dependency sprawl. Keep a 128K context (`24/24` expert layers, `0 GiB` host spill) resident on a 16 GB Blackwell GPU via opt-in `nvfp4` KV cache, or front existing vLLM and SGLang clusters under the same OpenAI API, policy floors, and receipts.
-
-![Trantor Engine Kit 8-plane architecture](assets/trantor-enginekit-architecture.jpg)
-
-## Build & Live-Optimize Your Own Engine (`trantor-engine`)
-
-```bash
-go install firstfoundation.si/trantor/cmd/trantor-engine@latest
-
-trantor-engine gallery list                              # browse 6 built-in 8-plane presets
-trantor-engine init --dir ./my-engine --module example.com/my-engine --preset airgapped-cyber-enclave
-trantor-engine selfcheck --json                          # offline conformance & policy floor check
-trantor-engine backends --json                           # inspect CUDA/HAL capability & graph-swap status
-trantor-engine serve --addr 127.0.0.1:8081               # start live engine control plane
-trantor-engine hot-reload --url http://127.0.0.1:8081    # trigger parity-gated reload epoch
-```
+## How the Closed Ratchet Works
 
 Every optimization cycle runs as a closed ratchet:
 
@@ -34,27 +14,10 @@ Every optimization cycle runs as a closed ratchet:
 2. **Gate:** Trantor compiles in-process, checks numerical parity against the active baseline, and enforces locked policy floors.
 3. **Promote or auto-rollback:** Verified wins switch live with zero weight re-upload. Parity failures or regressions revert automatically in under `0.1 ms`.
 
-## Quickstart (60 Seconds)
-
-Install a single `trantor` binary via Go (`$(go env GOPATH)/bin`, or `%USERPROFILE%\go\bin` on Windows; keep one `trantor` on `PATH`), verify your backend, inspect the hardware plan with zero downloads, and start serving:
-
-```bash
-go install firstfoundation.si/trantor/cmd/trantor@latest
-
-trantor serve --dry-run   # prints memory probe & model plan, downloads nothing
-trantor serve             # downloads model, serves OpenAI API on 127.0.0.1:8080
-trantor up                # starts local serving + optional guard stack (default_open)
-trantor version           # prints build version & checks PATH hygiene
-trantor doctor            # checks compute backend, PATH hygiene & guard defaults
-trantor up --dry-run      # previews local serving + guard plan
-trantor guard             # reports active guard posture (default: default_open)
-```
-
-Or install a prebuilt release archive (Linux CUDA/Vulkan, macOS Apple Silicon, Windows):
-
-```bash
-curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/download/install.sh | sh
-```
+- **Zero-restart CUDA PTX hot-swap:** Swap 10 live CUDA PTX slots (`rmsnorm`, `swiglu`, `add`, `argmax`, `rope`, `q4k_gemv`, `q8_0_gemv`, `flash_attention`, `gdn_decode`, `routed_expert_gemv`) via `~6 ms` in-process NVRTC with `0 GiB` weight re-upload, `0` dropped requests, and `<0.1 ms` auto-rollback.
+- **Human-owned policy floors:** Runs `default_open` by default with the compiled-in structural safety floor active; pass `--posture fail_closed` or pin `zero_egress`, `quarantine`, `tenant_isolation`, `signed_receipts`, and `ControlGuardrails` so any attempt to weaken a floor returns `HTTP 403 policy_violation`.
+- **One zero-Python binary from 16 GB GPUs to cluster fronting:** Keep `128K` context (`24/24` expert layers, `0 GiB` host spill) resident on a 16 GB Blackwell GPU via opt-in `nvfp4` KV cache, or front existing vLLM and SGLang clusters under the same OpenAI API, policy floors, and receipts.
+- **Own your engine, keep upgrading (`pkg/enginekit`):** Compose 8 typed Go planes (`hardware`, `model`, `kvmmu`, `scheduler`, `decoding`, `cybernetics`, `cyber`, `surface`) from 6 built-in presets; `engine.lock.json` separates user-owned `engine/spec.go`, `engine/hooks.go`, and `engine/kernel.go` from generated runtime scaffolding so upstream upgrades never clobber your code.
 
 ## Measured on Real Silicon
 
@@ -66,6 +29,64 @@ curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/downl
 | **128K resident context on 16 GB** | RTX 5080 16 GB · opt-in `nvfp4` KV · Inkling-2-Mini `UD-Q3_K_XL` | **`24/24`** expert layers resident (`0 GiB` host spill, `14.8 GiB` VRAM) · **`124.53 tok/s`** decode (`C1_p512_d128`) · **`97%`** turn-2 prefix reuse |
 | **Live CUDA PTX kernel hot-swap** | RTX 5080 16 GB (`sm_120`) · in-process NVRTC | **`0 GiB`** weight re-upload · **`64/64`** exact greedy parity (`argmax_f32`, `14/14` probes) · **`~5.9 ms`** cold NVRTC · **`0.35 ms`** warm reload · **`0.084 ms`** rollback · **`0`** dropped requests under concurrent load (`2x` `Qwen3.8-27B`, `4x` `Inkling-2-Mini`) |
 | **Tool-call policy floor (`trantor guard`)** | Apple M3 Pro / Ryzen 9 9950X · opt-in `--posture fail_closed` | **`362 ns`** allow-path overhead (M3 Pro) · **`0.55 ns/op`** zero-alloc registry lookup (9950X) |
+
+## Own Your Engine Without Forking (`pkg/enginekit`)
+
+![Trantor Engine Kit 8-plane architecture](assets/trantor-enginekit-architecture.jpg)
+
+- **Live optimization handle (inner ratchet):** Your running engine exposes `/v1/engine/schema`, 9 typed MCP tools on `/v1/engine/mcp`, live SSE events on `/v1/engine/events?stream=1`, and a SHA-256 watcher on `engine/kernel.go`—so agents propose, gate, promote, or roll back with zero restarts.
+- **Verified runtime upgrades (outer handle):** `engine.lock.json` tracks component pins and separates user-owned `engine/*.go` from generated runtime files, so you can preview (`--dry-run`), apply with a verification gate (`--verify`), and revert (`--rollback`) cleanly.
+
+## Quickstart: Run Trantor Locally in 60 Seconds (`trantor`)
+
+Install a single `trantor` binary via Go (`$(go env GOPATH)/bin`, or `%USERPROFILE%\go\bin` on Windows; keep one `trantor` on `PATH`), verify your backend, preview the hardware plan with zero downloads, and start serving:
+
+```bash
+go install firstfoundation.si/trantor/cmd/trantor@latest
+
+# Check binary, backend, and guard defaults
+trantor version           # prints build version & checks PATH hygiene
+trantor doctor            # checks compute backend, PATH hygiene & guard defaults
+trantor guard             # reports active guard posture (default: default_open)
+
+# Preview plans with zero downloads, then start serving
+trantor serve --dry-run   # prints memory probe & model plan, downloads nothing
+trantor up --dry-run      # previews local serving + guard plan
+trantor serve             # downloads model, serves OpenAI API on 127.0.0.1:8080
+trantor up                # starts local serving + optional guard stack (default_open)
+```
+
+Or install a prebuilt release archive (Linux CUDA/Vulkan, macOS Apple Silicon, Windows):
+
+```bash
+curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/download/install.sh | sh
+```
+
+## Live-Optimize & Upgrade Your Own Engine (`trantor-engine`)
+
+```bash
+go install firstfoundation.si/trantor/cmd/trantor-engine@latest
+
+# 1. Scaffold an 8-plane engine, verify policy floors offline, and run its live control plane + SHA-256 watcher
+trantor-engine gallery list
+trantor-engine init --dir ./my-engine --module example.com/my-engine --preset airgapped-cyber-enclave
+cd ./my-engine
+go run ./cmd/engine --selfcheck --json
+go run ./cmd/engine --serve --addr 127.0.0.1:8080 --watch
+
+# 2. Drive the closed ratchet live (SSE + watcher, one-shot parity-gated reload, or instant rollback)
+trantor-engine dev --url http://127.0.0.1:8080 --component decode-kernel --source ./engine/kernel.go --parity --rollback-on-regression
+trantor-engine reload --url http://127.0.0.1:8080 --component decode-kernel --source ./engine/kernel.go --parity --rollback-on-regression --json
+trantor-engine rollback --url http://127.0.0.1:8080 --json
+
+# 3. Manage component pins and run verified, reversible runtime upgrades (preserves engine/*.go)
+trantor-engine components list --dir .
+trantor-engine upgrade --dir . --dry-run
+trantor-engine upgrade --dir . --verify "go run ./cmd/engine --selfcheck --json"
+trantor-engine upgrade --dir . --rollback
+```
+
+Pass `--toolchain nvcc-ptx` on `dev`/`reload` for live CUDA PTX kernel swaps, or point your agent directly at `GET /v1/engine/schema` and `POST /v1/engine/mcp` (or run `trantor-engine serve --addr 127.0.0.1:8081` for a ready-to-probe preset control plane).
 
 ## Current Scope & Roadmap
 

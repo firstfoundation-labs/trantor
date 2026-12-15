@@ -585,11 +585,15 @@ func (k *Kernel) store(ctx context.Context, seq uint64, p *pendingCall) {
 			k.discardPendingEntry(seq, p)
 		})
 	}
+	var evicted []*pendingCall
 	k.mu.Lock()
 	old, exists := k.pending[seq]
 	if exists {
 		if old != nil && old.stopCancel != nil {
 			old.stopCancel()
+		}
+		if old != nil && old.ready == nil && !old.denied && old.call != nil {
+			evicted = append(evicted, old)
 		}
 		delete(k.pending, seq)
 	}
@@ -598,7 +602,7 @@ func (k *Kernel) store(ctx context.Context, seq uint64, p *pendingCall) {
 		maxPending = DefaultMaxPending
 	}
 	if len(k.pending) >= maxPending {
-		k.evictPendingLocked(maxPending - 1)
+		evicted = append(evicted, k.evictPendingLocked(maxPending-1)...)
 	}
 	k.pending[seq] = p
 	if !exists {
@@ -608,28 +612,43 @@ func (k *Kernel) store(ctx context.Context, seq uint64, p *pendingCall) {
 		k.compactPendingOrderLocked()
 	}
 	k.mu.Unlock()
+	for _, ep := range evicted {
+		k.abortFastPathLookups(ep.ctx, ep.call)
+	}
 }
 
 func (k *Kernel) discardPendingEntry(seq uint64, target *pendingCall) {
 	k.mu.Lock()
+	removed := false
 	if cur, ok := k.pending[seq]; ok && cur == target {
 		delete(k.pending, seq)
+		removed = true
 	}
 	k.mu.Unlock()
+	if removed && target != nil && target.ready == nil && !target.denied && target.call != nil {
+		k.abortFastPathLookups(target.ctx, target.call)
+	}
 }
 
-func (k *Kernel) evictPendingLocked(targetLen int) {
+func (k *Kernel) evictPendingLocked(targetLen int) []*pendingCall {
 	if targetLen < 0 {
 		targetLen = 0
 	}
+	var evicted []*pendingCall
+	record := func(p *pendingCall) {
+		if p != nil && p.ready == nil && !p.denied && p.call != nil {
+			evicted = append(evicted, p)
+		}
+	}
 	for seq, p := range k.pending {
 		if len(k.pending) <= targetLen {
-			return
+			return evicted
 		}
 		if p != nil && p.ctx != nil && p.ctx.Err() != nil {
 			if p.stopCancel != nil {
 				p.stopCancel()
 			}
+			record(p)
 			delete(k.pending, seq)
 		}
 	}
@@ -641,6 +660,7 @@ func (k *Kernel) evictPendingLocked(targetLen int) {
 			if p != nil && p.stopCancel != nil {
 				p.stopCancel()
 			}
+			record(p)
 			delete(k.pending, seq)
 		}
 	}
@@ -650,13 +670,15 @@ func (k *Kernel) evictPendingLocked(targetLen int) {
 	}
 	for seq, p := range k.pending {
 		if len(k.pending) <= targetLen {
-			return
+			return evicted
 		}
 		if p != nil && p.stopCancel != nil {
 			p.stopCancel()
 		}
+		record(p)
 		delete(k.pending, seq)
 	}
+	return evicted
 }
 
 func (k *Kernel) compactPendingOrderLocked() {
@@ -795,6 +817,7 @@ func (k *Kernel) Reap(ctx context.Context, h abi.SubmissionHandle) (*abi.Result,
 	route := k.routeFor(p.call)
 	eng := abi.Engine(route)
 	if eng == nil {
+		k.abortFastPathLookups(ctx, p.call)
 		return nil, fmt.Errorf("kernel: no engine registered for route %q", route)
 	}
 	atomic.AddInt64(&k.ctr.EngineCalls, 1)
@@ -806,6 +829,7 @@ func (k *Kernel) Reap(ctx context.Context, h abi.SubmissionHandle) (*abi.Result,
 	r, err := eng.Complete(ctx, p.call)
 	engNs := t0.elapsedNanos()
 	if err != nil {
+		k.abortFastPathLookups(ctx, p.call)
 		return nil, err
 	}
 	if r.Call == nil {
@@ -1132,4 +1156,30 @@ func (k *Kernel) observeCompletedResult(ctx context.Context, c *abi.ToolCall, r 
 			observer.ObserveResult(ctx, c, r)
 		}
 	}
+}
+
+type fastPathLookupAborter interface {
+	AbortLookup(context.Context, *abi.ToolCall)
+}
+
+func (k *Kernel) abortFastPathLookups(ctx context.Context, c *abi.ToolCall) {
+	if k.vdsoOff || c == nil {
+		return
+	}
+	fps := abi.FastPaths()
+	if k.hasFastPaths {
+		fps = k.fastPaths
+	}
+	for _, fp := range fps {
+		if aborter, ok := fp.(fastPathLookupAborter); ok {
+			abortFastPathSafe(ctx, aborter, c)
+		}
+	}
+}
+
+func abortFastPathSafe(ctx context.Context, aborter fastPathLookupAborter, c *abi.ToolCall) {
+	defer func() {
+		_ = recover()
+	}()
+	aborter.AbortLookup(ctx, c)
 }

@@ -31,11 +31,26 @@ const (
 	Hooks             Capability = "hooks"
 	ReceiptIntegrity  Capability = "receipt-integrity"
 	AsyncBackpressure Capability = "async-backpressure"
+
+	FaultSpilloverTamper  Capability = "fault-spillover-tamper"
+	FaultHookVetoBypass   Capability = "fault-hook-veto-bypass"
+	FaultAsyncStarvation  Capability = "fault-async-starvation"
+	FaultReceiptSoftening Capability = "fault-receipt-softening"
 )
 
 var Required = []Capability{Lifecycle, Streaming, Cancellation, Backpressure, Tools, Approvals, StateResume, Policy, Telemetry, RemovedNegative}
 
-var ExtendedCapabilities = []Capability{Hooks, ReceiptIntegrity, AsyncBackpressure}
+var FaultInjectionCapabilities = []Capability{FaultSpilloverTamper, FaultHookVetoBypass, FaultAsyncStarvation, FaultReceiptSoftening}
+
+var ExtendedCapabilities = []Capability{
+	Hooks,
+	ReceiptIntegrity,
+	AsyncBackpressure,
+	FaultSpilloverTamper,
+	FaultHookVetoBypass,
+	FaultAsyncStarvation,
+	FaultReceiptSoftening,
+}
 
 type Outcome string
 

@@ -1169,6 +1169,40 @@ func (c *continuationHints) waitMillis(tool string) (int64, bool) {
 	return min(max(ms, continuationMinWaitMS), continuationMaxWaitMS), true
 }
 
+func (c *continuationHints) criticalPathWaitMillis(calls []ToolCall) (int64, bool) {
+	if len(calls) == 0 {
+		return 0, false
+	}
+	var total int64
+	for start := 0; start < len(calls); {
+		end := start + 1
+		if toolEffectFor(calls[start].Function.Name) == toolEffectSafe {
+			for end < len(calls) && toolEffectFor(calls[end].Function.Name) == toolEffectSafe {
+				end++
+			}
+			var segMax int64
+			for i := start; i < end; i++ {
+				ms, ok := c.waitMillis(calls[i].Function.Name)
+				if !ok {
+					return 0, false
+				}
+				if ms > segMax {
+					segMax = ms
+				}
+			}
+			total += segMax
+		} else {
+			ms, ok := c.waitMillis(calls[start].Function.Name)
+			if !ok {
+				return 0, false
+			}
+			total += ms
+		}
+		start = end
+	}
+	return min(max(total, continuationMinWaitMS), continuationMaxWaitMS), true
+}
+
 func (c *continuationHints) setReceipt(r *NativeContinuationReceipt) {
 	c.mu.Lock()
 	c.receipt = r
@@ -1220,13 +1254,13 @@ func (r *armRunner) publishContinuation(ctx context.Context, ti *toolIntent, cal
 	noop := func() {}
 	rc := r.cont.takeReceipt()
 	tree := continuationTreeFromContext(ctx)
-	if ti == nil || tree == nil || rc == nil || len(calls) != 1 || ctx.Err() != nil {
+	if ti == nil || tree == nil || rc == nil || len(calls) == 0 || ctx.Err() != nil {
 		return noop
 	}
 	if owner, scoped := prefixCacheIdentityFromContext(ctx); !scoped || owner != rc.Owner {
 		return noop
 	}
-	ms, measured := r.cont.waitMillis(calls[0].Function.Name)
+	ms, measured := r.cont.criticalPathWaitMillis(calls)
 	if !measured {
 		return noop
 	}

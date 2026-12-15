@@ -3,6 +3,7 @@ package enginecli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,7 +18,7 @@ import (
 
 func Run(stdout, stderr io.Writer, argv []string) int {
 	if len(argv) == 0 {
-		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb>")
+		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb|search|add|install|publish|verify|diff|bundle>")
 		return 2
 	}
 	switch argv[0] {
@@ -33,8 +34,22 @@ func Run(stdout, stderr io.Writer, argv []string) int {
 		return engineinit.RunUpgrade(stdout, stderr, argv[1:])
 	case "climb":
 		return climb.RunCLI(stdout, stderr, argv[1:])
+	case "search":
+		return runSearch(stdout, stderr, argv[1:])
+	case "add":
+		return runAdd(stdout, stderr, argv[1:])
+	case "install":
+		return runInstall(stdout, stderr, argv[1:])
+	case "publish":
+		return runPublish(stdout, stderr, argv[1:])
+	case "verify":
+		return runVerify(stdout, stderr, argv[1:])
+	case "diff":
+		return runDiff(stdout, stderr, argv[1:])
+	case "bundle":
+		return runBundle(stdout, stderr, argv[1:])
 	default:
-		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb>")
+		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb|search|add|install|publish|verify|diff|bundle>")
 		return 2
 	}
 }
@@ -45,9 +60,12 @@ func runInit(stdout, stderr io.Writer, argv []string) int {
 	dir := fs.String("dir", "", "external engine module directory")
 	module := fs.String("module", "", "Go module path for the engine")
 	preset := fs.String("preset", "", "engine gallery preset ID")
-	version := fs.String("trantor-version", engineinit.DefaultFAKVersion, "pinned trantor module version")
+	version := fs.String("trantor-version", engineinit.DefaultModuleVersion(), "pinned trantor module version")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	res, err := engineinit.Init(engineinit.Options{
@@ -78,6 +96,9 @@ func runGallery(stdout, stderr io.Writer, argv []string) int {
 		fs.SetOutput(stderr)
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		presets := enginegallery.Builtins()
@@ -96,6 +117,9 @@ func runGallery(stdout, stderr io.Writer, argv []string) int {
 		id := fs.String("id", "", "preset ID")
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		p, ok := enginegallery.Find(*id)
@@ -116,6 +140,9 @@ func runGallery(stdout, stderr io.Writer, argv []string) int {
 		dir := fs.String("dir", "", "starter directory")
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		res, err := enginegallery.Init(*id, pathutil.ExpandTilde(*dir))
@@ -133,6 +160,9 @@ func runGallery(stdout, stderr io.Writer, argv []string) int {
 		fs.SetOutput(stderr)
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		presets := enginegallery.Builtins()
@@ -157,6 +187,9 @@ func runSelfcheck(stdout, stderr io.Writer, argv []string) int {
 	repoRoot := fs.String("repo-root", "", "path to the trantor repository root (defaults to auto-detect from cwd)")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	root := *repoRoot

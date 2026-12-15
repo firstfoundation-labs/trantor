@@ -68,6 +68,9 @@ func RunComponents(stdout, stderr io.Writer, argv []string) int {
 		dir := fs.String("dir", ".", "engine module directory")
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		comps, err := ListComponents(*dir)
@@ -91,6 +94,9 @@ func RunComponents(stdout, stderr io.Writer, argv []string) int {
 		value := fs.String("value", "", "pin version, SHA, or local override path")
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		lock, err := PinComponent(*dir, *id, enginekit.PinMode(*mode), *value)
@@ -110,6 +116,9 @@ func RunComponents(stdout, stderr io.Writer, argv []string) int {
 		id := fs.String("id", "", "component ID")
 		jsonOut := fs.Bool("json", false, "emit JSON")
 		if err := fs.Parse(argv[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		lock, err := UnpinComponent(*dir, *id)
@@ -121,6 +130,9 @@ func RunComponents(stdout, stderr io.Writer, argv []string) int {
 			return encodeJSON(stdout, stderr, lock)
 		}
 		fmt.Fprintf(stdout, "unpinned %s spec_digest=%s\n", *id, lock.SpecDigest)
+		return 0
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, "usage: trantor-engine components <list|pin|unpin> [flags]")
 		return 0
 	default:
 		fmt.Fprintln(stderr, "usage: trantor engine components <list|pin|unpin>")

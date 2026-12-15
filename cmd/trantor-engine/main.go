@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"firstfoundation.si/trantor/internal/compute/graphswap"
 	"firstfoundation.si/trantor/internal/engine"
 	"firstfoundation.si/trantor/internal/enginecli"
+	"firstfoundation.si/trantor/internal/enginegallery"
 	"firstfoundation.si/trantor/internal/kvmmu"
 	"firstfoundation.si/trantor/internal/model"
 	"firstfoundation.si/trantor/pkg/enginekit"
@@ -67,13 +69,26 @@ func run(stdout, stderr io.Writer, argv []string) int {
 	switch argv[0] {
 	case "serve":
 		return runServe(stdout, stderr, argv[1:])
+	case "dev":
+		return enginecli.RunDev(stdout, stderr, argv[1:])
+	case "reload":
+		return enginecli.RunReload(stdout, stderr, argv[1:])
+	case "rollback":
+		return enginecli.RunRollback(stdout, stderr, argv[1:])
+	case "watch":
+		return enginecli.RunWatch(stdout, stderr, argv[1:])
 	case "hot-reload":
 		return runHotReload(stdout, stderr, argv[1:])
 	case "backends":
 		return runBackends(stdout, stderr, argv[1:])
 	case "version", "--version", "-v":
 		return runVersion(stdout, stderr, argv[1:])
-	case "gallery", "init", "selfcheck", "components", "upgrade", "climb":
+	case "components":
+		if enginecli.HasURLFlag(argv[1:]) {
+			return enginecli.RunRemoteComponents(stdout, stderr, argv[1:])
+		}
+		return enginecli.Run(stdout, stderr, argv)
+	case "gallery", "init", "selfcheck", "upgrade", "climb", "search", "add", "install", "publish", "verify", "diff", "bundle":
 		return enginecli.Run(stdout, stderr, argv)
 	case "help", "-h", "--help":
 		printUsage(stdout)
@@ -86,7 +101,36 @@ func run(stdout, stderr io.Writer, argv []string) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: trantor-engine <serve|gallery|init|selfcheck|components|upgrade|climb|hot-reload|backends|version> [flags]")
+	fmt.Fprintln(w, "usage: trantor-engine <subcommand> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Live closed ratchet:")
+	fmt.Fprintln(w, "  serve       Run the live enginekit HTTP/MCP server")
+	fmt.Fprintln(w, "  dev         Watch source, stream SSE events, hot-reload, and poll telemetry")
+	fmt.Fprintln(w, "  reload      Hot-reload a component on a live enginekit server")
+	fmt.Fprintln(w, "  rollback    Roll back a live enginekit server to a previous generation")
+	fmt.Fprintln(w, "  watch       Watch a source path and hot-reload on content change")
+	fmt.Fprintln(w, "  hot-reload  Trigger or check the engine hot-reload schema")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Scaffolding & upgrades:")
+	fmt.Fprintln(w, "  gallery     Browse and initialize engine gallery presets")
+	fmt.Fprintln(w, "  init        Scaffold a standalone enginekit Go module")
+	fmt.Fprintln(w, "  components  Inspect local lockfile components or remote (--url) inventory")
+	fmt.Fprintln(w, "  upgrade     Upgrade or roll back a scaffolded engine module")
+	fmt.Fprintln(w, "  selfcheck   Run the clean-room offline engine selfcheck")
+	fmt.Fprintln(w, "  climb       Run automated hill-climb optimization")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Packages & bundles:")
+	fmt.Fprintln(w, "  search      Search engine presets and packages")
+	fmt.Fprintln(w, "  add         Add a package dependency to engine.lock.json")
+	fmt.Fprintln(w, "  install     Install locked engine packages")
+	fmt.Fprintln(w, "  publish     Publish an engine package artifact")
+	fmt.Fprintln(w, "  verify      Verify an engine package artifact")
+	fmt.Fprintln(w, "  diff        Diff engine lockfile or package versions")
+	fmt.Fprintln(w, "  bundle      Create or verify an airgap engine bundle")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Diagnostics:")
+	fmt.Fprintln(w, "  backends    Inspect registered compute backends and CUDA HAL")
+	fmt.Fprintln(w, "  version     Print binary and contract version")
 }
 
 func buildStatus(backendName string, reloadEpoch uint64) engineStatus {
@@ -121,8 +165,39 @@ func buildStatus(backendName string, reloadEpoch uint64) engineStatus {
 	}
 }
 
+const defaultServePreset = "cybernetic-autotune-lab"
+
+func buildServeRunner(presetName string) (*enginekit.Runner, error) {
+	name := strings.TrimSpace(presetName)
+	if name == "" {
+		name = defaultServePreset
+	}
+	preset, ok := enginegallery.Find(name)
+	if !ok {
+		return nil, fmt.Errorf("unknown preset %q", name)
+	}
+	eng, err := preset.BuildSpec("firstfoundation.si/trantor/cmd/trantor-engine")
+	if err != nil {
+		return nil, err
+	}
+	runner := enginekit.NewRunner(eng, enginekit.Hooks{})
+	loader := enginekit.NewSourceKernelReloader(enginekit.SourceKernelOptions{})
+	runner.RegisterLoader(enginekit.PlaneHardware, loader)
+	runner.RegisterLoader(enginekit.PlaneDecoding, loader)
+	return runner, nil
+}
+
 func newEngineHandler(backendName, apiKey string, reloadEpoch *atomic.Uint64) http.Handler {
+	return newEngineHandlerWithPreset(backendName, apiKey, reloadEpoch, defaultServePreset)
+}
+
+func newEngineHandlerWithPreset(backendName, apiKey string, reloadEpoch *atomic.Uint64, presetName string) http.Handler {
 	mux := http.NewServeMux()
+	if runner, err := buildServeRunner(presetName); err == nil {
+		kitHandler := enginekit.NewHTTPHandler(runner)
+		mux.Handle("/v1/engine/", kitHandler)
+		mux.Handle("/v1/chat/completions", kitHandler)
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		gatewayauth.WriteHealthProof(w, r, apiKey)
 		w.Header().Set("Content-Type", "application/json")
@@ -175,8 +250,16 @@ func runServe(stdout, stderr io.Writer, argv []string) int {
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8081", "listen address")
 	backend := fs.String("backend", "", "compute backend name (empty = default)")
+	preset := fs.String("preset", defaultServePreset, "engine gallery preset ID")
 	requireKeyEnv := fs.String("require-key-env", "", "env var holding bearer API key")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if _, ok := enginegallery.Find(strings.TrimSpace(*preset)); !ok {
+		fmt.Fprintf(stderr, "trantor-engine serve: unknown preset %q\n", *preset)
 		return 2
 	}
 	var apiKey string
@@ -190,7 +273,7 @@ func runServe(stdout, stderr io.Writer, argv []string) int {
 	var reloadEpoch atomic.Uint64
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newEngineHandler(*backend, apiKey, &reloadEpoch),
+		Handler:           newEngineHandlerWithPreset(*backend, apiKey, &reloadEpoch, *preset),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -217,6 +300,9 @@ func runHotReload(stdout, stderr io.Writer, argv []string) int {
 	url := fs.String("url", "", "running trantor-engine base URL (omit for offline schema check)")
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if strings.TrimSpace(*url) == "" {
@@ -259,6 +345,9 @@ func runBackends(stdout, stderr io.Writer, argv []string) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	st := buildStatus("", 0)
@@ -276,6 +365,9 @@ func runVersion(stdout, stderr io.Writer, argv []string) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if *jsonOut {

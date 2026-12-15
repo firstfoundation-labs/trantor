@@ -76,9 +76,16 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 		defer r.publishContinuation(ctx, intent, asst.ToolCalls)()
 	}
 	var turnResults []*abi.Result
+	turnAdmitted := 0
 	t0 := time.Now()
 	defer func() {
 		r.metrics.ToolElapsedMs += time.Since(t0).Milliseconds()
+		if turnAdmitted > 1 {
+			r.metrics.ParallelTurns++
+		}
+		if turnAdmitted > r.metrics.MaxTurnToolCalls {
+			r.metrics.MaxTurnToolCalls = turnAdmitted
+		}
 	}()
 
 	repeatedEndRun := false
@@ -114,6 +121,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 					}
 				}
 				r.metrics.ToolCalls++
+				turnAdmitted++
 				if effect == toolEffectSafe {
 					r.metrics.ToolCallsSafe++
 				} else {
@@ -137,7 +145,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 				boundCall.Function.Arguments = r.codeReads.bind(boundCall.Function.Name, boundCall.Function.Arguments)
 				execStart := time.Now()
 				res := r.execOneToolCall(ctx, turn, boundCall, useStreamingFSM)
-				if len(asst.ToolCalls) == 1 && ctx.Err() == nil && continuationWaitMeasurable(res.isErr, res.verdict, res.ev, res.content) {
+				if ctx.Err() == nil && continuationWaitMeasurable(res.isErr, res.verdict, res.ev, res.content) {
 					r.cont.recordWait(boundCall.Function.Name, time.Since(execStart))
 				}
 				executed[index] = res
