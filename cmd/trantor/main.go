@@ -653,9 +653,17 @@ func checkPathCollisions(pathEnv, selfPath string) pathCollisionReport {
 			b = strings.ToLower(b)
 		}
 		if a != b && strings.HasPrefix(strings.ToLower(filepath.Base(b)), "trantor") {
-			rep.Collision = true
-			rep.Warning = fmt.Sprintf("PATH resolves trantor to %s instead of current binary %s; verify no sashabogi/trantor collision", rep.MatchesOnPath[0], selfPath)
-			rep.Remediation = fmt.Sprintf("invoke the installed binary at %s or reinstall cleanly via make install-trantor", rep.MatchesOnPath[0])
+			same := false
+			if fiA, errA := os.Stat(rep.MatchesOnPath[0]); errA == nil {
+				if fiB, errB := os.Stat(selfPath); errB == nil && os.SameFile(fiA, fiB) {
+					same = true
+				}
+			}
+			if !same {
+				rep.Collision = true
+				rep.Warning = fmt.Sprintf("PATH resolves trantor to %s instead of current binary %s; verify no sashabogi/trantor collision", rep.MatchesOnPath[0], selfPath)
+				rep.Remediation = fmt.Sprintf("invoke the installed binary at %s or reinstall cleanly via make install-trantor", rep.MatchesOnPath[0])
+			}
 		}
 	}
 	return rep

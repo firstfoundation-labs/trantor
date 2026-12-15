@@ -60,6 +60,7 @@ func (e *PartialReplicationError) Unwrap() error {
 }
 
 func (v *VDSO) StoreResult(ctx context.Context, c *abi.ToolCall, r *abi.Result) (ResultStoreReceipt, error) {
+	defer v.finishInflight(c)
 	return v.storeResult(ctx, c, r, 0)
 }
 

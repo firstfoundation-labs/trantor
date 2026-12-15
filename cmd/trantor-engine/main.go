@@ -73,7 +73,7 @@ func run(stdout, stderr io.Writer, argv []string) int {
 		return runBackends(stdout, stderr, argv[1:])
 	case "version", "--version", "-v":
 		return runVersion(stdout, stderr, argv[1:])
-	case "gallery", "init", "selfcheck", "components", "upgrade", "climb":
+	case "gallery", "init", "selfcheck", "components", "upgrade", "climb", "search", "add", "install", "publish", "verify", "diff", "bundle":
 		return enginecli.Run(stdout, stderr, argv)
 	case "help", "-h", "--help":
 		printUsage(stdout)
@@ -86,7 +86,7 @@ func run(stdout, stderr io.Writer, argv []string) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: trantor-engine <serve|gallery|init|selfcheck|components|upgrade|climb|hot-reload|backends|version> [flags]")
+	fmt.Fprintln(w, "usage: trantor-engine <serve|gallery|init|selfcheck|components|upgrade|climb|search|add|install|publish|verify|diff|bundle|hot-reload|backends|version> [flags]")
 }
 
 func buildStatus(backendName string, reloadEpoch uint64) engineStatus {

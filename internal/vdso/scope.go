@@ -128,6 +128,7 @@ func (v *VDSO) SetNodeEpochLimit(limit int) {
 	v.ensureNodeStateLocked()
 	if v.trimNodesLocked() {
 		atomic.AddUint64(&v.worldVer, 1)
+		v.clearInflightLocked()
 	}
 	v.mu.Unlock()
 }
@@ -386,6 +387,7 @@ func (v *VDSO) bumpAndPublish(c *abi.ToolCall, tags []string) {
 		atomic.AddUint64(&v.worldVer, 1)
 		tags = append(append([]string(nil), tags...), rootTag)
 	}
+	v.clearInflightLocked()
 	v.mutSeq++
 	toolName := ""
 	if c != nil {

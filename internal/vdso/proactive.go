@@ -844,7 +844,7 @@ func (pi *ProactiveInterceptor) probeVDSO(
 			call.Meta["session_id"] = turn.SessionID
 		}
 
-		res, hit := v.Lookup(ctx, call)
+		res, hit := v.lookup(ctx, call, false)
 		if hit && res != nil {
 			return call, res, true
 		}

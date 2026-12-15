@@ -56,6 +56,13 @@ func (t tier) Lookup(ctx context.Context, c *abi.ToolCall) (*abi.Result, bool) {
 	return t.v.Lookup(ctx, c)
 }
 
+func (t tier) AbortLookup(ctx context.Context, c *abi.ToolCall) {
+	if t.n != 1 {
+		return
+	}
+	t.v.AbortLookup(ctx, c)
+}
+
 func calcSum(args []byte) ([]byte, bool) {
 	var in struct {
 		A float64 `json:"a"`

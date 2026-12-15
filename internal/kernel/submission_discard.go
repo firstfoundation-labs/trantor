@@ -13,8 +13,13 @@ func (k *Kernel) DiscardSubmission(h abi.SubmissionHandle) bool {
 	p, exists := k.pending[h.Seq]
 	delete(k.pending, h.Seq)
 	k.mu.Unlock()
-	if exists && p != nil && p.stopCancel != nil {
-		p.stopCancel()
+	if exists && p != nil {
+		if p.stopCancel != nil {
+			p.stopCancel()
+		}
+		if p.ready == nil && !p.denied && p.call != nil {
+			k.abortFastPathLookups(p.ctx, p.call)
+		}
 	}
 	return exists
 }

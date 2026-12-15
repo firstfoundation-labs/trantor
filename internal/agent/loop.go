@@ -116,6 +116,8 @@ type ArmMetrics struct {
 	ToolCallsSafe      int   `json:"tool_calls_safe,omitempty"`
 	ToolCallsExclusive int   `json:"tool_calls_exclusive,omitempty"`
 	ToolElapsedMs      int64 `json:"tool_elapsed_ms,omitempty"`
+	ParallelTurns      int   `json:"parallel_turns,omitempty"`
+	MaxTurnToolCalls   int   `json:"max_turn_tool_calls,omitempty"`
 
 	// Speculation lifecycle (#1318, SEAM-4) — populated only on the trantor arm when a
 	// speculator is wired (WithSpeculator); all zero on the historical loop. SpecIssued

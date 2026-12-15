@@ -17,7 +17,7 @@ import (
 
 func Run(stdout, stderr io.Writer, argv []string) int {
 	if len(argv) == 0 {
-		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb>")
+		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb|search|add|install|publish|verify|diff|bundle>")
 		return 2
 	}
 	switch argv[0] {
@@ -33,8 +33,22 @@ func Run(stdout, stderr io.Writer, argv []string) int {
 		return engineinit.RunUpgrade(stdout, stderr, argv[1:])
 	case "climb":
 		return climb.RunCLI(stdout, stderr, argv[1:])
+	case "search":
+		return runSearch(stdout, stderr, argv[1:])
+	case "add":
+		return runAdd(stdout, stderr, argv[1:])
+	case "install":
+		return runInstall(stdout, stderr, argv[1:])
+	case "publish":
+		return runPublish(stdout, stderr, argv[1:])
+	case "verify":
+		return runVerify(stdout, stderr, argv[1:])
+	case "diff":
+		return runDiff(stdout, stderr, argv[1:])
+	case "bundle":
+		return runBundle(stdout, stderr, argv[1:])
 	default:
-		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb>")
+		fmt.Fprintln(stderr, "usage: trantor engine <init|gallery|selfcheck|components|upgrade|climb|search|add|install|publish|verify|diff|bundle>")
 		return 2
 	}
 }
