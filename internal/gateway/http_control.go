@@ -2,12 +2,17 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"firstfoundation.si/trantor/internal/control"
+	"firstfoundation.si/trantor/internal/ctxmmu"
+	"firstfoundation.si/trantor/internal/toolgrammar"
 )
 
 var serverControlManagers sync.Map // map[*Server]*control.Manager
@@ -54,6 +59,8 @@ func (s *Server) ControlManager() *control.Manager {
 	if err != nil {
 		return nil
 	}
+	mgr.SetWiredFields(control.DefaultWiredFields())
+	mgr.SetStrictWiredMode(true)
 
 	mgr.RegisterObserver(func(vc control.VersionedConfig) {
 		s.versionedConfig.Store(&VersionedScalarConfig{
@@ -62,6 +69,7 @@ func (s *Server) ControlManager() *control.Manager {
 				CompletionDeadlineMs:    vc.Config.CompletionDeadlineMs,
 				StreamProgressTimeoutMs: vc.Config.StreamProgressTimeoutMs,
 				MaxWaitingSeqs:          vc.Config.MaxWaitingSeqs,
+				MaxTotalTokens:          s.MaxTotalTokens(),
 				CompactHistoryBudget:    vc.Config.CompactHistoryBudget,
 				CompactAnchorHead:       vc.Config.CompactAnchorHead,
 				LogLevel:                vc.Config.LogLevel,
@@ -118,6 +126,7 @@ type ControlApplyRequest struct {
 	CompletionDeadlineMs           *uint32  `json:"completion_deadline_ms,omitempty"`
 	StreamProgressTimeoutMs        *uint32  `json:"stream_progress_timeout_ms,omitempty"`
 	MaxWaitingSeqs                 *uint32  `json:"max_waiting_seqs,omitempty"`
+	MaxTotalTokens                 *int     `json:"max_total_tokens,omitempty"`
 	CompactHistoryBudget           *int     `json:"compact_history_budget,omitempty"`
 	CompactAnchorHead              *int     `json:"compact_anchor_head,omitempty"`
 	LogLevel                       *string  `json:"log_level,omitempty"`
@@ -194,8 +203,28 @@ func (s *Server) handleControlApply(w http.ResponseWriter, r *http.Request) {
 		dryRun = true
 	}
 
+	if req.MaxTotalTokens != nil {
+		if *req.MaxTotalTokens < 0 {
+			writeErr(w, http.StatusBadRequest, "max_total_tokens must be >= 0")
+			return
+		}
+		if err := s.CheckMaxTotalTokens(*req.MaxTotalTokens); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	res, err := mgr.Apply(req.toControlPatch(), dryRun)
 	if err != nil {
+		var unwiredErr *control.UnwiredFieldError
+		if errors.As(err, &unwiredErr) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error":  unwiredErr.Error(),
+				"token":  control.ErrUnwiredControlField,
+				"fields": unwiredErr.Fields,
+			})
+			return
+		}
 		if ve, ok := err.(control.ValidationErrors); ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -207,6 +236,18 @@ func (s *Server) handleControlApply(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	if !dryRun && req.MaxTotalTokens != nil {
+		s.SetMaxTotalTokens(*req.MaxTotalTokens)
+		s.controlConfigMu.Lock()
+		cur := s.VersionedConfig()
+		cur.Config.MaxTotalTokens = *req.MaxTotalTokens
+		if res.ConfigEpoch > cur.Epoch {
+			cur.Epoch = res.ConfigEpoch
+		}
+		s.versionedConfig.Store(&cur)
+		s.controlConfigMu.Unlock()
 	}
 
 	w.Header().Set("X-Trantor-Config-Epoch", strconv.FormatUint(res.ConfigEpoch, 10))
@@ -264,5 +305,333 @@ func (s *Server) handleControlTelemetry(w http.ResponseWriter, r *http.Request) 
 		"detail":       detail,
 		"config_epoch": active.Epoch,
 		"config":       active.Config,
+	})
+}
+
+type ControlKeysetRequest struct {
+	Action    string            `json:"action"`
+	Key       string            `json:"key,omitempty"`
+	OldKey    string            `json:"old_key,omitempty"`
+	NewKey    string            `json:"new_key,omitempty"`
+	Principal string            `json:"principal,omitempty"`
+	Keys      map[string]string `json:"keys,omitempty"`
+}
+
+type ControlKeysetResponse struct {
+	Status      string `json:"status,omitempty"`
+	Action      string `json:"action,omitempty"`
+	KeysetEpoch uint64 `json:"keyset_epoch"`
+	KeyCount    int    `json:"key_count"`
+	Revoked     bool   `json:"revoked,omitempty"`
+	Removed     int    `json:"removed,omitempty"`
+}
+
+func (s *Server) handleControlKeyset(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		epoch := s.KeysetEpoch()
+		w.Header().Set("X-Trantor-Keyset-Epoch", strconv.FormatUint(epoch, 10))
+		writeJSON(w, http.StatusOK, ControlKeysetResponse{
+			KeysetEpoch: epoch,
+			KeyCount:    s.KeysetCount(),
+		})
+	case http.MethodPost, http.MethodPatch:
+		var req ControlKeysetRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		var (
+			epoch   uint64
+			revoked bool
+			removed int
+			err     error
+		)
+		switch action {
+		case "add":
+			epoch, err = s.AddAPIKey(req.Key, req.Principal)
+		case "rotate":
+			epoch, err = s.RotateAPIKey(req.OldKey, req.NewKey, req.Principal)
+		case "revoke":
+			if strings.TrimSpace(req.Key) == "" {
+				writeErr(w, http.StatusBadRequest, "key must be non-empty")
+				return
+			}
+			revoked, epoch = s.RevokeAPIKey(req.Key)
+		case "revoke_principal":
+			if strings.TrimSpace(req.Principal) == "" {
+				writeErr(w, http.StatusBadRequest, "principal must be non-empty")
+				return
+			}
+			removed, epoch = s.RevokePrincipalKeys(req.Principal)
+			revoked = removed > 0
+		case "swap":
+			epoch, err = s.SwapKeyset(req.Keys)
+		default:
+			writeErr(w, http.StatusBadRequest, "unsupported action: use add, rotate, revoke, revoke_principal, or swap")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("X-Trantor-Keyset-Epoch", strconv.FormatUint(epoch, 10))
+		w.Header().Set("X-Trantor-Witness", "verified-atomic-swap")
+		writeJSON(w, http.StatusOK, ControlKeysetResponse{
+			Status:      "applied",
+			Action:      action,
+			KeysetEpoch: epoch,
+			KeyCount:    s.KeysetCount(),
+			Revoked:     revoked,
+			Removed:     removed,
+		})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "use GET, POST, or PATCH")
+	}
+}
+
+func (s *Server) handleControlCapabilities(w http.ResponseWriter, r *http.Request) {
+	mgr := s.ControlManager()
+	if mgr == nil {
+		writeErr(w, http.StatusInternalServerError, "control manager not initialized")
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	writeJSON(w, http.StatusOK, mgr.EffectiveCapabilities())
+}
+
+func (s *Server) GrammarRegistry() *toolgrammar.LiveRegistry {
+	if s == nil {
+		return nil
+	}
+	s.grammarRegistryOnce.Do(func() {
+		if s.grammarRegistry == nil {
+			s.grammarRegistry = toolgrammar.NewLiveRegistry()
+		}
+	})
+	return s.grammarRegistry
+}
+
+type ControlGrammarStatus struct {
+	Epoch     uint64              `json:"epoch"`
+	Version   string              `json:"version,omitempty"`
+	Dialect   toolgrammar.Dialect `json:"dialect,omitempty"`
+	Digest    string              `json:"digest"`
+	ToolCount int                 `json:"tool_count"`
+	Tools     []string            `json:"tools"`
+	HasLKG    bool                `json:"has_lkg"`
+	Actor     string              `json:"actor,omitempty"`
+	Reason    string              `json:"reason,omitempty"`
+	AppliedAt time.Time           `json:"applied_at,omitempty"`
+}
+
+type ControlGrammarRollbackRequest struct {
+	Actor  string `json:"actor,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (s *Server) handleControlGrammar(w http.ResponseWriter, r *http.Request) {
+	reg := s.GrammarRegistry()
+	if reg == nil {
+		writeErr(w, http.StatusInternalServerError, "grammar registry not initialized")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		snap := reg.Active()
+		tools := snap.Tools()
+		if tools == nil {
+			tools = []string{}
+		}
+		w.Header().Set("X-Trantor-Grammar-Epoch", strconv.FormatUint(snap.Epoch, 10))
+		writeJSON(w, http.StatusOK, ControlGrammarStatus{
+			Epoch:     snap.Epoch,
+			Version:   snap.Version,
+			Dialect:   snap.Dialect,
+			Digest:    snap.Digest,
+			ToolCount: snap.Len(),
+			Tools:     tools,
+			HasLKG:    reg.LKG() != nil,
+			Actor:     snap.Actor,
+			Reason:    snap.Reason,
+			AppliedAt: snap.AppliedAt,
+		})
+	case http.MethodPost:
+		var bundle toolgrammar.GrammarBundle
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&bundle); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return
+		}
+		dryRunQuery := r.URL.Query().Get("dry_run")
+		dryRun := dryRunQuery == "true" || dryRunQuery == "1"
+		if dryRun {
+			res, err := reg.DryRun(bundle)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			w.Header().Set("X-Trantor-Grammar-Epoch", strconv.FormatUint(res.CurrentEpoch, 10))
+			w.Header().Set("X-Trantor-Witness", "verified-dry-run")
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		receipt, err := reg.Apply(bundle)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("X-Trantor-Grammar-Epoch", strconv.FormatUint(receipt.Epoch, 10))
+		w.Header().Set("X-Trantor-Witness", "verified-atomic-swap")
+		writeJSON(w, http.StatusOK, receipt)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "use GET or POST")
+	}
+}
+
+func (s *Server) handleControlGrammarRollback(w http.ResponseWriter, r *http.Request) {
+	reg := s.GrammarRegistry()
+	if reg == nil {
+		writeErr(w, http.StatusInternalServerError, "grammar registry not initialized")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req ControlGrammarRollbackRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil && err != io.EOF {
+			writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return
+		}
+	}
+	receipt, err := reg.Rollback(req.Actor, req.Reason)
+	if err != nil {
+		if errors.Is(err, toolgrammar.ErrNoLKG) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("X-Trantor-Grammar-Epoch", strconv.FormatUint(receipt.Epoch, 10))
+	w.Header().Set("X-Trantor-Witness", "verified-atomic-swap")
+	writeJSON(w, http.StatusOK, receipt)
+}
+
+func (s *Server) SetCheckpointEpoch(epoch ctxmmu.CheckpointEpoch) {
+	if s == nil {
+		return
+	}
+	s.checkpointEpochMu.Lock()
+	s.checkpointEpoch = epoch
+	s.checkpointEpochMu.Unlock()
+}
+
+func (s *Server) CheckpointEpoch() ctxmmu.CheckpointEpoch {
+	if s == nil {
+		return ctxmmu.CheckpointEpoch{}
+	}
+	s.checkpointEpochMu.RLock()
+	epoch := s.checkpointEpoch
+	s.checkpointEpochMu.RUnlock()
+	return epoch
+}
+
+type ControlCheckpointImportRequest struct {
+	Checkpoint         json.RawMessage         `json:"checkpoint"`
+	ExpectedEpoch      *ctxmmu.CheckpointEpoch `json:"expected_epoch,omitempty"`
+	AllowTokenFallback bool                    `json:"allow_token_fallback,omitempty"`
+}
+
+type ControlCheckpointTokenFallback struct {
+	Mode      ctxmmu.PortableRestoreMode `json:"mode"`
+	SessionID string                     `json:"session_id"`
+	TokenIDs  []int32                    `json:"token_ids"`
+	Reason    string                     `json:"reason"`
+}
+
+func (s *Server) handleControlCheckpointExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var cp ctxmmu.PortableCheckpoint
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&cp); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	raw, err := ctxmmu.ExportPortable(cp)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleControlCheckpointImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req ControlCheckpointImportRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if len(req.Checkpoint) == 0 {
+		writeErr(w, http.StatusBadRequest, "checkpoint payload is required")
+		return
+	}
+	expected := s.CheckpointEpoch()
+	if req.ExpectedEpoch != nil {
+		expected = *req.ExpectedEpoch
+	}
+	now := time.Now().UTC()
+	cp, err := ctxmmu.ImportPortable(req.Checkpoint, expected, now)
+	if err != nil {
+		var mismatch *ctxmmu.EpochMismatchError
+		if errors.As(err, &mismatch) {
+			resp := map[string]any{
+				"error":      mismatch.Error(),
+				"token":      "CHECKPOINT_EPOCH_MISMATCH",
+				"mismatches": mismatch.Mismatches,
+			}
+			allowFallback := req.AllowTokenFallback ||
+				r.URL.Query().Get("allow_token_fallback") == "true" ||
+				r.URL.Query().Get("fallback") == "tokens"
+			if allowFallback {
+				fb, fbErr := ctxmmu.ImportPortableWithFallback(req.Checkpoint, expected, now)
+				if fbErr == nil && fb != nil {
+					resp["fallback"] = ControlCheckpointTokenFallback{
+						Mode:      fb.Mode,
+						SessionID: fb.SessionID,
+						TokenIDs:  fb.TokenIDs,
+						Reason:    fb.FallbackReason,
+					}
+				} else if fbErr != nil {
+					resp["fallback_error"] = fbErr.Error()
+				}
+			}
+			writeJSON(w, http.StatusConflict, resp)
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	mode := ctxmmu.PortableRestoreKV
+	if len(cp.KVBytes) == 0 {
+		mode = ctxmmu.PortableRestoreReprefill
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "imported",
+		"mode":       mode,
+		"checkpoint": cp,
 	})
 }

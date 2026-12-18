@@ -1,8 +1,8 @@
 # bench — CPU + memory stress witness (`cpumemstress`)
 
 Dependency-free, bounded CPU + memory stress arm added for
-[#4371](https://github.com/anthony-chaudhary/trantor/issues/4371) (gap found during the
-24h CPU server resource campaign, [#4367](https://github.com/anthony-chaudhary/trantor/issues/4367)):
+[#4371](https://github.com/firstfoundation-labs/trantor/issues/4371) (gap found during the
+24h CPU server resource campaign, [#4367](https://github.com/firstfoundation-labs/trantor/issues/4367)):
 `stress-ng` is not installed on CPU server and the campaign may not install packages or
 take a privileged config. This arm stresses CPU and memory using **only the Go
 standard library** (`crypto/sha256` for CPU, a page-touched byte slab for memory),
@@ -78,7 +78,7 @@ two stressors (hash + page-touch): the always-available floor, not the ceiling.
 
 The bounded arm was run on **CPU server** (256 CPU, ~1 TiB RAM, Go 1.26.1) via the recipe
 above and the self-verifying artifact was attached to
-[#4367](https://github.com/anthony-chaudhary/trantor/issues/4367#issuecomment-4981247822).
+[#4367](https://github.com/firstfoundation-labs/trantor/issues/4367#issuecomment-4981247822).
 The run was **not** refused — the load gate was live (`checked:true`, 0.03/CPU) and
 the temperature gate degraded to an honest `checked:false` (no `/sys/class/thermal`
 zone exposed), exactly as designed. Recorded highlights:
@@ -163,10 +163,10 @@ artifacts. The committed witness `testdata/negbench-reference-oracle.json` is th
 reference-oracle run (model + host named, `OBSERVED`, `enforced: false`).
 
 
-## Scheduler token-weight calibration (`tokenweightcal`) — [#5778](https://github.com/anthony-chaudhary/trantor/issues/5778)
+## Scheduler token-weight calibration (`tokenweightcal`) — [#5778](https://github.com/firstfoundation-labs/trantor/issues/5778)
 
 The scheduler weights in `tokenprofile.DefaultWeights` (`1 / 0.25 / 4`) are explicit
-*illustrative policy inputs* from [#5771](https://github.com/anthony-chaudhary/trantor/issues/5771),
+*illustrative policy inputs* from [#5771](https://github.com/firstfoundation-labs/trantor/issues/5771),
 not hardware truth. This arm fits them from a measured service-time ledger and refuses to
 let an illustrative or synthetic input pass itself off as a measurement.
 

@@ -49,14 +49,20 @@ type auditParseState struct {
 	antigravityFirstInheritLine     int
 	antigravityFirstSwarmLine       int
 	codexPrimaryMetaSeen            bool
-	codexRawTotal                   *auditCodexRawTokens
-	codexCompleted                  AuditTokens
+	codexThreadUsage                auditCodexUsageStream
+	codexCountUsage                 auditCodexUsageStream
 	codexVersion                    string
 	codexModelProvider              string
-	codexResetArmed                 bool
 	codexCacheSamples               int
 	codexCacheMin                   int64
 	codexCacheMax                   int64
+	codexDepth                      int
+	codexIsSubagent                 bool
+	codexPersistentUnboundedLine    int
+	codexPersistentUnboundedCount   int
+	codexPersistentEffortLine       int
+	codexPersistentEffortCount      int
+	codexProse                      codexProseEvalState
 	usageSeen                       int
 	usageExact                      int
 	usageDuplicates                 int
@@ -85,6 +91,37 @@ type auditCodexRawTokens struct {
 	Output     int64
 	CacheRead  int64
 	CacheWrite int64
+}
+
+type auditCodexUsageStream struct {
+	rawTotal   *auditCodexRawTokens
+	completed  AuditTokens
+	resetArmed bool
+	segments   int
+}
+
+func (s auditCodexUsageStream) total() AuditTokens {
+	t := s.completed
+	if s.rawTotal != nil {
+		t.add(s.rawTotal.normalized())
+	}
+	return t
+}
+
+func (s *auditParseState) hasCodexUsage() bool {
+	return s.codexThreadUsage.rawTotal != nil || s.codexCountUsage.rawTotal != nil
+}
+
+func (s *auditParseState) syncCodexRowUsage() {
+	if s.codexThreadUsage.rawTotal != nil {
+		s.row.Tokens = s.codexThreadUsage.total()
+		s.row.UsageRecords = s.codexThreadUsage.segments
+		return
+	}
+	if s.codexCountUsage.rawTotal != nil {
+		s.row.Tokens = s.codexCountUsage.total()
+		s.row.UsageRecords = s.codexCountUsage.segments
+	}
 }
 
 func parseAuditFile(source, path, rel string, denominator *AuditDenominatorRow) (AuditTranscriptRow, []AuditRefusalRow, []int64, []QwenToolErrorEvent, error) {
@@ -231,7 +268,7 @@ func parseAuditFile(source, path, rel string, denominator *AuditDenominatorRow) 
 			state.row.CodexCache.LastTokenUsageCachedInputMax = &maximum
 		}
 	}
-	if source == AuditSourceCodex && state.codexRawTotal != nil {
+	if source == AuditSourceCodex && state.hasCodexUsage() {
 		state.row.UsageRecords++
 		denominator.UsageRecordsApplied++
 	}
@@ -242,11 +279,17 @@ func parseAuditFile(source, path, rel string, denominator *AuditDenominatorRow) 
 	if source == AuditSourceAntigravity {
 		finalizeAntigravityAudit(&state)
 	}
+	if source == AuditSourceCodex {
+		finalizeCodexAudit(&state)
+	}
 	state.row.BusyworkFindings = auditBusyworkFindings(state.row)
 	if state.integrityEnabled {
 		state.row.integrityFindings = state.integrity.finalize(source, state.row.TranscriptID)
 		if len(state.row.AntigravityFindings) > 0 {
 			state.row.integrityFindings = append(state.row.integrityFindings, state.row.AntigravityFindings...)
+		}
+		if len(state.row.CodexFindings) > 0 {
+			state.row.integrityFindings = append(state.row.integrityFindings, state.row.CodexFindings...)
 		}
 	}
 	return state.row, refusals, append([]int64(nil), state.hookDurations...), append([]QwenToolErrorEvent(nil), state.toolErrorEvents...), nil
@@ -418,12 +461,15 @@ func isClaudeAuditBookkeepingRecord(recordType string) bool {
 func parseCodexAuditRecord(record map[string]any, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) {
 	state.compaction.observe(record, line, &state.row)
 	recordType, _ := record["type"].(string)
-	if recordType != "world_state" {
+	switch recordType {
+	case "world_state", "compacted", "inter_agent_communication_metadata":
+	default:
 		if _, supported := auditCodexRowSubtypes[recordType]; !supported {
 			return
 		}
 	}
 	payload, _ := record["payload"].(map[string]any)
+	state.codexProse.observeRecord(record, payload)
 	if rawTS, ok := record["timestamp"].(string); ok && rawTS != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, rawTS); err == nil {
 			if recordType != "event_msg" || payload["type"] != "task_complete" {
@@ -437,6 +483,9 @@ func parseCodexAuditRecord(record map[string]any, line int, rel string, state *a
 	}
 	switch recordType {
 	case "world_state":
+		parseCodexWorldState(payload, line, state)
+		return
+	case "compacted", "inter_agent_communication_metadata":
 		return
 	case "session_meta":
 		// Subagent rollouts embed their parent transcript history after the
@@ -459,15 +508,25 @@ func parseCodexAuditRecord(record map[string]any, line int, rel string, state *a
 				break
 			}
 		}
+		observeCodexSubagentMeta(payload, state)
 	case "turn_context":
 		if model, ok := payload["model"].(string); ok && model != "" {
 			state.models[model] = struct{}{}
 		}
+		observeCodexPersistentEffort(payload, line, state)
+	case "thread_settings_applied":
+		parseCodexThreadSettingsApplied(payload, line, state)
+	case "token_usage_record":
+		parseCodexTokenUsageRecord(payload, line, rel, state, refusals)
 	case "event_msg":
 		switch payload["type"] {
 		case "task_started":
 			turnID, _ := payload["turn_id"].(string)
-			state.codexResetArmed = state.codexRawTotal != nil && state.codexVersion != "" && strings.TrimSpace(turnID) != ""
+			validBoundary := state.codexVersion != "" && strings.TrimSpace(turnID) != ""
+			state.codexThreadUsage.resetArmed = state.codexThreadUsage.rawTotal != nil && validBoundary
+			state.codexCountUsage.resetArmed = state.codexCountUsage.rawTotal != nil && validBoundary
+		case "thread_settings_applied":
+			parseCodexThreadSettingsApplied(payload, line, state)
 		case "token_count":
 			parseCodexAuditUsage(payload, line, rel, state, refusals)
 		case "task_complete":
@@ -579,6 +638,205 @@ func classifyTerminalStallBucket(s int64) string {
 	}
 }
 
+func parseCodexThreadSettingsApplied(payload map[string]any, line int, state *auditParseState) {
+	if payload == nil {
+		return
+	}
+	settings, _ := payload["thread_settings"].(map[string]any)
+	for _, candidate := range []map[string]any{settings, payload} {
+		if candidate == nil {
+			continue
+		}
+		if model, ok := candidate["model"].(string); ok && strings.TrimSpace(model) != "" {
+			state.models[strings.TrimSpace(model)] = struct{}{}
+		}
+		if state.codexModelProvider == "" {
+			for _, key := range []string{"model_provider_id", "model_provider"} {
+				if provider, ok := candidate[key].(string); ok && strings.TrimSpace(provider) != "" {
+					state.codexModelProvider = strings.TrimSpace(provider)
+					break
+				}
+			}
+		}
+		observeCodexPersistentEffort(candidate, line, state)
+	}
+	if settings != nil {
+		if collab, ok := settings["collaboration_mode"].(map[string]any); ok {
+			if collabSettings, ok := collab["settings"].(map[string]any); ok {
+				if model, ok := collabSettings["model"].(string); ok && strings.TrimSpace(model) != "" {
+					state.models[strings.TrimSpace(model)] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
+func observeCodexSubagentMeta(payload map[string]any, state *auditParseState) {
+	if payload == nil {
+		return
+	}
+	if src, ok := payload["source"].(map[string]any); ok {
+		if subagent, ok := src["subagent"].(map[string]any); ok {
+			if spawn, ok := subagent["thread_spawn"].(map[string]any); ok {
+				if depth, err := auditAnyInt(spawn["depth"]); err == nil && depth >= 1 {
+					state.codexDepth = int(depth)
+					state.codexIsSubagent = true
+					return
+				}
+			}
+		}
+	}
+	if parentID, ok := payload["parent_thread_id"].(string); ok && strings.TrimSpace(parentID) != "" {
+		state.codexIsSubagent = true
+		if state.codexDepth == 0 {
+			state.codexDepth = 1
+		}
+	}
+}
+
+func observeCodexPersistentEffort(obj map[string]any, line int, state *auditParseState) {
+	if obj == nil {
+		return
+	}
+	isPersistent := false
+	for _, key := range []string{"reasoning_effort", "effort"} {
+		if v, ok := obj[key].(string); ok && strings.EqualFold(strings.TrimSpace(v), "persistent") {
+			isPersistent = true
+			break
+		}
+	}
+	if !isPersistent {
+		if collab, ok := obj["collaboration_mode"].(map[string]any); ok {
+			if collabSettings, ok := collab["settings"].(map[string]any); ok {
+				if v, ok := collabSettings["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "persistent") {
+					isPersistent = true
+				}
+			}
+		}
+	}
+	if isPersistent {
+		state.codexPersistentEffortCount++
+		if state.codexPersistentEffortLine == 0 {
+			state.codexPersistentEffortLine = line
+		}
+	}
+}
+
+func parseCodexWorldState(payload map[string]any, line int, state *auditParseState) {
+	if payload == nil {
+		return
+	}
+	wsState, ok := payload["state"].(map[string]any)
+	if !ok || wsState == nil {
+		return
+	}
+	switch model := wsState["model"].(type) {
+	case string:
+		if trimmed := strings.TrimSpace(model); trimmed != "" {
+			state.models[trimmed] = struct{}{}
+		}
+	case map[string]any:
+		if name, ok := model["model"].(string); ok && strings.TrimSpace(name) != "" {
+			state.models[strings.TrimSpace(name)] = struct{}{}
+		}
+	}
+	if pm, present := wsState["persistent_mode"]; present && pm != nil {
+		active := true
+		if flag, isBool := pm.(bool); isBool {
+			active = flag
+		}
+		if active {
+			if budget, hasBudget := wsState["persistent_turn_budget"]; !hasBudget || budget == nil {
+				state.codexPersistentUnboundedCount++
+				if state.codexPersistentUnboundedLine == 0 {
+					state.codexPersistentUnboundedLine = line
+				}
+			}
+		}
+	}
+}
+
+func finalizeCodexAudit(state *auditParseState) {
+	state.codexProse.finalize(&state.row)
+	if !state.codexIsSubagent {
+		return
+	}
+	if state.codexPersistentUnboundedCount == 0 && state.codexPersistentEffortCount == 0 {
+		return
+	}
+	state.row.CodexSubagentPersistentEvents = state.codexPersistentUnboundedCount + state.codexPersistentEffortCount
+	firstLine := state.codexPersistentUnboundedLine
+	if firstLine == 0 || (state.codexPersistentEffortLine > 0 && state.codexPersistentEffortLine < firstLine) {
+		firstLine = state.codexPersistentEffortLine
+	}
+	var reasons []string
+	if state.codexPersistentUnboundedCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("world_state.persistent_mode without persistent_turn_budget (%dx)", state.codexPersistentUnboundedCount))
+	}
+	if state.codexPersistentEffortCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("reasoning_effort=persistent (%dx)", state.codexPersistentEffortCount))
+	}
+	state.row.CodexFindings = append(state.row.CodexFindings, IntegrityFinding{
+		Kind:         IntegrityKindCodexSubagentPersistentInherit,
+		Severity:     "high",
+		Source:       AuditSourceCodex,
+		TranscriptID: state.row.TranscriptID,
+		Line:         firstLine,
+		Detail:       fmt.Sprintf("subagent depth=%d inherited persistent mode: %s", state.codexDepth, strings.Join(reasons, "; ")),
+	})
+}
+
+func auditIsCodexWaitMicroPoll(name string, args any) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower != "wait" && !strings.HasSuffix(lower, ".wait") && !strings.HasSuffix(lower, "__wait") {
+		return false
+	}
+	var obj map[string]any
+	switch typed := args.(type) {
+	case map[string]any:
+		obj = typed
+	case string:
+		decoder := json.NewDecoder(strings.NewReader(strings.TrimSpace(typed)))
+		decoder.UseNumber()
+		if decoder.Decode(&obj) != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	raw, exists := obj["yield_time_ms"]
+	if !exists || raw == nil {
+		return false
+	}
+	ms, err := auditAnyInt(raw)
+	return err == nil && ms <= 10
+}
+
+func parseCodexTokenUsageRecord(payload map[string]any, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) {
+	if payload == nil {
+		return
+	}
+	if model, ok := payload["model"].(string); ok && strings.TrimSpace(model) != "" {
+		state.models[strings.TrimSpace(model)] = struct{}{}
+	}
+	total, ok := payload["thread_token_usage"].(map[string]any)
+	if !ok {
+		if payload["thread_token_usage"] == nil {
+			return
+		}
+		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_thread_usage_not_object", "token_usage_record.thread_token_usage must be an object or null"))
+		return
+	}
+	state.usageSeen++
+	applied, duplicate := applyCodexCumulativeUsage(total, &state.codexThreadUsage, &state.codexCountUsage, false, line, rel, state, refusals)
+	if !applied || duplicate {
+		return
+	}
+	if usage, ok := payload["usage"].(map[string]any); ok {
+		observeCodexLastUsageSample(usage, line, rel, state, refusals)
+	}
+}
+
 func parseCodexAuditUsage(payload map[string]any, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) {
 	info, ok := payload["info"].(map[string]any)
 	if !ok {
@@ -589,52 +847,69 @@ func parseCodexAuditUsage(payload map[string]any, line int, rel string, state *a
 		return
 	}
 	state.usageSeen++
-	observeCodexLastTokenUsage(info, line, rel, state, refusals)
 	total, ok := info["total_token_usage"].(map[string]any)
 	if !ok {
+		observeCodexLastTokenUsage(info, line, rel, state, refusals)
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_total_usage_missing", "cumulative total_token_usage is required; last_token_usage is not summed"))
 		return
 	}
+	applied, duplicate := applyCodexCumulativeUsage(total, &state.codexCountUsage, &state.codexThreadUsage, true, line, rel, state, refusals)
+	if !applied || duplicate {
+		return
+	}
+	observeCodexLastTokenUsage(info, line, rel, state, refusals)
+}
+
+func applyCodexCumulativeUsage(total map[string]any, stream, peer *auditCodexUsageStream, secondaryToPeer bool, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) (applied bool, duplicate bool) {
 	input, err := auditRequiredInt(total, "input_tokens")
 	if err != nil {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_input_tokens", err.Error()))
-		return
+		return false, false
 	}
 	output, err := auditRequiredInt(total, "output_tokens")
 	if err != nil {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_output_tokens", err.Error()))
-		return
+		return false, false
 	}
 	cacheRead, err := auditOptionalInt(total, "cached_input_tokens")
 	if err != nil {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_read_bucket", err.Error()))
-		return
+		return false, false
 	}
 	// Keep the provider's exact wire key while avoiding a local identifier that
 	// could be confused with trantor's distinct cache concept family.
 	cacheWrite, err := auditOptionalInt(total, "ca"+"che_write_input_tokens")
 	if err != nil {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_write_bucket", err.Error()))
-		return
+		return false, false
 	}
 	if cacheRead+cacheWrite > input {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_bucket_subsets_exceed_input", "cached plus cache-write tokens exceed cumulative input_tokens"))
-		return
+		return false, false
 	}
 	raw := auditCodexRawTokens{Input: input, Output: output, CacheRead: cacheRead, CacheWrite: cacheWrite}
-	if state.codexRawTotal != nil && !raw.atLeast(*state.codexRawTotal) {
-		if !state.codexResetArmed {
-			*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_total_usage_decreased", "cumulative total_token_usage decreased without a versioned task_started boundary"))
-			return
-		}
-		state.codexCompleted.add(state.codexRawTotal.normalized())
-		state.row.UsageRecords++
+	if stream.rawTotal != nil && *stream.rawTotal == raw {
+		state.usageDuplicates++
+		return true, true
 	}
-	state.codexResetArmed = false
-	state.codexRawTotal = &raw
+	if stream.rawTotal != nil && !raw.atLeast(*stream.rawTotal) {
+		if !stream.resetArmed {
+			*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_total_usage_decreased", "cumulative total_token_usage decreased without a versioned task_started boundary"))
+			return false, false
+		}
+		stream.completed.add(stream.rawTotal.normalized())
+		stream.segments++
+	}
+	stream.resetArmed = false
+	isCrossStreamMirror := (peer.rawTotal != nil && *peer.rawTotal == raw) || (secondaryToPeer && peer.rawTotal != nil)
+	stream.rawTotal = &raw
+	state.syncCodexRowUsage()
+	if isCrossStreamMirror {
+		state.usageDuplicates++
+		return true, true
+	}
 	state.usageExact++
-	state.row.Tokens = state.codexCompleted
-	state.row.Tokens.add(raw.normalized())
+	return true, false
 }
 
 func observeCodexLastTokenUsage(info map[string]any, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) {
@@ -647,7 +922,11 @@ func observeCodexLastTokenUsage(info map[string]any, line int, rel string, state
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_last_usage_not_object", "last_token_usage must be an object or null"))
 		return
 	}
-	cachedInput, err := auditRequiredInt(last, "cached_input_tokens")
+	observeCodexLastUsageSample(last, line, rel, state, refusals)
+}
+
+func observeCodexLastUsageSample(usage map[string]any, line int, rel string, state *auditParseState, refusals *[]AuditRefusalRow) {
+	cachedInput, err := auditRequiredInt(usage, "cached_input_tokens")
 	if err != nil {
 		*refusals = append(*refusals, newAuditRefusal(AuditSourceCodex, rel, line, "codex_last_cached_input_tokens", err.Error()))
 		return
@@ -697,6 +976,9 @@ func parseCodexResponseItem(payload map[string]any, line int, rel string, state 
 		call := auditToolCall{name: name, args: auditCanonicalArgs(args), target: auditMutationTarget(name, args)}
 		state.calls[id] = call
 		state.row.ToolCalls++
+		if kind == "function_call" && auditIsCodexWaitMicroPoll(name, args) {
+			state.row.CodexWaitMicroPolls++
+		}
 		if state.integrityEnabled {
 			state.integrity.observeToolCall(call.name, call.args, call.target, line)
 		}
@@ -732,6 +1014,7 @@ func parseCodexResponseItem(payload map[string]any, line int, rel string, state 
 				observeCodexAssistantText("", text, state)
 			}
 		}
+	case "agent_message", "additional_tools", "configuration_update":
 	}
 }
 

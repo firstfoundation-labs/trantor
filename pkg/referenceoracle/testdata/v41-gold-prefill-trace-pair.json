@@ -11,7 +11,7 @@
     "tracer_sha256": "80a2cbf7e5346277"
   },
   "native": {
-    "repo": "anthony-chaudhary/trantor",
+    "repo": "firstfoundation-labs/trantor",
     "commit": "b98e317bb188d5c8370fe8e840885a5e959dea35",
     "extra_commits": ["edcd285ae19"]
   },

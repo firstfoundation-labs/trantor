@@ -275,7 +275,7 @@ type Options struct {
 	// StrictRootPoint holds QA-dogfood candidates missing origin controls.
 	StrictRootPoint bool
 	// TargetPrivate declares that the review's TARGET repo is a private
-	// repository (e.g. anthony-chaudhary/trantor-companion), where a self-reference
+	// repository (e.g. firstfoundation-labs/trantor-companion), where a self-reference
 	// to trantor-companion (paths, current state) is expected and must NOT be
 	// treated as a public-leak boundary. A PUBLIC target leaves this false so
 	// the leak protection still fires.

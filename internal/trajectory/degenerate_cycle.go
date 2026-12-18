@@ -337,3 +337,251 @@ func extractClaudeAssistantChannels(content any) (reasoning, text string) {
 	}
 	return "", ""
 }
+
+const (
+	crossTurnRepeatDefaultMinTokens       = degenerateCycleMinSpanTokens
+	crossTurnRepeatDefaultMinJaccard      = 0.72
+	crossTurnAmnesiaMinContentWordJaccard = 0.24
+	crossTurnAmnesiaMinBigramJaccard      = 0.12
+	crossTurnAmnesiaMinTrigramJaccard     = 0.10
+	crossTurnShingleSize                  = 3
+)
+
+type CrossTurnSample struct {
+	TurnIndex       int    `json:"turn_index"`
+	Channel         string `json:"channel"`
+	CompactionDepth int    `json:"compaction_depth"`
+	Text            string `json:"text"`
+}
+
+type CrossTurnRepeat struct {
+	EarlierTurnIndex     int     `json:"earlier_turn_index"`
+	LaterTurnIndex       int     `json:"later_turn_index"`
+	Channel              string  `json:"channel"`
+	MatchMode            string  `json:"match_mode"`
+	Similarity           float64 `json:"similarity"`
+	BigramSimilarity     float64 `json:"bigram_similarity,omitempty"`
+	ContentWordJaccard   float64 `json:"content_word_jaccard,omitempty"`
+	SharedTokens         int     `json:"shared_tokens"`
+	ExactMatch           bool    `json:"exact_match"`
+	CrossedCompaction    bool    `json:"crossed_compaction"`
+	CompactionDepthDelta int     `json:"compaction_depth_delta,omitempty"`
+}
+
+var repeatStopWords = map[string]struct{}{
+	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {}, "be": {},
+	"been": {}, "but": {}, "by": {}, "for": {}, "from": {}, "has": {}, "have": {},
+	"i": {}, "in": {}, "is": {}, "it": {}, "its": {}, "of": {}, "on": {}, "or": {},
+	"that": {}, "the": {}, "their": {}, "then": {}, "there": {}, "these": {},
+	"this": {}, "to": {}, "was": {}, "we": {}, "were": {}, "will": {}, "with": {},
+}
+
+func contentWordSet(words []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		if len(w) <= 2 {
+			continue
+		}
+		if _, stop := repeatStopWords[w]; stop {
+			continue
+		}
+		out[w] = struct{}{}
+	}
+	return out
+}
+
+func (r CrossTurnRepeat) Signature() DegenerateCycleSignature {
+	ch := strings.TrimSpace(r.Channel)
+	if ch == "" {
+		ch = "content"
+	}
+	kind := "cross_turn_repeat"
+	if r.CrossedCompaction {
+		kind = "post_compaction_amnesia_repeat"
+	}
+	sig := fmt.Sprintf("%s:%s:delta-%d", kind, ch, r.CompactionDepthDelta)
+	return DegenerateCycleSignature{
+		Kind:        kind,
+		Signature:   sig,
+		DedupeKey:   fmt.Sprintf("%s:turn-%d-to-%d", sig, r.EarlierTurnIndex, r.LaterTurnIndex),
+		Channel:     ch,
+		TurnIndex:   r.LaterTurnIndex,
+		SpanTokens:  r.SharedTokens,
+		RepeatCount: 2,
+		FirstOffset: 0,
+	}
+}
+
+func normalizeRepeatWords(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var words []string
+	var buf strings.Builder
+	flush := func() {
+		if buf.Len() > 0 {
+			words = append(words, buf.String())
+			buf.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(text) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
+			buf.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return words
+}
+
+func wordShingles(words []string, k int) map[string]struct{} {
+	if len(words) < k || k <= 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(words)-k+1)
+	for i := 0; i <= len(words)-k; i++ {
+		out[strings.Join(words[i:i+k], "\x00")] = struct{}{}
+	}
+	return out
+}
+
+func shingleJaccard(a, b map[string]struct{}) (float64, int) {
+	if len(a) == 0 || len(b) == 0 {
+		return 0, 0
+	}
+	small, large := a, b
+	if len(small) > len(large) {
+		small, large = large, small
+	}
+	inter := 0
+	for k := range small {
+		if _, ok := large[k]; ok {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0, 0
+	}
+	return float64(inter) / float64(union), inter
+}
+
+func DetectCrossTurnRepeats(samples []CrossTurnSample, minTokens int, minJaccard float64) []CrossTurnRepeat {
+	if len(samples) < 2 {
+		return nil
+	}
+	if minTokens <= 0 {
+		minTokens = crossTurnRepeatDefaultMinTokens
+	}
+	if minJaccard <= 0 {
+		minJaccard = crossTurnRepeatDefaultMinJaccard
+	}
+
+	type indexedSample struct {
+		sample       CrossTurnSample
+		channel      string
+		words        []string
+		joined       string
+		bigrams      map[string]struct{}
+		shingles     map[string]struct{}
+		contentWords map[string]struct{}
+	}
+
+	prepared := make([]indexedSample, 0, len(samples))
+	for _, s := range samples {
+		words := normalizeRepeatWords(s.Text)
+		if len(words) < minTokens {
+			continue
+		}
+		ch := strings.TrimSpace(s.Channel)
+		if ch == "" {
+			ch = "content"
+		}
+		prepared = append(prepared, indexedSample{
+			sample:       s,
+			channel:      ch,
+			words:        words,
+			joined:       strings.Join(words, " "),
+			bigrams:      wordShingles(words, 2),
+			shingles:     wordShingles(words, crossTurnShingleSize),
+			contentWords: contentWordSet(words),
+		})
+	}
+	if len(prepared) < 2 {
+		return nil
+	}
+
+	var repeats []CrossTurnRepeat
+	for i := 1; i < len(prepared); i++ {
+		later := prepared[i]
+		var best *CrossTurnRepeat
+		for j := 0; j < i; j++ {
+			earlier := prepared[j]
+			if earlier.channel != later.channel || earlier.sample.TurnIndex == later.sample.TurnIndex {
+				continue
+			}
+			crossed := later.sample.CompactionDepth > earlier.sample.CompactionDepth
+			var sim, biSim, cwSim float64
+			var shared int
+			exact := false
+			matchMode := ""
+			if earlier.joined == later.joined {
+				sim = 1.0
+				biSim = 1.0
+				cwSim = 1.0
+				shared = len(later.words)
+				exact = true
+				matchMode = "verbatim"
+			} else {
+				var inter int
+				sim, inter = shingleJaccard(earlier.shingles, later.shingles)
+				biSim, _ = shingleJaccard(earlier.bigrams, later.bigrams)
+				var cwInter int
+				cwSim, cwInter = shingleJaccard(earlier.contentWords, later.contentWords)
+				switch {
+				case sim >= minJaccard:
+					matchMode = "near_verbatim"
+					shared = inter + crossTurnShingleSize - 1
+				case crossed && sim >= crossTurnAmnesiaMinTrigramJaccard && (cwSim >= crossTurnAmnesiaMinContentWordJaccard || biSim >= crossTurnAmnesiaMinBigramJaccard):
+					if biSim >= 0.25 || sim >= 0.20 {
+						matchMode = "near_verbatim"
+					} else {
+						matchMode = "semantic_paraphrase"
+					}
+					shared = cwInter
+				default:
+					continue
+				}
+				if shared > len(later.words) {
+					shared = len(later.words)
+				}
+			}
+			delta := later.sample.CompactionDepth - earlier.sample.CompactionDepth
+			if delta < 0 {
+				delta = 0
+			}
+			cand := CrossTurnRepeat{
+				EarlierTurnIndex:     earlier.sample.TurnIndex,
+				LaterTurnIndex:       later.sample.TurnIndex,
+				Channel:              later.channel,
+				MatchMode:            matchMode,
+				Similarity:           sim,
+				BigramSimilarity:     biSim,
+				ContentWordJaccard:   cwSim,
+				SharedTokens:         shared,
+				ExactMatch:           exact,
+				CrossedCompaction:    crossed,
+				CompactionDepthDelta: delta,
+			}
+			if best == nil || cand.Similarity > best.Similarity || (cand.Similarity == best.Similarity && cand.ContentWordJaccard > best.ContentWordJaccard) || (cand.Similarity == best.Similarity && cand.CrossedCompaction && !best.CrossedCompaction) {
+				c := cand
+				best = &c
+			}
+		}
+		if best != nil {
+			repeats = append(repeats, *best)
+		}
+	}
+	return repeats
+}

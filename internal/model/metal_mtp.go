@@ -222,7 +222,7 @@ func NewMetalMTPCoordinator(target *Session, cfgs ...MetalMTPConfig) (*MetalMTPC
 		draftState:     &MTPDraftTracker{DraftDepth: cfg.DraftDepth},
 		windowOutcomes: make([]bool, 0, cfg.WindowSize),
 	}
-	if os.Getenv("TRANTOR_MODEL_ADAPTIVE_DRAFT_DEPTH") == "1" {
+	if os.Getenv("TRANTOR_MODEL_ADAPTIVE_DRAFT_DEPTH") != "0" {
 		c.draftDepthCtrl = &AdaptiveDraftDepthController{MaxDepth: cfg.DraftDepth}
 	}
 	if os.Getenv("TRANTOR_MODEL_MTP_REPLAY") != "0" {

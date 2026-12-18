@@ -42,15 +42,22 @@ func (e *UnresolvedError) Error() string {
 // Is makes errors.Is(err, ErrUnresolved) hold for an *UnresolvedError.
 func (e *UnresolvedError) Is(target error) bool { return target == ErrUnresolved }
 
+func dualEnv(primary, legacy string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(legacy))
+}
+
 // WriterRoot returns the directory runtime-state writers must append under.
 // Resolution order: TRANTOR_LEDGER_ROOT, TRANTOR_WORKSPACE_ROOT (with go.mod), then the
 // nearest go.mod ancestor of the working directory mapped to its primary
 // checkout. It never returns the bare working directory.
 func WriterRoot() (string, error) {
-	if explicit := strings.TrimSpace(os.Getenv(LedgerRootEnv)); explicit != "" && filepath.IsAbs(explicit) {
+	if explicit := dualEnv("TRANTOR_LEDGER_ROOT", LedgerRootEnv); explicit != "" && filepath.IsAbs(explicit) {
 		return filepath.Clean(explicit), nil
 	}
-	if ws := strings.TrimSpace(os.Getenv(WorkspaceRootEnv)); ws != "" && filepath.IsAbs(ws) {
+	if ws := dualEnv("TRANTOR_WORKSPACE_ROOT", WorkspaceRootEnv); ws != "" && filepath.IsAbs(ws) {
 		if _, err := os.Stat(filepath.Join(ws, "go.mod")); err == nil {
 			return filepath.Clean(ws), nil
 		}

@@ -42,6 +42,9 @@ func (e *sessionEngine) Complete(ctx context.Context, c *abi.ToolCall) (*abi.Res
 		out, _ := json.Marshal(map[string]any{"error": "session tools are unarmed"})
 		return engineResult(ctx, c, body, out, true, EngineSession), nil
 	}
+	if c.Tool == ToolNewContext {
+		return completeNewContextTool(ctx, c, body, m)
+	}
 	if c.Tool == ToolAgentStatus {
 		sessionID, argErr := ValidateAgentStatusToolArgs(m)
 		if argErr != nil {
@@ -171,7 +174,7 @@ func (sessionToolGate) Adjudicate(_ context.Context, c *abi.ToolCall) abi.Verdic
 	if !armedSessionTools.Load() {
 		return abi.Verdict{Kind: abi.VerdictDefer, By: RungNameSession}
 	}
-	if c.Tool == ToolAgentInspect || c.Tool == ToolAgentStatus {
+	if c.Tool == ToolAgentInspect || c.Tool == ToolAgentStatus || (c.Tool == ToolNewContext && activeNewContext.Load() != nil) {
 		c.Engine = EngineSession
 		return abi.Verdict{Kind: abi.VerdictAllow, By: RungNameSession}
 	}
@@ -201,7 +204,7 @@ func SessionToolCatalog() []ToolDef {
 	if !armedSessionTools.Load() {
 		return nil
 	}
-	return []ToolDef{
+	defs := []ToolDef{
 		{
 			Type: "function",
 			Function: ToolDefFunction{
@@ -236,13 +239,21 @@ func SessionToolCatalog() []ToolDef {
 			},
 		},
 	}
+	if activeNewContext.Load() != nil {
+		defs = append(defs, newContextToolDef())
+	}
+	return defs
 }
 
 func sessionToolAllow() []string {
 	if !armedSessionTools.Load() {
 		return nil
 	}
-	return []string{ToolAgentInspect, ToolAgentStatus}
+	allow := []string{ToolAgentInspect, ToolAgentStatus}
+	if activeNewContext.Load() != nil {
+		allow = append(allow, ToolNewContext)
+	}
+	return allow
 }
 
 func sessionToolMeta(tool string) (map[string]string, bool) {
@@ -254,6 +265,13 @@ func sessionToolMeta(tool string) (map[string]string, bool) {
 			"readOnlyHint":   "true",
 			"idempotentHint": "false",
 			"consistency":    "BEST_EFFORT",
+		}, true
+	}
+	if tool == ToolNewContext && activeNewContext.Load() != nil {
+		return map[string]string{
+			"readOnlyHint":   "false",
+			"idempotentHint": "false",
+			"consistency":    "STRONG",
 		}, true
 	}
 	return nil, false

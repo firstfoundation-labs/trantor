@@ -75,7 +75,7 @@ go run ./cmd/trantor-strix key</pre>
 export OPENAI_API_KEY="&lt;TRANTOR_GATEWAY_KEY&gt;"</pre>
 <div class="links">
 <a href="/healthz">Test Liveness (/healthz - unauthenticated)</a>
-<a href="https://github.com/anthony-chaudhary/trantor">Documentation</a>
+<a href="https://github.com/firstfoundation-labs/trantor">Documentation</a>
 </div>
 </div>
 <footer>TRANTOR Autonomous Serving Engine · Constant-time bearer verification active.</footer>

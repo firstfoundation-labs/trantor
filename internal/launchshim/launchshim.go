@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"firstfoundation.si/trantor/internal/pathutil"
 )
 
 type Provider struct {
@@ -34,26 +36,24 @@ var saveMu sync.Mutex
 var saveReplace = replaceConfig
 
 func Path() (string, error) {
-	if p := strings.TrimSpace(os.Getenv("TRANTOR_LAUNCH_CONFIG")); p != "" {
+	if p := pathutil.DualEnv(os.Getenv, "TRANTOR_LAUNCH_CONFIG", "TRANTOR_LAUNCH_CONFIG"); p != "" {
 		return p, nil
 	}
-	d, err := os.UserConfigDir()
-	if err != nil {
+	if _, err := os.UserConfigDir(); err != nil {
 		return "", err
 	}
-	return filepath.Join(d, "trantor", "launch.json"), nil
+	return pathutil.DualUserConfigPath("launch.json"), nil
 }
 
 // BinDir returns the install directory for launcher shims.
 func BinDir() (string, error) {
-	if path := strings.TrimSpace(os.Getenv("TRANTOR_LAUNCH_BIN")); path != "" {
+	if path := pathutil.DualEnv(os.Getenv, "TRANTOR_LAUNCH_BIN", "TRANTOR_LAUNCH_BIN"); path != "" {
 		return path, nil
 	}
-	dir, err := os.UserConfigDir()
-	if err != nil {
+	if _, err := os.UserConfigDir(); err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "trantor", "bin"), nil
+	return pathutil.DualUserConfigPath("bin"), nil
 }
 
 func Load() (Config, error) {
@@ -226,7 +226,7 @@ func EffectiveDirect(c Config, flag bool) bool {
 	if flag || c.Disabled {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_DIRECT"))) {
+	switch strings.ToLower(pathutil.DualEnv(os.Getenv, "TRANTOR_DIRECT", "TRANTOR_DIRECT")) {
 	case "1", "true", "yes", "on":
 		return true
 	}

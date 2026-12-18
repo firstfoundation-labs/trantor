@@ -12,6 +12,7 @@ import (
 
 	"firstfoundation.si/trantor/internal/frontmatter"
 	"firstfoundation.si/trantor/internal/syspromptmmu"
+	"firstfoundation.si/trantor/pkg/harnesskit"
 )
 
 // Mode constants for declarative agent descriptors.
@@ -151,129 +152,115 @@ func (d *AgentDescriptor) AsOverlaySegment() syspromptmmu.Segment {
 	return syspromptmmu.NewOverlaySegment(d.PromptOverlayBytes())
 }
 
-// Narrow returns a copy of the descriptor with its capabilities monotonically narrowed
-// by parent capabilities and turn budget capped.
+func accessModeForMutation(allowMutation bool) harnesskit.AccessMode {
+	if allowMutation {
+		return harnesskit.AccessModeEffect
+	}
+	return harnesskit.AccessModeObserve
+}
+
+func capabilitiesToToolScope(c AgentCapabilities) harnesskit.ToolScope {
+	mut := harnesskit.MutabilityReadOnly
+	if c.AllowMutation {
+		mut = harnesskit.MutabilityMutating
+	}
+	return harnesskit.ToolScope{
+		AllowedTools: append([]string(nil), c.Tools...),
+		PathScopes:   append([]string(nil), c.Paths...),
+		ReadOnly:     !c.AllowMutation,
+		Mutability:   mut,
+	}
+}
+
+func capabilitiesFromToolScope(scope harnesskit.ToolScope) AgentCapabilities {
+	return AgentCapabilities{
+		Tools:         append([]string(nil), scope.AllowedTools...),
+		Paths:         append([]string(nil), scope.PathScopes...),
+		AllowMutation: !scope.ReadOnly && scope.Mutability != harnesskit.MutabilityReadOnly,
+	}
+}
+
+func (d *AgentDescriptor) toWorkerSpec() harnesskit.WorkerSpec {
+	return harnesskit.WorkerSpec{
+		AccessMode: accessModeForMutation(d.Capabilities.AllowMutation),
+		ToolScope:  capabilitiesToToolScope(d.Capabilities),
+		Budget: harnesskit.WorkerBudget{
+			MaxTurns: d.MaxTurns,
+		},
+	}
+}
+
 func (d *AgentDescriptor) Narrow(parent AgentCapabilities, maxTurnsBudget ...int) *AgentDescriptor {
 	cloned := *d
-	cloned.Capabilities = IntersectCapabilities(parent, d.Capabilities)
-	if len(maxTurnsBudget) > 0 && maxTurnsBudget[0] > 0 {
-		if cloned.MaxTurns <= 0 || cloned.MaxTurns > maxTurnsBudget[0] {
-			cloned.MaxTurns = maxTurnsBudget[0]
-		}
+	parentSpec := harnesskit.WorkerSpec{
+		AccessMode: accessModeForMutation(parent.AllowMutation),
+		ToolScope:  capabilitiesToToolScope(parent),
 	}
+	if len(maxTurnsBudget) > 0 && maxTurnsBudget[0] > 0 {
+		parentSpec.Budget.MaxTurns = maxTurnsBudget[0]
+	}
+	narrowed := d.toWorkerSpec().Narrow(parentSpec)
+	cloned.Capabilities = capabilitiesFromToolScope(narrowed.ToolScope)
+	if narrowed.AccessMode == harnesskit.AccessModeObserve {
+		cloned.Capabilities.AllowMutation = false
+	}
+	cloned.MaxTurns = narrowed.Budget.MaxTurns
 	return &cloned
 }
 
-// NarrowWithParent narrows this descriptor against a parent descriptor.
 func (d *AgentDescriptor) NarrowWithParent(parent *AgentDescriptor) (*AgentDescriptor, error) {
 	if parent == nil {
 		return d, nil
 	}
-	budget := parent.MaxTurns
-	return d.Narrow(parent.Capabilities, budget), nil
+	cloned := *d
+	narrowed := d.toWorkerSpec().Narrow(parent.toWorkerSpec())
+	cloned.Capabilities = capabilitiesFromToolScope(narrowed.ToolScope)
+	if narrowed.AccessMode == harnesskit.AccessModeObserve {
+		cloned.Capabilities.AllowMutation = false
+	}
+	cloned.MaxTurns = narrowed.Budget.MaxTurns
+	return &cloned, nil
 }
 
-// IntersectCapabilities monotonically narrows requested child capabilities to the authority of parent.
-// - Mutation: child can mutate only if parent allows mutation.
-// - Tools: if parent specifies tools, child tools are restricted to parent's tools.
-// - Paths: if parent specifies paths, child paths must fall within parent's scope.
 func IntersectCapabilities(parent, requested AgentCapabilities) AgentCapabilities {
-	out := AgentCapabilities{
-		AllowMutation: parent.AllowMutation && requested.AllowMutation,
-	}
-
-	if len(parent.Tools) == 0 {
-		out.Tools = append([]string(nil), requested.Tools...)
-	} else {
-		parentSet := make(map[string]bool, len(parent.Tools))
-		for _, t := range parent.Tools {
-			parentSet[t] = true
-		}
-		for _, t := range requested.Tools {
-			if parentSet[t] {
-				out.Tools = append(out.Tools, t)
-			}
-		}
-	}
-
-	if len(parent.Paths) == 0 {
-		out.Paths = append([]string(nil), requested.Paths...)
-	} else {
-		for _, cp := range requested.Paths {
-			for _, pp := range parent.Paths {
-				if pathWithin(pp, cp) {
-					out.Paths = append(out.Paths, cp)
-					break
-				}
-			}
-		}
-	}
-
-	return out
+	scope := harnesskit.IntersectToolScopes(
+		capabilitiesToToolScope(parent),
+		capabilitiesToToolScope(requested),
+	)
+	return capabilitiesFromToolScope(scope)
 }
 
-// ValidateChildCapabilities returns an error if child requests authority not granted to parent.
 func ValidateChildCapabilities(parent, child AgentCapabilities) error {
-	if !parent.AllowMutation && child.AllowMutation {
+	narrowed := IntersectCapabilities(parent, child)
+	if child.AllowMutation && !narrowed.AllowMutation {
 		return fmt.Errorf("%w: child requested allow_mutation=true but parent is false", ErrAuthorityWidened)
 	}
 
-	if len(parent.Tools) > 0 {
-		parentSet := make(map[string]bool, len(parent.Tools))
-		for _, t := range parent.Tools {
-			parentSet[t] = true
+	if len(parent.Tools) > 0 && len(child.Tools) > 0 {
+		allowed := make(map[string]struct{}, len(narrowed.Tools))
+		for _, t := range narrowed.Tools {
+			allowed[t] = struct{}{}
 		}
 		for _, t := range child.Tools {
-			if !parentSet[t] {
+			if _, ok := allowed[t]; !ok {
 				return fmt.Errorf("%w: child requested tool %q not granted to parent", ErrAuthorityWidened, t)
 			}
 		}
 	}
 
 	if len(parent.Paths) > 0 && len(child.Paths) > 0 {
+		allowed := make(map[string]struct{}, len(narrowed.Paths))
+		for _, p := range narrowed.Paths {
+			allowed[p] = struct{}{}
+		}
 		for _, cp := range child.Paths {
-			allowed := false
-			for _, pp := range parent.Paths {
-				if pathWithin(pp, cp) {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
+			if _, ok := allowed[cp]; !ok {
 				return fmt.Errorf("%w: child requested path %q outside parent scope", ErrAuthorityWidened, cp)
 			}
 		}
 	}
 
 	return nil
-}
-
-func pathWithin(root, requested string) bool {
-	root = filepath.Clean(strings.TrimSpace(root))
-	requested = filepath.Clean(strings.TrimSpace(requested))
-	if root == "." || root == "*" || root == "**" || root == requested {
-		return true
-	}
-
-	rootNorm := filepath.ToSlash(root)
-	reqNorm := filepath.ToSlash(requested)
-
-	rootTrim := strings.TrimSuffix(rootNorm, "/**")
-	rootTrim = strings.TrimSuffix(rootTrim, "/*")
-	rootTrim = strings.TrimSuffix(rootTrim, "/")
-	if rootTrim == "" || rootTrim == "." {
-		return true
-	}
-
-	if reqNorm == rootTrim || strings.HasPrefix(reqNorm, rootTrim+"/") {
-		return true
-	}
-
-	rel, err := filepath.Rel(filepath.FromSlash(rootTrim), filepath.FromSlash(reqNorm))
-	if err != nil || filepath.IsAbs(rel) {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // ParseAgentDescriptor parses an agent markdown document with YAML frontmatter.

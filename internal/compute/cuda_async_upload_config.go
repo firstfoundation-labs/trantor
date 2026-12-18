@@ -198,6 +198,51 @@ func (r *PinnedSlotRing) Stats() (pinned int64, issued, recycled uint64) {
 	return r.pinned, r.issued, r.recycled
 }
 
+func (r *PinnedSlotRing) NewIoLinkHostMemoryBatch(slot int, gen uint64, blockIDs []uint64, isWrite bool) (*IoLinkBatch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slot < 0 || slot >= len(r.slots) {
+		return nil, errors.New("cuda pinned ring: slot out of range")
+	}
+	s := &r.slots[slot]
+	if !s.acquired || s.gen != gen {
+		return nil, errors.New("cuda pinned ring: stale or unacquired slot")
+	}
+	need := len(blockIDs) * IoLinkPageBytes
+	if need > len(s.buf) {
+		return nil, errors.New("cuda pinned ring: slot buffer too small for iolink batch")
+	}
+	batch := NewIoLinkBatch(len(blockIDs), isWrite)
+	for i, bid := range blockIDs {
+		off := i * IoLinkPageBytes
+		if err := batch.Add(IoLinkRequest{
+			BlockID: bid,
+			Address: s.buf[off : off+IoLinkPageBytes],
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return batch, nil
+}
+
+func (r *PinnedSlotRing) SubmitIoLinkBatch(slot int, gen uint64, link *HostMemoryIoLink, batch *IoLinkBatch) (int, error) {
+	if err := link.SubmitBatch(batch); err != nil {
+		return -1, err
+	}
+	streamIdx, err := r.Submit(slot, gen)
+	if err != nil {
+		return -1, err
+	}
+	if err := link.FinishBatch(batch); err != nil {
+		_ = r.Complete(slot, gen)
+		return streamIdx, err
+	}
+	if err := r.Complete(slot, gen); err != nil {
+		return streamIdx, err
+	}
+	return streamIdx, nil
+}
+
 var (
 	cudaPinnedRingDefaultEnabled  atomic.Bool
 	cudaWeightArenaDefaultEnabled atomic.Bool

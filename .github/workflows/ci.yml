@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'release' }}
+
 jobs:
   build-and-test:
     name: Build, Vet, and Short Tests
@@ -16,16 +20,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check whether nightly matches release
+        id: nightly_check
+        if: github.event_name == 'push' && github.ref_name == 'nightly'
+        run: |
+          git fetch --no-tags --depth=1 origin release
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/release)" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping redundant nightly CI: HEAD matches origin/release."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-go@v5
+        if: steps.nightly_check.outputs.skip != 'true'
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Build
+        if: steps.nightly_check.outputs.skip != 'true'
         run: go build ./...
 
       - name: Vet
+        if: steps.nightly_check.outputs.skip != 'true'
         run: go vet ./...
 
       - name: Short tests
+        if: steps.nightly_check.outputs.skip != 'true'
         run: go test -short ./cmd/... ./pkg/...

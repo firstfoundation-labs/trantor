@@ -12,7 +12,13 @@ import (
 	"sync"
 )
 
-const WinnerClimbPairSchema = "trantor.sass-climb-pairs/1"
+const (
+	WinnerClimbPairSchema         = "trantor.sass-climb-pairs/1"
+	DefaultMinPriorProb           = 0.01
+	DefaultMaxShortlistCandidates = 10
+)
+
+var ErrNoViableCandidates = errors.New("climb: no candidates meet minimum prior win probability floor")
 
 type PriorCandidate struct {
 	ID          string            `json:"id,omitempty"`
@@ -24,6 +30,7 @@ type PriorCandidate struct {
 	SourcePath  string            `json:"source_path,omitempty"`
 	Disasm      string            `json:"disasm,omitempty"`
 	Cost        float64           `json:"cost,omitempty"`
+	PriorProb   *float64          `json:"prior_prob,omitempty"`
 	Hypothesis  string            `json:"hypothesis,omitempty"`
 	Config      map[string]string `json:"config,omitempty"`
 }
@@ -32,10 +39,22 @@ type PriorScore struct {
 	ExpectedGain        float64  `json:"expected_gain"`
 	Cost                float64  `json:"cost"`
 	Score               float64  `json:"score"`
+	PriorProb           float64  `json:"prior_prob,omitempty"`
+	PriorProbSet        bool     `json:"prior_prob_set,omitempty"`
 	RootCausePipe       string   `json:"root_cause_pipe,omitempty"`
 	MatchedClimbPairs   []string `json:"matched_climb_pairs,omitempty"`
 	MatchedAntiPatterns []string `json:"matched_anti_patterns,omitempty"`
 	Reason              string   `json:"reason,omitempty"`
+}
+
+func clampPriorProb(p float64) float64 {
+	if math.IsNaN(p) || p <= 0 {
+		return 0
+	}
+	if math.IsInf(p, 1) || p > 1 {
+		return 1
+	}
+	return p
 }
 
 func (s PriorScore) EffectiveScore() float64 {
@@ -45,10 +64,80 @@ func (s PriorScore) EffectiveScore() float64 {
 	if s.ExpectedGain == 0 || math.IsNaN(s.ExpectedGain) || math.IsInf(s.ExpectedGain, 0) {
 		return 0
 	}
-	if s.Cost > 0 && !math.IsNaN(s.Cost) && !math.IsInf(s.Cost, 0) {
-		return s.ExpectedGain / s.Cost
+	gain := s.ExpectedGain
+	if s.PriorProbSet || s.PriorProb > 0 {
+		p := clampPriorProb(s.PriorProb)
+		if p <= 0 {
+			gain = 0
+		} else {
+			gain = p * s.ExpectedGain
+		}
 	}
-	return s.ExpectedGain
+	if s.Cost > 0 && !math.IsNaN(s.Cost) && !math.IsInf(s.Cost, 0) {
+		return gain / s.Cost
+	}
+	return gain
+}
+
+func (s PriorScore) BelowFloor(minProb float64) bool {
+	if minProb <= 0 || math.IsNaN(minProb) {
+		return false
+	}
+	if !s.PriorProbSet && s.PriorProb <= 0 {
+		return false
+	}
+	if math.IsNaN(s.PriorProb) {
+		return true
+	}
+	return s.PriorProb < minProb
+}
+
+func effectiveMinPriorProb(minProb float64, disable bool) float64 {
+	if disable {
+		return 0
+	}
+	if minProb <= 0 || math.IsNaN(minProb) {
+		return DefaultMinPriorProb
+	}
+	return minProb
+}
+
+func effectiveMaxCandidates(maxCands int, disable bool) int {
+	if disable {
+		return 0
+	}
+	if maxCands <= 0 {
+		return DefaultMaxShortlistCandidates
+	}
+	return maxCands
+}
+
+func mergeCandidatePriorScore(ps *PriorScore, candProb *float64, candCost float64) *PriorScore {
+	if candProb == nil {
+		return ps
+	}
+	p := clampPriorProb(*candProb)
+	if ps == nil {
+		cost := candCost
+		if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+			cost = 1.0
+		}
+		return &PriorScore{
+			ExpectedGain: 1.0,
+			Cost:         cost,
+			PriorProb:    p,
+			PriorProbSet: true,
+		}
+	}
+	merged := *ps
+	merged.PriorProb = p
+	merged.PriorProbSet = true
+	if merged.ExpectedGain != 0 {
+		merged.Score = 0
+	} else if merged.Score != 0 {
+		merged.Score = p * merged.Score
+	}
+	return &merged
 }
 
 type PriorScorer interface {
@@ -188,6 +277,7 @@ func priorCandidateFromRung(rung Rung) PriorCandidate {
 		SourcePath:  rung.SourcePath,
 		Disasm:      rung.Disasm,
 		Cost:        rung.Cost,
+		PriorProb:   rung.PriorProb,
 		Config:      rung.Config,
 	}
 }
@@ -225,6 +315,7 @@ func priorCandidateFromHotReloadCandidate(cand HotReloadCandidate, fallbackName 
 		SourcePath: cand.SourcePath,
 		Disasm:     cand.Disasm,
 		Cost:       cand.Cost,
+		PriorProb:  cand.PriorProb,
 		Config:     cand.Config,
 	}
 }

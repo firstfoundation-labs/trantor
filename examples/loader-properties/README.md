@@ -142,6 +142,6 @@ vocabulary"; [`CLAIMS.md`](../../CLAIMS.md) (the load-bearing, fail-loud capabil
 `TestUnknownPostureRejected`);
 [`../self-modify-floor/`](../self-modify-floor/README.md) and
 [`../witness-gate/`](../witness-gate/README.md) (sibling floor demos).
-Issue [#201](https://github.com/anthony-chaudhary/issues/201) is the bug about one of these
+Issue [#201](https://github.com/firstfoundation-labs/trantor/issues/201) is the bug about one of these
 properties (unknown posture) failing; on v0.34.0 it is resolved — witness 2c here carries
 the fixed behavior.

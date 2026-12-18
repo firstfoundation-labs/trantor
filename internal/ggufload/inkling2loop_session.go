@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1250,4 +1252,855 @@ func (r *inkling2ResidentSession) SpecObserveCost(width int, took time.Duration)
 	if r != nil && r.specCosts != nil {
 		r.specCosts.ObserveCost(width, took)
 	}
+}
+
+// Inkling2PrefixBranchChunk describes one planned prefill chunk for a hybrid
+// SWA+short-conv Inkling2 session against concurrent queued peer prompts.
+type Inkling2PrefixBranchChunk struct {
+	Start       int
+	End         int
+	BranchSplit bool
+	SharedPeers int
+}
+
+func inkling2CommonPrefixLen(a, b []int) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// PlanInkling2PrefixBranchChunks splits prompt into bounded chunks of at most
+// chunkSize tokens while splitting early at the earliest active branch point
+// shared with queuedPeers so hybrid SWA+short-conv state does not advance past
+// concurrent branch boundaries before peers can checkpoint/fork it.
+func PlanInkling2PrefixBranchChunks(prompt []int, queuedPeers [][]int, chunkSize int) []Inkling2PrefixBranchChunk {
+	if len(prompt) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = len(prompt)
+	}
+	var chunks []Inkling2PrefixBranchChunk
+	for offset := 0; offset < len(prompt); {
+		maxEnd := offset + chunkSize
+		if maxEnd > len(prompt) {
+			maxEnd = len(prompt)
+		}
+		earliest := maxEnd
+		for _, peer := range queuedPeers {
+			if len(peer) == 0 {
+				continue
+			}
+			lcp := inkling2CommonPrefixLen(prompt, peer)
+			if lcp > offset && lcp < earliest {
+				earliest = lcp
+			}
+		}
+		end := maxEnd
+		branchSplit := false
+		if earliest < maxEnd {
+			end = earliest
+			branchSplit = true
+		} else if maxEnd < len(prompt) {
+			for _, peer := range queuedPeers {
+				if inkling2CommonPrefixLen(prompt, peer) == maxEnd {
+					branchSplit = true
+					break
+				}
+			}
+		}
+		sharedPeers := 0
+		for _, peer := range queuedPeers {
+			if inkling2CommonPrefixLen(prompt, peer) >= end {
+				sharedPeers++
+			}
+		}
+		chunks = append(chunks, Inkling2PrefixBranchChunk{
+			Start:       offset,
+			End:         end,
+			BranchSplit: branchSplit,
+			SharedPeers: sharedPeers,
+		})
+		offset = end
+	}
+	return chunks
+}
+
+// Inkling2PrefillWithBranchCheckpoints prefills prompt onto s using queue-aware
+// prefix-branching chunk splits and invokes onBranch immediately at each branch
+// boundary before hybrid SWA+short-conv state advances into divergent suffixes.
+func Inkling2PrefillWithBranchCheckpoints(
+	ctx context.Context,
+	s Inkling2LoopSession,
+	prompt []int,
+	queuedPeers [][]int,
+	chunkSize int,
+	onBranch func(pos int, sharedPeers int) error,
+) (int, error) {
+	if s == nil {
+		return 0, fmt.Errorf("inkling2_loop: nil session")
+	}
+	if len(prompt) == 0 {
+		return 0, fmt.Errorf("inkling2_loop: empty prompt")
+	}
+	chunks := PlanInkling2PrefixBranchChunks(prompt, queuedPeers, chunkSize)
+	next := 0
+	for _, ch := range chunks {
+		var err error
+		next, err = s.Prefill(ctx, prompt[ch.Start:ch.End])
+		if err != nil {
+			return 0, err
+		}
+		if ch.BranchSplit && onBranch != nil {
+			if err := onBranch(ch.End, ch.SharedPeers); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return next, nil
+}
+
+// Inkling2KVRowBytes returns the raw storage byte width for one K or V row of
+// kvDim elements under dtype, including per-row or per-block quantization scales.
+func Inkling2KVRowBytes(dtype Inkling2KVDType, kvDim int) int {
+	if kvDim <= 0 {
+		return 0
+	}
+	switch dtype {
+	case Inkling2KVF16:
+		return kvDim * 2
+	case Inkling2KVQ8_0:
+		return kvDim + ((kvDim+31)/32)*2
+	case Inkling2KVFP8:
+		return kvDim + 4
+	case Inkling2KVNVFP4:
+		return (kvDim+1)/2 + ((kvDim+15)/16)*4
+	case Inkling2KVAsym:
+		return kvDim + 4
+	default:
+		return kvDim * 4
+	}
+}
+
+// Inkling2CoWPagePoolConfig configures an O(1) Copy-on-Write KV physical page pool.
+type Inkling2CoWPagePoolConfig struct {
+	CapacityPages int
+	PageTokens    int
+	NumSlots      int
+	KVDim         int
+	DType         Inkling2KVDType
+}
+
+// Inkling2CoWPagePool manages fixed-size physical KV pages with O(1) reference
+// counting across all Inkling2 KV dtypes (F32, F16, Q8_0, FP8, NVFP4, Asym).
+type Inkling2CoWPagePool struct {
+	mu        sync.Mutex
+	cfg       Inkling2CoWPagePoolConfig
+	rowBytes  int
+	pageBytes int
+	pages     [][]byte
+	refs      []int32
+	freeList  []int32
+	allocUsed int
+
+	cowCopies atomic.Int64
+	forkCount atomic.Int64
+}
+
+// NewInkling2CoWPagePool allocates a physical KV page pool.
+func NewInkling2CoWPagePool(cfg Inkling2CoWPagePoolConfig) (*Inkling2CoWPagePool, error) {
+	if cfg.CapacityPages <= 0 {
+		return nil, fmt.Errorf("inkling2 cow pool: CapacityPages must be positive, got %d", cfg.CapacityPages)
+	}
+	if cfg.PageTokens <= 0 {
+		return nil, fmt.Errorf("inkling2 cow pool: PageTokens must be positive, got %d", cfg.PageTokens)
+	}
+	if cfg.NumSlots <= 0 {
+		return nil, fmt.Errorf("inkling2 cow pool: NumSlots must be positive, got %d", cfg.NumSlots)
+	}
+	if cfg.KVDim <= 0 {
+		return nil, fmt.Errorf("inkling2 cow pool: KVDim must be positive, got %d", cfg.KVDim)
+	}
+	rowBytes := Inkling2KVRowBytes(cfg.DType, cfg.KVDim)
+	pageBytes := cfg.NumSlots * 2 * cfg.PageTokens * rowBytes
+	pages := make([][]byte, cfg.CapacityPages)
+	freeList := make([]int32, cfg.CapacityPages)
+	for i := 0; i < cfg.CapacityPages; i++ {
+		pages[i] = make([]byte, pageBytes)
+		freeList[i] = int32(cfg.CapacityPages - 1 - i)
+	}
+	return &Inkling2CoWPagePool{
+		cfg:       cfg,
+		rowBytes:  rowBytes,
+		pageBytes: pageBytes,
+		pages:     pages,
+		refs:      make([]int32, cfg.CapacityPages),
+		freeList:  freeList,
+	}, nil
+}
+
+// ShuffleFreeList randomizes the free-page allocation order using rng so tests
+// can exercise non-sequential physical page layouts.
+func (p *Inkling2CoWPagePool) ShuffleFreeList(rng *rand.Rand) {
+	if p == nil || rng == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rng.Shuffle(len(p.freeList), func(i, j int) {
+		p.freeList[i], p.freeList[j] = p.freeList[j], p.freeList[i]
+	})
+}
+
+// PoisonFreePages writes deterministic non-zero poison bytes into every free
+// physical page to verify uncommitted tail slots are never read.
+func (p *Inkling2CoWPagePool) PoisonFreePages(seed uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for idx, pid := range p.freeList {
+		buf := p.pages[pid]
+		x := seed ^ uint64(pid+1)*0x9e3779b97f4a7c15 ^ uint64(idx+1)
+		for i := range buf {
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			b := byte(x)
+			if b == 0 {
+				b = 0xA5
+			}
+			buf[i] = b
+		}
+	}
+}
+
+func (p *Inkling2CoWPagePool) Capacity() int          { return p.cfg.CapacityPages }
+func (p *Inkling2CoWPagePool) PageTokens() int        { return p.cfg.PageTokens }
+func (p *Inkling2CoWPagePool) RowBytes() int          { return p.rowBytes }
+func (p *Inkling2CoWPagePool) DType() Inkling2KVDType { return p.cfg.DType }
+func (p *Inkling2CoWPagePool) CoWCopies() int64       { return p.cowCopies.Load() }
+func (p *Inkling2CoWPagePool) ForkCount() int64       { return p.forkCount.Load() }
+func (p *Inkling2CoWPagePool) AllocatedPages() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.allocUsed
+}
+func (p *Inkling2CoWPagePool) FreePages() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.freeList)
+}
+func (p *Inkling2CoWPagePool) RefCount(pid int32) int32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pid < 0 || int(pid) >= len(p.refs) {
+		return 0
+	}
+	return p.refs[pid]
+}
+
+func (p *Inkling2CoWPagePool) TotalRefCount() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var sum int64
+	for _, r := range p.refs {
+		sum += int64(r)
+	}
+	return sum
+}
+
+func (p *Inkling2CoWPagePool) AllocPage() (int32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.freeList)
+	if n == 0 {
+		return -1, fmt.Errorf("inkling2 cow pool: out of physical pages (cap=%d)", p.cfg.CapacityPages)
+	}
+	pid := p.freeList[n-1]
+	p.freeList = p.freeList[:n-1]
+	p.refs[pid] = 1
+	p.allocUsed++
+	return pid, nil
+}
+
+func (p *Inkling2CoWPagePool) RetainPage(pid int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pid < 0 || int(pid) >= len(p.refs) || p.refs[pid] <= 0 {
+		panic(fmt.Sprintf("inkling2 cow pool: retain unallocated page %d", pid))
+	}
+	p.refs[pid]++
+}
+
+func (p *Inkling2CoWPagePool) ReleasePage(pid int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pid < 0 || int(pid) >= len(p.refs) || p.refs[pid] <= 0 {
+		panic(fmt.Sprintf("inkling2 cow pool: release unallocated page %d", pid))
+	}
+	p.refs[pid]--
+	if p.refs[pid] == 0 {
+		p.allocUsed--
+		p.freeList = append(p.freeList, pid)
+	}
+}
+
+func (p *Inkling2CoWPagePool) slotOffset(slot int, isV bool, tokenInPage int) int {
+	plane := 0
+	if isV {
+		plane = 1
+	}
+	return ((slot*2+plane)*p.cfg.PageTokens + tokenInPage) * p.rowBytes
+}
+
+func (p *Inkling2CoWPagePool) copyFullPage(dstPID, srcPID int32) {
+	copy(p.pages[dstPID], p.pages[srcPID])
+}
+
+func (p *Inkling2CoWPagePool) copyPartialTail(dstPID, srcPID int32, committedTokens int) {
+	if committedTokens <= 0 {
+		return
+	}
+	spanBytes := committedTokens * p.rowBytes
+	dst := p.pages[dstPID]
+	src := p.pages[srcPID]
+	for slot := 0; slot < p.cfg.NumSlots; slot++ {
+		kOff := p.slotOffset(slot, false, 0)
+		copy(dst[kOff:kOff+spanBytes], src[kOff:kOff+spanBytes])
+		vOff := p.slotOffset(slot, true, 0)
+		copy(dst[vOff:vOff+spanBytes], src[vOff:vOff+spanBytes])
+	}
+}
+
+// ink2CoWPrefixNode is an immutable refcounted chain segment of full physical KV
+// pages. Forking a session increments refs on the head node in O(1) without
+// copying full-page KV buffers or walking the page table.
+type ink2CoWPrefixNode struct {
+	parent   *ink2CoWPrefixNode
+	basePage int
+	pages    []int32
+	refs     atomic.Int32
+}
+
+func (n *ink2CoWPrefixNode) retain() {
+	if n != nil {
+		n.refs.Add(1)
+	}
+}
+
+func (n *ink2CoWPrefixNode) release(pool *Inkling2CoWPagePool) {
+	for cur := n; cur != nil; {
+		if cur.refs.Add(-1) > 0 {
+			return
+		}
+		for _, pid := range cur.pages {
+			pool.ReleasePage(pid)
+		}
+		cur.pages = nil
+		next := cur.parent
+		cur.parent = nil
+		cur = next
+	}
+}
+
+// Inkling2CoWCheckpoint is an O(1) full-page CoW checkpoint handle.
+type Inkling2CoWCheckpoint struct {
+	pool            *Inkling2CoWPagePool
+	pos             int
+	prefix          *ink2CoWPrefixNode
+	sharedFullPages int
+	tailPage        int32
+	cowOverrides    map[int]int32
+	convState       []float32
+	closed          bool
+}
+
+// Pos returns the committed token position captured by this checkpoint.
+func (c *Inkling2CoWCheckpoint) Pos() int {
+	if c == nil {
+		return 0
+	}
+	return c.pos
+}
+
+// Close releases all physical page references held by this checkpoint.
+func (c *Inkling2CoWCheckpoint) Close() error {
+	if c == nil || c.closed {
+		return nil
+	}
+	c.closed = true
+	if c.tailPage >= 0 {
+		c.pool.ReleasePage(c.tailPage)
+		c.tailPage = -1
+	}
+	for k, pid := range c.cowOverrides {
+		c.pool.ReleasePage(pid)
+		delete(c.cowOverrides, k)
+	}
+	if c.prefix != nil {
+		c.prefix.release(c.pool)
+		c.prefix = nil
+	}
+	return nil
+}
+
+// Inkling2CoWSession tracks an Inkling2 session's KV pages over an
+// Inkling2CoWPagePool with O(1) full-page fork/checkpoint, rollback, and
+// write-time copy-on-write when refcount > 1.
+type Inkling2CoWSession struct {
+	pool            *Inkling2CoWPagePool
+	pos             int
+	prefix          *ink2CoWPrefixNode
+	sharedFullPages int
+	localFull       []int32
+	tailPage        int32
+	cowOverrides    map[int]int32
+	convState       []float32
+	closed          bool
+}
+
+// NewInkling2CoWSession creates a fresh CoW-backed KV session over pool.
+func NewInkling2CoWSession(pool *Inkling2CoWPagePool, convFloats int) *Inkling2CoWSession {
+	var conv []float32
+	if convFloats > 0 {
+		conv = make([]float32, convFloats)
+	}
+	return &Inkling2CoWSession{
+		pool:      pool,
+		tailPage:  -1,
+		convState: conv,
+	}
+}
+
+func (s *Inkling2CoWSession) Pos() int               { return s.pos }
+func (s *Inkling2CoWSession) DType() Inkling2KVDType { return s.pool.cfg.DType }
+
+func (s *Inkling2CoWSession) ConvState() []float32 {
+	if len(s.convState) == 0 {
+		return nil
+	}
+	cp := make([]float32, len(s.convState))
+	copy(cp, s.convState)
+	return cp
+}
+
+// freezeLocalFull promotes any exclusive local full pages into the immutable
+// refcounted prefix chain in O(1) without copying page IDs or KV buffers.
+func (s *Inkling2CoWSession) freezeLocalFull() {
+	if len(s.localFull) == 0 {
+		return
+	}
+	node := &ink2CoWPrefixNode{
+		parent:   s.prefix,
+		basePage: s.sharedFullPages,
+		pages:    s.localFull,
+	}
+	node.refs.Store(1)
+	s.prefix = node
+	s.sharedFullPages += len(s.localFull)
+	s.localFull = nil
+}
+
+func (s *Inkling2CoWSession) lookupSharedPage(pageIdx int) (int32, bool) {
+	for cur := s.prefix; cur != nil; cur = cur.parent {
+		if pageIdx >= cur.basePage {
+			off := pageIdx - cur.basePage
+			if off >= 0 && off < len(cur.pages) {
+				return cur.pages[off], true
+			}
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+func (s *Inkling2CoWSession) isSharedPageAliased(pageIdx int) bool {
+	for cur := s.prefix; cur != nil; cur = cur.parent {
+		if cur.refs.Load() > 1 {
+			return true
+		}
+		if pageIdx >= cur.basePage {
+			off := pageIdx - cur.basePage
+			if off >= 0 && off < len(cur.pages) {
+				return s.pool.RefCount(cur.pages[off]) > 1
+			}
+			break
+		}
+	}
+	return false
+}
+
+// PhysicalPageFor returns the physical page ID currently mapped to logicalPage.
+func (s *Inkling2CoWSession) PhysicalPageFor(logicalPage int) (int32, bool) {
+	if s == nil || s.closed || logicalPage < 0 {
+		return -1, false
+	}
+	fullPages := s.pos / s.pool.cfg.PageTokens
+	if logicalPage == fullPages {
+		if s.tailPage >= 0 {
+			return s.tailPage, true
+		}
+		return -1, false
+	}
+	if logicalPage > fullPages {
+		return -1, false
+	}
+	if pid, ok := s.cowOverrides[logicalPage]; ok {
+		return pid, true
+	}
+	if logicalPage >= s.sharedFullPages {
+		idx := logicalPage - s.sharedFullPages
+		if idx >= 0 && idx < len(s.localFull) {
+			return s.localFull[idx], true
+		}
+		return -1, false
+	}
+	return s.lookupSharedPage(logicalPage)
+}
+
+// AppendTokenKV appends one token's K/V raw rows across all slots and updates
+// the session's short-conv/SWA state.
+func (s *Inkling2CoWSession) AppendTokenKV(kSlots, vSlots [][]byte, conv []float32) error {
+	if s == nil || s.closed {
+		return fmt.Errorf("inkling2 cow session: closed")
+	}
+	if len(kSlots) != s.pool.cfg.NumSlots || len(vSlots) != s.pool.cfg.NumSlots {
+		return fmt.Errorf("inkling2 cow session: slot count mismatch got (%d,%d), want %d", len(kSlots), len(vSlots), s.pool.cfg.NumSlots)
+	}
+	for slot := 0; slot < s.pool.cfg.NumSlots; slot++ {
+		if len(kSlots[slot]) != s.pool.rowBytes || len(vSlots[slot]) != s.pool.rowBytes {
+			return fmt.Errorf("inkling2 cow session: slot %d row bytes mismatch got (%d,%d), want %d",
+				slot, len(kSlots[slot]), len(vSlots[slot]), s.pool.rowBytes)
+		}
+	}
+	inPage := s.pos % s.pool.cfg.PageTokens
+	if inPage == 0 {
+		pid, err := s.pool.AllocPage()
+		if err != nil {
+			return err
+		}
+		s.tailPage = pid
+	}
+	buf := s.pool.pages[s.tailPage]
+	for slot := 0; slot < s.pool.cfg.NumSlots; slot++ {
+		kOff := s.pool.slotOffset(slot, false, inPage)
+		copy(buf[kOff:kOff+s.pool.rowBytes], kSlots[slot])
+		vOff := s.pool.slotOffset(slot, true, inPage)
+		copy(buf[vOff:vOff+s.pool.rowBytes], vSlots[slot])
+	}
+	if len(conv) > 0 {
+		if len(s.convState) != len(conv) {
+			s.convState = make([]float32, len(conv))
+		}
+		copy(s.convState, conv)
+	}
+	s.pos++
+	if s.pos%s.pool.cfg.PageTokens == 0 {
+		s.localFull = append(s.localFull, s.tailPage)
+		s.tailPage = -1
+	}
+	return nil
+}
+
+// WriteTokenAt overwrites an already-committed token slot, performing write-time
+// copy-on-write if the target physical page is shared (refcount > 1).
+func (s *Inkling2CoWSession) WriteTokenAt(logicalPos, slot int, kBytes, vBytes []byte) error {
+	if s == nil || s.closed {
+		return fmt.Errorf("inkling2 cow session: closed")
+	}
+	if logicalPos < 0 || logicalPos >= s.pos {
+		return fmt.Errorf("inkling2 cow session: logicalPos %d out of range [0,%d)", logicalPos, s.pos)
+	}
+	if slot < 0 || slot >= s.pool.cfg.NumSlots {
+		return fmt.Errorf("inkling2 cow session: slot %d out of range [0,%d)", slot, s.pool.cfg.NumSlots)
+	}
+	if len(kBytes) != s.pool.rowBytes || len(vBytes) != s.pool.rowBytes {
+		return fmt.Errorf("inkling2 cow session: row bytes mismatch got (%d,%d), want %d", len(kBytes), len(vBytes), s.pool.rowBytes)
+	}
+
+	pageIdx := logicalPos / s.pool.cfg.PageTokens
+	inPage := logicalPos % s.pool.cfg.PageTokens
+	fullPages := s.pos / s.pool.cfg.PageTokens
+
+	var pid int32
+	if pageIdx == fullPages {
+		pid = s.tailPage
+	} else if ovPID, ok := s.cowOverrides[pageIdx]; ok {
+		if s.pool.RefCount(ovPID) > 1 {
+			newPID, err := s.pool.AllocPage()
+			if err != nil {
+				return err
+			}
+			s.pool.copyFullPage(newPID, ovPID)
+			s.pool.cowCopies.Add(1)
+			s.pool.ReleasePage(ovPID)
+			s.cowOverrides[pageIdx] = newPID
+			pid = newPID
+		} else {
+			pid = ovPID
+		}
+	} else if pageIdx >= s.sharedFullPages {
+		pid = s.localFull[pageIdx-s.sharedFullPages]
+	} else {
+		srcPID, ok := s.lookupSharedPage(pageIdx)
+		if !ok {
+			return fmt.Errorf("inkling2 cow session: missing shared page %d", pageIdx)
+		}
+		if s.isSharedPageAliased(pageIdx) {
+			newPID, err := s.pool.AllocPage()
+			if err != nil {
+				return err
+			}
+			s.pool.copyFullPage(newPID, srcPID)
+			s.pool.cowCopies.Add(1)
+			if s.cowOverrides == nil {
+				s.cowOverrides = make(map[int]int32)
+			}
+			s.cowOverrides[pageIdx] = newPID
+			pid = newPID
+		} else {
+			pid = srcPID
+		}
+	}
+
+	buf := s.pool.pages[pid]
+	kOff := s.pool.slotOffset(slot, false, inPage)
+	copy(buf[kOff:kOff+s.pool.rowBytes], kBytes)
+	vOff := s.pool.slotOffset(slot, true, inPage)
+	copy(buf[vOff:vOff+s.pool.rowBytes], vBytes)
+	return nil
+}
+
+// ReadTokenKV reads the committed K and V raw bytes for logicalPos and slot.
+func (s *Inkling2CoWSession) ReadTokenKV(logicalPos, slot int) (kBytes, vBytes []byte, err error) {
+	if s == nil || s.closed {
+		return nil, nil, fmt.Errorf("inkling2 cow session: closed")
+	}
+	if logicalPos < 0 || logicalPos >= s.pos {
+		return nil, nil, fmt.Errorf("inkling2 cow session: logicalPos %d out of range [0,%d)", logicalPos, s.pos)
+	}
+	if slot < 0 || slot >= s.pool.cfg.NumSlots {
+		return nil, nil, fmt.Errorf("inkling2 cow session: slot %d out of range [0,%d)", slot, s.pool.cfg.NumSlots)
+	}
+	pageIdx := logicalPos / s.pool.cfg.PageTokens
+	inPage := logicalPos % s.pool.cfg.PageTokens
+	pid, ok := s.PhysicalPageFor(pageIdx)
+	if !ok {
+		return nil, nil, fmt.Errorf("inkling2 cow session: unmapped page %d", pageIdx)
+	}
+	buf := s.pool.pages[pid]
+	kOff := s.pool.slotOffset(slot, false, inPage)
+	vOff := s.pool.slotOffset(slot, true, inPage)
+	kOut := make([]byte, s.pool.rowBytes)
+	vOut := make([]byte, s.pool.rowBytes)
+	copy(kOut, buf[kOff:kOff+s.pool.rowBytes])
+	copy(vOut, buf[vOff:vOff+s.pool.rowBytes])
+	return kOut, vOut, nil
+}
+
+// PoisonUncommittedTail deliberately corrupts every byte of the uncommitted tail
+// slots [pos%PageTokens, PageTokens) in the active tail page.
+func (s *Inkling2CoWSession) PoisonUncommittedTail(seed uint64) {
+	if s == nil || s.closed || s.tailPage < 0 {
+		return
+	}
+	committed := s.pos % s.pool.cfg.PageTokens
+	if committed == 0 {
+		return
+	}
+	buf := s.pool.pages[s.tailPage]
+	x := seed ^ uint64(s.tailPage+1)*0x9e3779b97f4a7c15
+	for slot := 0; slot < s.pool.cfg.NumSlots; slot++ {
+		for _, isV := range []bool{false, true} {
+			start := s.pool.slotOffset(slot, isV, committed)
+			end := s.pool.slotOffset(slot, isV, s.pool.cfg.PageTokens)
+			for i := start; i < end; i++ {
+				x ^= x << 13
+				x ^= x >> 7
+				x ^= x << 17
+				b := byte(x)
+				if b == 0 {
+					b = 0x5A
+				}
+				buf[i] = b
+			}
+		}
+	}
+}
+
+// Fork creates an independent child session sharing all full pages in O(1) via
+// refcounting, copying only the committed tokens of an active partial tail page.
+func (s *Inkling2CoWSession) Fork() (*Inkling2CoWSession, error) {
+	if s == nil || s.closed {
+		return nil, fmt.Errorf("inkling2 cow session: closed")
+	}
+	s.freezeLocalFull()
+	childTail := int32(-1)
+	tailTokens := s.pos % s.pool.cfg.PageTokens
+	if tailTokens > 0 && s.tailPage >= 0 {
+		pid, err := s.pool.AllocPage()
+		if err != nil {
+			return nil, err
+		}
+		s.pool.copyPartialTail(pid, s.tailPage, tailTokens)
+		childTail = pid
+	}
+	s.prefix.retain()
+	var childOverrides map[int]int32
+	if len(s.cowOverrides) > 0 {
+		childOverrides = make(map[int]int32, len(s.cowOverrides))
+		for k, pid := range s.cowOverrides {
+			s.pool.RetainPage(pid)
+			childOverrides[k] = pid
+		}
+	}
+	var childConv []float32
+	if len(s.convState) > 0 {
+		childConv = make([]float32, len(s.convState))
+		copy(childConv, s.convState)
+	}
+	s.pool.forkCount.Add(1)
+	return &Inkling2CoWSession{
+		pool:            s.pool,
+		pos:             s.pos,
+		prefix:          s.prefix,
+		sharedFullPages: s.sharedFullPages,
+		tailPage:        childTail,
+		cowOverrides:    childOverrides,
+		convState:       childConv,
+	}, nil
+}
+
+// Checkpoint captures an O(1) full-page CoW checkpoint at the current position.
+func (s *Inkling2CoWSession) Checkpoint() (*Inkling2CoWCheckpoint, error) {
+	if s == nil || s.closed {
+		return nil, fmt.Errorf("inkling2 cow session: closed")
+	}
+	s.freezeLocalFull()
+	ckTail := int32(-1)
+	tailTokens := s.pos % s.pool.cfg.PageTokens
+	if tailTokens > 0 && s.tailPage >= 0 {
+		pid, err := s.pool.AllocPage()
+		if err != nil {
+			return nil, err
+		}
+		s.pool.copyPartialTail(pid, s.tailPage, tailTokens)
+		ckTail = pid
+	}
+	s.prefix.retain()
+	var ckOverrides map[int]int32
+	if len(s.cowOverrides) > 0 {
+		ckOverrides = make(map[int]int32, len(s.cowOverrides))
+		for k, pid := range s.cowOverrides {
+			s.pool.RetainPage(pid)
+			ckOverrides[k] = pid
+		}
+	}
+	var ckConv []float32
+	if len(s.convState) > 0 {
+		ckConv = make([]float32, len(s.convState))
+		copy(ckConv, s.convState)
+	}
+	return &Inkling2CoWCheckpoint{
+		pool:            s.pool,
+		pos:             s.pos,
+		prefix:          s.prefix,
+		sharedFullPages: s.sharedFullPages,
+		tailPage:        ckTail,
+		cowOverrides:    ckOverrides,
+		convState:       ckConv,
+	}, nil
+}
+
+// Rollback discards all state written after ck and restores the session to ck's
+// exact committed state without leaking physical pages.
+func (s *Inkling2CoWSession) Rollback(ck *Inkling2CoWCheckpoint) error {
+	if s == nil || s.closed {
+		return fmt.Errorf("inkling2 cow session: closed")
+	}
+	if ck == nil || ck.closed || ck.pool != s.pool {
+		return ErrInkling2NoCheckpoint
+	}
+	newTail := int32(-1)
+	tailTokens := ck.pos % s.pool.cfg.PageTokens
+	if tailTokens > 0 && ck.tailPage >= 0 {
+		pid, err := s.pool.AllocPage()
+		if err != nil {
+			return err
+		}
+		s.pool.copyPartialTail(pid, ck.tailPage, tailTokens)
+		newTail = pid
+	}
+	// Release current session's pages after allocating replacement tail so rollback
+	// fails cleanly on OOM without corrupting current state.
+	if s.tailPage >= 0 {
+		s.pool.ReleasePage(s.tailPage)
+		s.tailPage = -1
+	}
+	for _, pid := range s.localFull {
+		s.pool.ReleasePage(pid)
+	}
+	s.localFull = nil
+	for k, pid := range s.cowOverrides {
+		s.pool.ReleasePage(pid)
+		delete(s.cowOverrides, k)
+	}
+	if s.prefix != nil {
+		s.prefix.release(s.pool)
+		s.prefix = nil
+	}
+
+	ck.prefix.retain()
+	s.prefix = ck.prefix
+	s.sharedFullPages = ck.sharedFullPages
+	s.tailPage = newTail
+	s.pos = ck.pos
+	if len(ck.cowOverrides) > 0 {
+		s.cowOverrides = make(map[int]int32, len(ck.cowOverrides))
+		for k, pid := range ck.cowOverrides {
+			s.pool.RetainPage(pid)
+			s.cowOverrides[k] = pid
+		}
+	} else {
+		s.cowOverrides = nil
+	}
+	if len(ck.convState) > 0 {
+		if len(s.convState) != len(ck.convState) {
+			s.convState = make([]float32, len(ck.convState))
+		}
+		copy(s.convState, ck.convState)
+	} else {
+		s.convState = nil
+	}
+	return nil
+}
+
+// Close releases all physical page references held by s.
+func (s *Inkling2CoWSession) Close() error {
+	if s == nil || s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.tailPage >= 0 {
+		s.pool.ReleasePage(s.tailPage)
+		s.tailPage = -1
+	}
+	for _, pid := range s.localFull {
+		s.pool.ReleasePage(pid)
+	}
+	s.localFull = nil
+	for k, pid := range s.cowOverrides {
+		s.pool.ReleasePage(pid)
+		delete(s.cowOverrides, k)
+	}
+	if s.prefix != nil {
+		s.prefix.release(s.pool)
+		s.prefix = nil
+	}
+	return nil
 }

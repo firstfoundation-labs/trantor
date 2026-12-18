@@ -1,7 +1,7 @@
 {
   "schema": "trantor.engine.lock/v1",
   "generator": "trantor engine init/v1",
-  "trantor_module": "github.com/anthony-chaudhary/trantor",
+  "trantor_module": "firstfoundation.si/trantor",
   "trantor_version": "v0.43.1-0.20260814184635-613a82b762e2",
   "contract_version": "v1alpha1",
   "spec_digest": "sha256:pending",

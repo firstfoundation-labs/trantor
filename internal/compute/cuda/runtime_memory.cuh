@@ -1,4 +1,6 @@
 #include "alloc_status.h"
+#include <stdlib.h>
+#include <string.h>
 // Idle device pool cap state; see fcuda_pool_evict_to_cap.
 static size_t g_pool_bytes = 0, g_pool_peak_bytes = 0;
 static size_t g_pool_cap_bytes = (size_t)512 << 20;
@@ -6,10 +8,45 @@ static unsigned long long g_pool_clock = 0, g_pool_hits = 0, g_pool_misses = 0, 
 static std::unordered_map<size_t, unsigned long long> g_pool_touch; // bucket -> last push/pop tick
 static bool g_pool_graph_deep = false;
 static size_t fcuda_pool_default_cap(size_t total_mem);
+
+static inline bool fcuda_env_truthy(const char *name) {
+  const char *v = getenv(name);
+  if (!v || !v[0]) return false;
+  return strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0 || strcmp(v, "yes") == 0;
+}
+
+static inline void fcuda_apply_default_stack_limit(void) {
+  if (fcuda_env_truthy("TRANTOR_CUDA_KEEP_DEFAULT_STACK") || fcuda_env_truthy("TRANTOR_CUDA_KEEP_DEFAULT_STACK")) {
+    return;
+  }
+  size_t target = 0;
+  const char *override_s = getenv("TRANTOR_CUDA_STACK_SIZE_BYTES");
+  if (override_s && override_s[0]) {
+    char *end = nullptr;
+    unsigned long long parsed = strtoull(override_s, &end, 10);
+    if (end && end != override_s && *end == '\0') {
+      target = (size_t)parsed;
+    }
+  }
+  if (cudaDeviceSetLimit(cudaLimitStackSize, target) != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+}
+
+static inline int fcuda_get_stack_limit_bytes(size_t *out) {
+  if (!out) return (int)cudaErrorInvalidValue;
+  size_t val = 0;
+  cudaError_t err = cudaDeviceGetLimit(&val, cudaLimitStackSize);
+  if (err != cudaSuccess) return (int)err;
+  *out = val;
+  return 0;
+}
+
 extern "C" int fcuda_init(char *name, int namelen, int *sm, size_t *total_mem) {
   int n = 0;
   if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 1;
   if (cudaSetDevice(0) != cudaSuccess) return 2;
+  fcuda_apply_default_stack_limit();
   cudaDeviceProp p;
   if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) return 3;
   if (name && namelen > 0) { strncpy(name, p.name, namelen - 1); name[namelen - 1] = 0; }

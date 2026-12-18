@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.2.0-rc.1] - 2026-12-17
+
+### Added
+- Zero-`nvcc` SM120 `HotReloadTIRBundle` pure-Go `.cubin` hot-reload with automatic Blackwell `.nv.shared` alignment (`rmsnorm`, `q8_0_gemv`, `q4k_gemv`, `microir-bundle/v1`) and fail-closed batched CUDA graph capture/replay (`TRANTOR_QWEN4_BATCH_GRAPH=1`).
+- Measured Blackwell Qwen4 serving improvements: `4.9x` prefill speedup, `5.0x` long-context decode speedup, `2.05x` batched decode speedup, `16 GiB` VRAM fit at `b=16` and `54.2k` context, and `0-DIFF` greedy speculative decode parity.
+
 ## [v0.1.6] - 2026-12-14
 
 ### Added
-- `trantor-engine dev`, `reload`, `rollback`, `watch`, and live `components --url` CLI verbs plus full `/v1/engine/*` control-plane mounting on `trantor-engine serve` and automatic module-version pinning via build info.
+- `trantor-engine` live-dev surface: `serve` mounting `/v1/engine/*` (schema with `agent_quickstart`, 9 typed MCP tools, SSE telemetry), `dev` live-watch loop, `reload`, `rollback`, `watch`, live `components --url`, and interactive `guide`, plus automatic module-version pinning via build info.
+- Curated `docs/hot-reload/` guide suite (`getting-started.md`, `mental-models.md`, `vs-forking.md`, `agent-quickstart.md`, `deploy-upgrades.md`, `human-scale-and-social.md`) linked from the `README.md` front door.
 
 ### Changed
 - Restructured public `README.md` to lead with the closed-ratchet loop, capabilities, and matched RTX 5080 silicon receipts before CLI commands, and aligned `trantor-engine` commands with the real live-dev watcher and `engine.lock.json` upgrade/rollback lifecycle.

@@ -208,14 +208,14 @@ func ActiveGraph() Graph {
 		Engine:          "llama.cpp b9828",
 		Comparability:   ComparabilityApproximate,
 		ObservedOn:      "2026-08-23",
-		Provenance:      "https://github.com/anthony-chaudhary/trantor/issues/8697",
+		Provenance:      "https://github.com/firstfoundation-labs/trantor/issues/8697",
 		Note:            "same machine, artifact, and P32/T64 target; comparison remains approximate until a joint matched receipt captures both engines",
 	}
 	rungs := []Rung{
 		{
 			ID: "resident-q4k-baseline", Name: "Resident Q4_K native baseline", DependencyIDs: []string{}, Enabled: true, Status: StatusPresent,
 			Expected:  ExpectedRange{FloorTokensPerSecond: 2.3, RoofTokensPerSecond: 3.3, Classification: ClassHypothesis, Provenance: "retest planning band from docs/benchmarks/QWEN38-27B-LATEST.md and issue #8697; endpoints remain evidence only in their original envelopes"},
-			Witnessed: &Throughput{TokensPerSecond: 3.3, Classification: ClassWitnessed, Engine: "trantor-native", Comparability: ComparabilityApproximate, ObservedOn: "2026-08-23", Provenance: "https://github.com/anthony-chaudhary/trantor/issues/8697", Note: "64 decoded tokens after 31 prompt tokens; target graph is P32/T64, so this is not an exact matched-envelope point"},
+			Witnessed: &Throughput{TokensPerSecond: 3.3, Classification: ClassWitnessed, Engine: "trantor-native", Comparability: ComparabilityApproximate, ObservedOn: "2026-08-23", Provenance: "https://github.com/firstfoundation-labs/trantor/issues/8697", Note: "64 decoded tokens after 31 prompt tokens; target graph is P32/T64, so this is not an exact matched-envelope point"},
 			Gap:       "No joint P32/T64 receipt; repeated synchronous Q4_K projection submissions leave native at about 47% of the diagnostic comparison.", NextIssue: issue(8324),
 		},
 		{
@@ -238,7 +238,7 @@ func ActiveGraph() Graph {
 	cudaApply := Applicability{EnvelopeID: cuda.ID, Platform: "linux/amd64+nvidia-a100", Backend: "cuda"}
 	rtx5090Apply := Applicability{EnvelopeID: rtx5090.ID, Platform: "linux/amd64+nvidia-rtx5090", Backend: "cuda"}
 	levers := []Lever{
-		lever("metal.resident-q4k-weights", "Resident Q4_K weights", metalApply, true, StatusPresent, nil, nil, "Retain the resident-weight baseline while isolating later submissions.", "docs/benchmarks/QWEN38-27B-LATEST.md and issue #8697", &WitnessedEffect{Summary: "3.3 tok/s trantor-native after 31 prompt tokens and 64 decode tokens; approximate to this P32 envelope", Classification: ClassWitnessed, Provenance: "https://github.com/anthony-chaudhary/trantor/issues/8697", Receipt: "issue #8697 evidence captured 2026-08-23"}, 8324, "Capture an exact P32/T64 three-repetition trantor-native baseline receipt with artifact hash and execution identity."),
+		lever("metal.resident-q4k-weights", "Resident Q4_K weights", metalApply, true, StatusPresent, nil, nil, "Retain the resident-weight baseline while isolating later submissions.", "docs/benchmarks/QWEN38-27B-LATEST.md and issue #8697", &WitnessedEffect{Summary: "3.3 tok/s trantor-native after 31 prompt tokens and 64 decode tokens; approximate to this P32 envelope", Classification: ClassWitnessed, Provenance: "https://github.com/firstfoundation-labs/trantor/issues/8697", Receipt: "issue #8697 evidence captured 2026-08-23"}, 8324, "Capture an exact P32/T64 three-repetition trantor-native baseline receipt with artifact hash and execution identity."),
 		lever("metal.command-buffer-amortization", "Command-buffer and synchronization amortization", metalApply, false, StatusPartial, []string{"metal.resident-q4k-weights"}, nil, "Reduce repeated synchronous Q4_K projection submission overhead; no throughput gain is assumed.", "issues #8324 and #8697 profile diagnosis", nil, 8324, "Run one-lever OFF/ON P32/T64 A/B on the pinned M3 Pro envelope; receipt must include commands, revisions, artifact hash, per-repetition latency/tok/s, quality, trantor-native identity, and before/after profile."),
 		lever("metal.fused-hybrid-graph-coverage", "Fused hybrid token graph coverage", metalApply, false, StatusPartial, []string{"metal.command-buffer-amortization"}, nil, "Keep activations and recurrent/KV state device-visible across a coarser token graph; no throughput gain is assumed.", "issue #8324", nil, 8324, "Run command-buffer-amortization ON with only fused graph coverage toggled OFF/ON; attach the exact matched P32/T64 end-to-end receipt and profile showing graph coverage."),
 		lever("metal.paged-kv", "Paged KV allocation", metalApply, false, StatusAbsent, []string{"metal.resident-q4k-weights"}, nil, "Bound KV allocation and expose occupancy for serving; this is a serving hypothesis, not raw decode throughput evidence.", "issue #8395", nil, 8395, "Run the #8395 isolated paged-KV arm on identical prompts and arrival trace; receipt must report quality, TTFT p50/p95, ITL p50/p95, aggregate tok/s, peak memory, prefix-hit rate, and fallback count."),
@@ -263,7 +263,7 @@ func lever(id, name string, applicability Applicability, enabled bool, status St
 }
 
 func issue(number int) IssueRef {
-	return IssueRef{Number: number, URL: fmt.Sprintf("https://github.com/anthony-chaudhary/trantor/issues/%d", number)}
+	return IssueRef{Number: number, URL: fmt.Sprintf("https://github.com/firstfoundation-labs/trantor/issues/%d", number)}
 }
 
 // NextLever returns the first graph-order, dependency-ready lever without a

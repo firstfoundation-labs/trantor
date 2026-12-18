@@ -3,7 +3,7 @@
 //
 // Ported and adapted from Nathanw1014/strix-halo-llamacpp@45bec945 under the MIT License:
 // Copyright (c) 2025 Nathanw1014 / The GGML / LLaMA.cpp Contributors
-// Copyright (c) 2026 anthony-chaudhary/trantor contributors
+// Copyright (c) 2026 firstfoundation-labs/trantor contributors
 //
 // Micro-architectural rationale for AMD RDNA 3.5 (gfx1151 / Strix Halo):
 // On AMD Strix Halo unified memory (256-bit LPDDR5X across 16 pseudo-channels), quantized KV caches

@@ -69,9 +69,20 @@ type responsesInputItem struct {
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	Input     string `json:"input,omitempty"`
 	ID        string `json:"id,omitempty"`
 	// function_call_output field:
 	Output json.RawMessage `json:"output,omitempty"`
+	raw    json.RawMessage
+}
+
+func (it *responsesInputItem) UnmarshalJSON(data []byte) error {
+	type wireItem responsesInputItem
+	if err := json.Unmarshal(data, (*wireItem)(it)); err != nil {
+		return err
+	}
+	it.raw = append(it.raw[:0], data...)
+	return nil
 }
 
 type responsesResponse struct {
@@ -106,6 +117,7 @@ type responsesOutputItem struct {
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	Input     string `json:"input,omitempty"`
 }
 
 type responsesContentPart struct {
@@ -188,6 +200,11 @@ func (s *Server) prepareResponsesTurn(w http.ResponseWriter, r *http.Request, re
 	tools := responsesToolsToToolDefs(req.Tools)
 
 	reqModel := strings.TrimSpace(req.Model)
+	if physical, alias, matched := s.ResolveModelAlias(reqModel); matched {
+		reqModel = physical
+		req.Model = physical
+		w.Header().Set(HeaderModelAlias, alias+" -> "+physical)
+	}
 	r, ok = s.prepareChatRoute(w, r, reqModel)
 	if !ok || s.refuseNativeModelMismatch(w, r, reqModel, "") || s.refuseForcedHostedTool(w, r, req.ToolChoice) || !releaseEPFanout(r) {
 		return r, nil, false
@@ -524,16 +541,24 @@ func newResponsesID() string {
 func responsesAssistantMessage(resp responsesResponse) agent.Message {
 	out := agent.Message{Role: agent.RoleAssistant, Content: resp.OutputText}
 	for _, item := range resp.Output {
-		if item.Type != "function_call" {
-			continue
+		switch item.Type {
+		case "function_call":
+			out.ToolCalls = append(out.ToolCalls, agent.ToolCall{
+				ID:   item.CallID,
+				Type: "function",
+				Function: agent.Func{
+					Name: item.Name, Namespace: item.Namespace, Arguments: item.Arguments,
+				},
+			})
+		case "custom_tool_call":
+			out.ToolCalls = append(out.ToolCalls, agent.ToolCall{
+				ID:   item.CallID,
+				Type: "custom",
+				Function: agent.Func{
+					Name: item.Name, Namespace: item.Namespace, Arguments: item.Input,
+				},
+			})
 		}
-		out.ToolCalls = append(out.ToolCalls, agent.ToolCall{
-			ID:   item.CallID,
-			Type: "function",
-			Function: agent.Func{
-				Name: item.Name, Namespace: item.Namespace, Arguments: item.Arguments,
-			},
-		})
 	}
 	return out
 }
@@ -644,6 +669,19 @@ func decodeResponsesInput(raw json.RawMessage, instructions string) ([]agent.Mes
 						Function: agent.Func{Name: it.Name, Namespace: it.Namespace, Arguments: it.Arguments},
 					}},
 				})
+			case "custom_tool_call":
+				id := it.CallID
+				if id == "" {
+					id = it.ID
+				}
+				msgs = append(msgs, agent.Message{
+					Role: agent.RoleAssistant,
+					ToolCalls: []agent.ToolCall{{
+						ID:       id,
+						Type:     "custom",
+						Function: agent.Func{Name: it.Name, Namespace: it.Namespace, Arguments: it.Input},
+					}},
+				})
 			case "function_call_output":
 				output, err := decodeResponsesFunctionCallOutput(it.Output)
 				if err != nil {
@@ -653,6 +691,22 @@ func decodeResponsesInput(raw json.RawMessage, instructions string) ([]agent.Mes
 					Role:       agent.RoleTool,
 					ToolCallID: it.CallID,
 					Content:    output,
+				})
+			case "custom_tool_call_output":
+				output, err := decodeResponsesFunctionCallOutput(it.Output)
+				if err != nil {
+					return nil, err
+				}
+				msgs = append(msgs, agent.Message{
+					Role:                  agent.RoleTool,
+					ToolCallID:            it.CallID,
+					Content:               output,
+					ResponsesCustomOutput: true,
+				})
+			case "additional_tools":
+				msgs = append(msgs, agent.Message{
+					Role:              responsesRole(it.Role),
+					ResponsesRawInput: append(json.RawMessage(nil), it.raw...),
 				})
 			default:
 			}
@@ -935,6 +989,18 @@ func responsesOutputFromAssistant(asst agent.Message) []responsesOutputItem {
 		})
 	}
 	for _, tc := range asst.ToolCalls {
+		if tc.Type == "custom" {
+			out = append(out, responsesOutputItem{
+				Type:      "custom_tool_call",
+				ID:        tc.ID,
+				CallID:    tc.ID,
+				Name:      tc.Function.Name,
+				Namespace: tc.Function.Namespace,
+				Input:     tc.Function.Arguments,
+				Status:    "completed",
+			})
+			continue
+		}
 		args := tc.Function.Arguments
 		if args == "" {
 			args = "{}"

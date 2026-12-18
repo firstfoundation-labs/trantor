@@ -603,7 +603,7 @@ func inkling2ResidentCtxAutoSet(lookup func(string) (string, bool)) bool {
 	return !ok || strings.TrimSpace(v) == ""
 }
 
-// inkling2LocalSWAKVDTypeFrom parses TRANTOR_INKLING2_LOCAL_SWA_KV (f32|f16|fp8).
+// inkling2LocalSWAKVDTypeFrom parses TRANTOR_INKLING2_LOCAL_SWA_KV (f32|f16|fp8|int8).
 func inkling2LocalSWAKVDTypeFrom(lookup func(string) (string, bool)) (Inkling2KVDType, error) {
 	if lookup == nil {
 		return Inkling2KVF32, nil
@@ -619,8 +619,10 @@ func inkling2LocalSWAKVDTypeFrom(lookup func(string) (string, bool)) (Inkling2KV
 		return Inkling2KVF16, nil
 	case "fp8", "e4m3", "e4m3fn":
 		return Inkling2KVFP8, nil
+	case "int8", "i8", "q8_0", "q8":
+		return Inkling2KVQ8_0, nil
 	default:
-		return Inkling2KVF32, fmt.Errorf("inkling2 resident: TRANTOR_INKLING2_LOCAL_SWA_KV=%q is not f32, f16, or fp8", v)
+		return Inkling2KVF32, fmt.Errorf("inkling2 resident: TRANTOR_INKLING2_LOCAL_SWA_KV=%q is not f32, f16, fp8, or int8", v)
 	}
 }
 
@@ -631,6 +633,14 @@ func inkling2LocalSWAKVDType(be compute.Backend, lookup func(string) (string, bo
 		return req, err
 	}
 	switch req {
+	case Inkling2KVQ8_0:
+		if inkling2BackendFP8KVErr(be) == nil {
+			return Inkling2KVFP8, nil
+		}
+		if inkling2BackendHalfKVErr(be) == nil {
+			return Inkling2KVF16, nil
+		}
+		return Inkling2KVF32, nil
 	case Inkling2KVFP8:
 		if inkling2BackendFP8KVErr(be) == nil {
 			return Inkling2KVFP8, nil
@@ -679,6 +689,8 @@ func inkling2GraphEligible(be compute.Backend, hostRouting bool, dtype Inkling2K
 func inkling2LocalKVSlotBytes(hp model.Inkling2LoopHParams, cap int, localDtype Inkling2KVDType) int64 {
 	kvDim := int64(hp.KVHeads * hp.HeadDim)
 	switch localDtype {
+	case Inkling2KVQ8_0:
+		return 2 * int64(cap) * int64(hp.KVHeads) * int64(Inkling2SWAINT8BytesForDim(hp.HeadDim))
 	case Inkling2KVFP8:
 		codeBytes := int64(compute.Ink2FP8KVCodeFloats(cap, hp.KVHeads, hp.HeadDim)) * 4
 		scaleBytes := int64(compute.Ink2FP8KVScaleFloats(cap, hp.KVHeads)) * 4
@@ -691,11 +703,13 @@ func inkling2LocalKVSlotBytes(hp model.Inkling2LoopHParams, cap int, localDtype 
 }
 
 // inkling2GlobalKVSlotBytes is the device bytes of one global slot's K and V caches
-// (plus per-(token, kvHead) f32 scales for FP8, or per-16-element E4M3FN scales for
-// NVFP4) at cap positions.
+// (plus per-(token, kvHead) f32 scales for FP8, per-16-element E4M3FN scales for
+// NVFP4, or 96B codes + 2B FP16 scale per 128d for Q6_0) at cap positions.
 func inkling2GlobalKVSlotBytes(hp model.Inkling2LoopHParams, cap int, dtype Inkling2KVDType) int64 {
 	kvDim := int64(hp.KVHeads * hp.HeadDim)
 	switch dtype {
+	case Inkling2KVQ6_0:
+		return 2 * int64(cap) * int64(hp.KVHeads) * int64(Inkling2KV6BitBytesForDim(hp.HeadDim))
 	case Inkling2KVAsym:
 		kCodeBytes := int64(compute.Ink2FP8KVCodeFloats(cap, hp.KVHeads, hp.HeadDim)) * 4
 		vCodeBytes := int64(compute.Ink2NVFP4KVCodeFloats(cap, hp.KVHeads, hp.HeadDim)) * 4

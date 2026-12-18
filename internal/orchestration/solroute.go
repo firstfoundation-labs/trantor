@@ -112,6 +112,13 @@ func SelectSOLRoute(task string, profile Profile, workClass WorkClass, model str
 		route.Decision = "orchestration is disabled, so retain the provider default-sized route"
 		return route
 	}
+	if profile == ProfilePersistent {
+		route.Mode = SOLMax
+		route.ReasoningEffort = "persistent"
+		route.MultiAgent = false
+		route.Decision = "depth-first single-lane persistent solve with durable deadline, external witness gate, and critique loop (contrast breadth-first ultracode)"
+		return route
+	}
 	if containsAny(lower, consultSignals...) {
 		route.Mode = SOLPro
 		route.ReasoningEffort = "xhigh"

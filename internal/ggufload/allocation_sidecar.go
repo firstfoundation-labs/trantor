@@ -29,6 +29,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"firstfoundation.si/trantor/internal/model"
 )
 
 // Sentinel errors for sidecar parsing and validation. Callers match these with
@@ -64,6 +66,12 @@ var (
 	// ErrAllocationUnsupportedType: an inventory tensor has no block geometry
 	// (unknown future tag), so bits-per-weight cannot be accounted.
 	ErrAllocationUnsupportedType = errors.New("gguf: tensor type has no block geometry for bits-per-weight accounting")
+	// ErrAllocationFloorViolation: one or more tensors in the allocation violate
+	// the model's per-tensor quantization sensitivity floors.
+	ErrAllocationFloorViolation = errors.New("gguf: rco allocation violates model quantization sensitivity floor")
+	// ErrAllocationLineageMismatch: the allocation was searched on a different
+	// model lineage (e.g. reused base-model RCO allocation on a modded derivative).
+	ErrAllocationLineageMismatch = errors.New("gguf: rco allocation lineage disagrees with target model weights")
 )
 
 // AllocationErrorToken maps a sidecar error to its stable uppercase token for
@@ -91,6 +99,10 @@ func AllocationErrorToken(err error) string {
 		return "ALLOCATION_BPW_DRIFT"
 	case errors.Is(err, ErrAllocationUnsupportedType):
 		return "ALLOCATION_UNSUPPORTED_TYPE"
+	case errors.Is(err, ErrAllocationFloorViolation):
+		return "ALLOCATION_FLOOR_VIOLATION"
+	case errors.Is(err, ErrAllocationLineageMismatch):
+		return "ALLOCATION_LINEAGE_MISMATCH"
 	default:
 		return "UNKNOWN"
 	}
@@ -108,18 +120,23 @@ type AllocationTensor struct {
 // (NOT recomputed from Tensors — a truncated excerpt legitimately disagrees,
 // and ValidateAllocation is the seam that compares against an inventory).
 type AllocationSidecar struct {
-	Title           string
-	Repository      string
-	GGUFShard       string
-	Sources         []string
-	TargetBPW       float64
-	TargetScope     string // raw label before the colon, e.g. "whole-file bpw"
-	MeasuredBPW     *float64
-	GGUFVersion     *uint64
-	MetadataEntries *uint64
-	TensorCount     uint64
-	Histogram       map[TensorType]int
-	Tensors         []AllocationTensor
+	Title                 string
+	Repository            string
+	GGUFShard             string
+	Sources               []string
+	BaseModel             string
+	BaseModelSHA256       string
+	SearchedOnModel       string
+	SearchedOnModelSHA256 string
+	TargetModelSHA256     string
+	TargetBPW             float64
+	TargetScope           string // raw label before the colon, e.g. "whole-file bpw"
+	MeasuredBPW           *float64
+	GGUFVersion           *uint64
+	MetadataEntries       *uint64
+	TensorCount           uint64
+	Histogram             map[TensorType]int
+	Tensors               []AllocationTensor
 }
 
 const allocationTitleMarker = "# RCO per-tensor GGUF allocation"
@@ -277,6 +294,31 @@ func (sc *AllocationSidecar) parseHeaderLine(body string, lineNo int) error {
 			return fmt.Errorf("%w: line %d: empty source URL", ErrAllocationSidecarMalformed, lineNo)
 		}
 		sc.Sources = append(sc.Sources, value)
+	case "Base model", "Base-model":
+		if value == "" {
+			return fmt.Errorf("%w: line %d: empty base model", ErrAllocationSidecarMalformed, lineNo)
+		}
+		sc.BaseModel = value
+	case "Base model sha256", "Base-model-sha256":
+		if value == "" {
+			return fmt.Errorf("%w: line %d: empty base model sha256", ErrAllocationSidecarMalformed, lineNo)
+		}
+		sc.BaseModelSHA256 = value
+	case "Searched on model", "Searched-on-model":
+		if value == "" {
+			return fmt.Errorf("%w: line %d: empty searched-on model", ErrAllocationSidecarMalformed, lineNo)
+		}
+		sc.SearchedOnModel = value
+	case "Searched on model sha256", "Searched-on-model-sha256":
+		if value == "" {
+			return fmt.Errorf("%w: line %d: empty searched-on model sha256", ErrAllocationSidecarMalformed, lineNo)
+		}
+		sc.SearchedOnModelSHA256 = value
+	case "Target model sha256", "Target-model-sha256":
+		if value == "" {
+			return fmt.Errorf("%w: line %d: empty target model sha256", ErrAllocationSidecarMalformed, lineNo)
+		}
+		sc.TargetModelSHA256 = value
 	case "GGUF version":
 		n, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
@@ -356,8 +398,11 @@ const DefaultAllocationBPWTolerance = 0.05
 // checks always span the full inventory) — the seam for scoped targets such as
 // "backbone, all tensors except the Engram table".
 type AllocationValidationOptions struct {
-	BPWTolerance float64
-	ExcludeBpw   func(name string) bool
+	BPWTolerance       float64
+	ExcludeBpw         func(name string) bool
+	EnforceQwen4Floors bool
+	TargetModelSHA256  string
+	TargetModel        string
 }
 
 // EffectiveBpw computes the inventory's effective bits-per-weight:
@@ -466,6 +511,48 @@ func ValidateAllocation(sc *AllocationSidecar, tensors []TensorInfo, opts Alloca
 	}
 	if diff := math.Abs(bpw - sc.TargetBPW); diff > tol {
 		return fmt.Errorf("%w: effective %.4f vs target %.4f (tolerance %.4f)", ErrAllocationBPWDrift, bpw, sc.TargetBPW, tol)
+	}
+	if err := validateAllocationLineage(sc, opts); err != nil {
+		return err
+	}
+	if opts.EnforceQwen4Floors {
+		for _, row := range sc.Tensors {
+			if _, floorErr := model.AdmitQwen4QuantTensor(row.Name, model.Qwen4QuantFormat(row.Type.String())); floorErr != nil {
+				return fmt.Errorf("%w: %v", ErrAllocationFloorViolation, floorErr)
+			}
+		}
+	}
+	return nil
+}
+
+func validateAllocationLineage(sc *AllocationSidecar, opts AllocationValidationOptions) error {
+	if sc.TargetModelSHA256 != "" && sc.SearchedOnModelSHA256 != "" && !strings.EqualFold(sc.TargetModelSHA256, sc.SearchedOnModelSHA256) {
+		return fmt.Errorf("%w: sidecar target_model_sha256=%s disagrees with searched_on_model_sha256=%s",
+			ErrAllocationLineageMismatch, sc.TargetModelSHA256, sc.SearchedOnModelSHA256)
+	}
+	if opts.TargetModelSHA256 != "" {
+		if sc.SearchedOnModelSHA256 == "" {
+			return fmt.Errorf("%w: sidecar missing searched_on_model_sha256 for target %s",
+				ErrAllocationLineageMismatch, opts.TargetModelSHA256)
+		}
+		if !strings.EqualFold(sc.SearchedOnModelSHA256, opts.TargetModelSHA256) {
+			return fmt.Errorf("%w: searched_on_model_sha256=%s disagrees with target_model_sha256=%s",
+				ErrAllocationLineageMismatch, sc.SearchedOnModelSHA256, opts.TargetModelSHA256)
+		}
+	}
+	if opts.TargetModel != "" {
+		searched := sc.SearchedOnModel
+		if searched == "" {
+			searched = sc.BaseModel
+		}
+		if searched == "" {
+			return fmt.Errorf("%w: sidecar missing searched_on_model lineage for target %q",
+				ErrAllocationLineageMismatch, opts.TargetModel)
+		}
+		if !strings.EqualFold(searched, opts.TargetModel) {
+			return fmt.Errorf("%w: allocation searched on %q disagrees with target model %q",
+				ErrAllocationLineageMismatch, searched, opts.TargetModel)
+		}
 	}
 	return nil
 }

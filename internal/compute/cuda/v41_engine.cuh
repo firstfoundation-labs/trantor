@@ -25,6 +25,7 @@ enum trantor_v41_dtype {
 	TRANTOR_V41_DTYPE_IQ1_M = 7,
 	TRANTOR_V41_DTYPE_Q4_K = 8,
 	TRANTOR_V41_DTYPE_F16 = 9,
+	TRANTOR_V41_DTYPE_Q2_K = 10,
 };
 
 struct trantor_v41_host_expert_desc {
@@ -323,7 +324,20 @@ __attribute__((weak)) int trantor_v41_hr_try_mhc(
 	const void *w_mix, const void *attn_norm, const float *carry_pre,
 	float *tmp_buf, float *out_normed,
 	int hidden_size, float rms_eps, int norm_dtype);
+__attribute__((weak)) int trantor_v41_hr_try_mhc_staged(
+	void *stream,
+	const float *s0, const float *s1, const float *s2, const float *s3,
+	const void *w_mix, const void *attn_norm, const float *carry_pre,
+	float *tmp_buf, float *out_normed,
+	int hidden_size, float rms_eps, int norm_dtype);
 __attribute__((weak)) int trantor_v41_hr_try_attn(
+	void *stream,
+	const float *q, const float *kv_bank, const int *rowidx, const int *counts,
+	const float *sink, float *out,
+	int num_tokens, int num_heads, int head_dim, int max_k, float scale,
+	const float *win_bank, int start_pos, int win_cap, const int *d_pos,
+	unsigned int default_smem_bytes);
+__attribute__((weak)) int trantor_v41_hr_try_attn_staged(
 	void *stream,
 	const float *q, const float *kv_bank, const int *rowidx, const int *counts,
 	const float *sink, float *out,
@@ -339,12 +353,27 @@ __attribute__((weak)) int trantor_v41_hr_try_moe_res(
 	int hidden_size, int moe_inter_size, int top_k, int num_tokens, int num_experts,
 	const float *d_ffn_in, const int *d_topk_ids, const float *d_topk_wts,
 	float *d_qd, signed char *d_qq, float *d_h, float *d_hqd, signed char *d_hqq,
-	float *d_routed_out);
+	float *d_routed_out,
+	float swiglu_limit);
+__attribute__((weak)) int trantor_v41_hr_try_moe_res_staged(
+	void *stream,
+	int fmt,
+	const uint8_t *const *d_expert_w1,
+	const uint8_t *const *d_expert_w3,
+	const uint8_t *const *d_expert_w2,
+	int hidden_size, int moe_inter_size, int top_k, int num_tokens, int num_experts,
+	const float *d_ffn_in, const int *d_topk_ids, const float *d_topk_wts,
+	float *d_qd, signed char *d_qq, float *d_h, float *d_hqd, signed char *d_hqq,
+	float *d_routed_out,
+	float swiglu_limit);
 #else
 static inline uint64_t (*trantor_v41_hr_generation)(void) = nullptr;
 static inline int (*trantor_v41_hr_try_mhc)(void *, const float *, const float *, const float *, const float *, const void *, const void *, const float *, float *, float *, int, float, int) = nullptr;
+static inline int (*trantor_v41_hr_try_mhc_staged)(void *, const float *, const float *, const float *, const float *, const void *, const void *, const float *, float *, float *, int, float, int) = nullptr;
 static inline int (*trantor_v41_hr_try_attn)(void *, const float *, const float *, const int *, const int *, const float *, float *, int, int, int, int, float, const float *, int, int, const int *, unsigned int) = nullptr;
-static inline int (*trantor_v41_hr_try_moe_res)(void *, int, const uint8_t *const *, const uint8_t *const *, const uint8_t *const *, int, int, int, int, int, const float *, const int *, const float *, float *, signed char *, float *, float *, signed char *, float *) = nullptr;
+static inline int (*trantor_v41_hr_try_attn_staged)(void *, const float *, const float *, const int *, const int *, const float *, float *, int, int, int, int, float, const float *, int, int, const int *, unsigned int) = nullptr;
+static inline int (*trantor_v41_hr_try_moe_res)(void *, int, const uint8_t *const *, const uint8_t *const *, const uint8_t *const *, int, int, int, int, int, const float *, const int *, const float *, float *, signed char *, float *, float *, signed char *, float *, float) = nullptr;
+static inline int (*trantor_v41_hr_try_moe_res_staged)(void *, int, const uint8_t *const *, const uint8_t *const *, const uint8_t *const *, int, int, int, int, int, const float *, const int *, const float *, float *, signed char *, float *, float *, signed char *, float *, float) = nullptr;
 #endif
 #ifdef TRANTOR_V41_HAS_ATTN_MHC
 int trantor_v41_eng_embed_tokens(trantor_v41_cuda_engine *eng, const int32_t *d_token_ids, int num_tokens);
@@ -917,6 +946,7 @@ static inline size_t trantor_v41_iq_block_bytes(int expert_dtype) {
 		case TRANTOR_V41_DTYPE_IQ2_XXS: return 66;
 		case TRANTOR_V41_DTYPE_IQ2_XS:  return 74;
 		case TRANTOR_V41_DTYPE_IQ1_M:   return 56;
+		case TRANTOR_V41_DTYPE_Q2_K:    return 84;
 		default:                    return 0;
 	}
 }
@@ -932,9 +962,9 @@ int trantor_v41_cuda_engine_upload_routed_layer(trantor_v41_cuda_engine *eng, in
 	int E = eng->cfg.num_experts;
 	int H = eng->cfg.hidden_size;
 	int ff = eng->cfg.moe_inter_size;
-	int dt1 = (expert_dtype & 0x10000) ? (expert_dtype & 0xFF) : expert_dtype;
-	int dt3 = (expert_dtype & 0x10000) ? ((expert_dtype >> 8) & 0xFF) : expert_dtype;
-	int dt2 = (expert_dtype & 0x10000) ? ((expert_dtype >> 16) & 0xFF) : expert_dtype;
+	int dt1 = (expert_dtype & 0x1000000) ? (expert_dtype & 0xFF) : expert_dtype;
+	int dt3 = (expert_dtype & 0x1000000) ? ((expert_dtype >> 8) & 0xFF) : expert_dtype;
+	int dt2 = (expert_dtype & 0x1000000) ? ((expert_dtype >> 16) & 0xFF) : expert_dtype;
 	size_t blk_b1 = trantor_v41_iq_block_bytes(dt1);
 	size_t blk_b3 = trantor_v41_iq_block_bytes(dt3);
 	size_t blk_b2 = trantor_v41_iq_block_bytes(dt2);

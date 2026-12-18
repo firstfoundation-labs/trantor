@@ -2,23 +2,41 @@ package ggufload
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
+
+const inkling2StepCostsDefaultProbeInterval = 8
+
+// inkling2SpecAdaptiveEnabled reports whether adaptive step-cost draft gating is
+// enabled (default on; TRANTOR_INKLING2_SPEC_ADAPTIVE=0|false|off|no disables it).
+func inkling2SpecAdaptiveEnabled(lookup func(string) (string, bool)) bool {
+	if v, ok := inkling2Lookup(lookup, "TRANTOR_INKLING2_SPEC_ADAPTIVE"); ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "false", "off", "no":
+			return false
+		}
+	}
+	return true
+}
 
 // inkling2StepCosts tracks measured per-width verify latency, draft overhead,
 // and token acceptance rate to select the throughput-optimal speculative depth.
 // Choosing depth 0 selects a 1-row plain decode step (automatic draft-off).
 type inkling2StepCosts struct {
-	mu           sync.Mutex
-	maxDepth     int
-	alphaEMA     float64
-	hasAlpha     bool
-	draftNs      float64
-	hasDraft     bool
-	widthNs      []float64
-	hasWidth     []bool
-	emaSmoothing float64
+	mu            sync.Mutex
+	maxDepth      int
+	alphaEMA      float64
+	hasAlpha      bool
+	obsCount      int
+	plainStreak   int
+	probeInterval int
+	draftNs       float64
+	hasDraft      bool
+	widthNs       []float64
+	hasWidth      []bool
+	emaSmoothing  float64
 }
 
 // newInkling2StepCosts creates a step-cost chooser bounded by maxDepth.
@@ -27,11 +45,12 @@ func newInkling2StepCosts(maxDepth int) *inkling2StepCosts {
 		maxDepth = 1
 	}
 	return &inkling2StepCosts{
-		maxDepth:     maxDepth,
-		alphaEMA:     0.65,
-		emaSmoothing: 0.25,
-		widthNs:      make([]float64, maxDepth+2),
-		hasWidth:     make([]bool, maxDepth+2),
+		maxDepth:      maxDepth,
+		alphaEMA:      0.65,
+		probeInterval: inkling2StepCostsDefaultProbeInterval,
+		emaSmoothing:  0.25,
+		widthNs:       make([]float64, maxDepth+2),
+		hasWidth:      make([]bool, maxDepth+2),
 	}
 }
 
@@ -88,12 +107,25 @@ func (c *inkling2StepCosts) ObserveAcceptance(drafted, accepted int) {
 	obs := float64(accepted) / float64(drafted)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.obsCount++
+	c.plainStreak = 0
 	if !c.hasAlpha {
 		c.alphaEMA = obs
 		c.hasAlpha = true
 		return
 	}
 	c.alphaEMA = (1-c.emaSmoothing)*c.alphaEMA + c.emaSmoothing*obs
+}
+
+// ObservePlainStep records one adaptive draft-off plain decode step so the
+// chooser can periodically probe speculation if acceptance later recovers.
+func (c *inkling2StepCosts) ObservePlainStep() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.plainStreak++
 }
 
 func (c *inkling2StepCosts) estimateWidthNsLocked(width int) float64 {
@@ -127,9 +159,11 @@ func (c *inkling2StepCosts) estimateWidthNsLocked(width int) float64 {
 		return base * (1.0 + 0.15*float64(width-lowW))
 	}
 	if highW > 0 {
-		return c.widthNs[highW]
+		// Extrapolate downward using the same 15%/row slope so width-1 does not
+		// inherit a wider verify latency before a plain step is measured.
+		return c.widthNs[highW] / (1.0 + 0.15*float64(highW-width))
 	}
-	return float64(width) * 1e6
+	return 1e6 * (1.0 + 0.15*float64(width-1))
 }
 
 func (c *inkling2StepCosts) expectedTokensLocked(depth int) float64 {
@@ -156,6 +190,9 @@ func (c *inkling2StepCosts) SelectDepth(maxDepth int) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	limit := min(maxDepth, c.maxDepth)
+	if !c.hasAlpha {
+		return limit
+	}
 	bestDepth := 0
 	bestRate := 0.0
 	for k := 0; k <= limit; k++ {
@@ -171,6 +208,9 @@ func (c *inkling2StepCosts) SelectDepth(maxDepth int) int {
 			bestRate = rate
 			bestDepth = k
 		}
+	}
+	if bestDepth == 0 && c.probeInterval > 0 && c.plainStreak >= c.probeInterval {
+		return min(2, limit)
 	}
 	return bestDepth
 }

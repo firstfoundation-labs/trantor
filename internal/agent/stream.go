@@ -575,7 +575,7 @@ func (p *HTTPPlanner) prepareUpstreamContext(ctx context.Context, messages []Mes
 	// §A4 coherence shaping: after the safety quarantine, give the coherence layer a
 	// chance to break the provider prefix when a world witness has been refuted. nil
 	// hook = unchanged path; applied copy-on-shape so the caller's slice is untouched.
-	safeMessages = p.compactHistoryToWindow(safeMessages, tools, sp)
+	safeMessages = p.compactHistoryToWindowWithContext(ctx, safeMessages, tools, sp)
 	if p.CoherenceShaper != nil {
 		safeMessages = p.CoherenceShaper(safeMessages)
 	}
@@ -682,6 +682,7 @@ func (p *HTTPPlanner) prepareUpstreamContext(ctx context.Context, messages []Mes
 			OpenAIToolMessagesAsText: p.OpenAIToolMessagesAsText,
 			SystemPlacement:          p.SystemPlacement,
 			ReasoningEffort:          sp.ReasoningEffort,
+			PersistentDeadline:       persistentDeadlineFromContext(ctx),
 			ThinkingBudget:           sp.ThinkingBudget,
 			LocalEndpoint:            IsLocalEndpoint(p.BaseURL),
 		})

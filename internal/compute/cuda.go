@@ -151,6 +151,9 @@ func startCUDABackend() Backend {
 	tf32Enabled = os.Getenv("TRANTOR_CUDA_TF32") == "1"
 	applyCUDATF32()
 	_ = cudaDev.ConfigurePinnedRing(ResolveCUDAPinnedRingConfig(int(sm), os.Getenv))
+	_, _, _ = initCUDAEpochRCU(cudaEpochRCUHooks{
+		graphReset: func() { C.fcuda_graph_reset() },
+	})
 	return cudaDev
 }
 
@@ -356,6 +359,7 @@ func (c *cudaBackend) GraphBegin() bool {
 	defer cudaMu.Unlock()
 	cudaV41CompressorDrainLocked(c)
 	cudaQ4KAsyncRequireDrainLocked(c)
+	_, _, _ = reconcileCUDAHotReloadEpochRCU(cudaEpochRCUDefaultBucket)
 	// #969: deepen every pool bucket BEFORE opening capture. The warm forward pools one set of
 	// each transient size, but a single captured decodeChain holds several same-size transients
 	// (the per-layer RMSNorm outputs, etc.) live at once, so the pool can drain mid-forward and a
@@ -401,6 +405,7 @@ func (c *cudaBackend) GraphReset() {
 	defer cudaMu.Unlock()
 	c.capturing = false
 	C.fcuda_graph_reset()
+	reapCUDAHotReloadEpochRCU()
 }
 
 // GraphAbort ends and DISCARDS an open stream capture without instantiating or launching it.

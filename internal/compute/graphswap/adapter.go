@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"firstfoundation.si/trantor/internal/compute/cubinelf"
 	"firstfoundation.si/trantor/pkg/enginekit"
 )
 
@@ -14,6 +15,9 @@ type SlotMapping struct {
 	Region         string
 	Layer          int32
 	SubSlot        uint32
+	ABI            cubinelf.ABIProfile
+	MaxRegs        uint32
+	MaxSharedBytes uint64
 	Grid           [3]uint32
 	Block          [3]uint32
 	SharedMemBytes uint32
@@ -21,9 +25,13 @@ type SlotMapping struct {
 	OutRoute       Route
 }
 
+var ErrMissingProbes = fmt.Errorf("%w: probes required", ErrStaged)
+
 type Stager struct {
-	M     *Manager
-	Slots map[string]SlotMapping
+	M      *Manager
+	Slots  map[string]SlotMapping
+	Probes []string
+	Policy StagePolicy
 }
 
 var _ enginekit.KernelBundleStager = Stager{}
@@ -46,6 +54,9 @@ func (s Stager) StageBundle(ctx context.Context, bundle enginekit.KernelBundle) 
 	if len(bundle.Ops) == 0 {
 		return nil, fmt.Errorf("%w: bundle has no ops", ErrStaged)
 	}
+	if len(s.Probes) == 0 {
+		return nil, fmt.Errorf("%w: stager has no probes configured", ErrMissingProbes)
+	}
 	type slotKey struct {
 		region  string
 		layer   int32
@@ -59,13 +70,20 @@ func (s Stager) StageBundle(ctx context.Context, bundle enginekit.KernelBundle) 
 			return nil, err
 		}
 		m := s.mappingFor(op.Slot)
+		layer := m.Layer
+		if op.LayerMask != nil {
+			layer = *op.LayerMask
+		}
 		p := PatchOp{
 			Region:         m.Region,
-			Layer:          m.Layer,
+			Layer:          layer,
 			SubSlot:        m.SubSlot,
 			Enable:         true,
 			Image:          img,
 			Entry:          strings.TrimSpace(op.Entry),
+			ABI:            m.ABI,
+			MaxRegs:        m.MaxRegs,
+			MaxSharedBytes: m.MaxSharedBytes,
 			Grid:           defaultDim(m.Grid, [3]uint32{1, 1, 1}),
 			Block:          defaultDim(m.Block, [3]uint32{128, 1, 1}),
 			SharedMemBytes: m.SharedMemBytes,
@@ -87,14 +105,25 @@ func (s Stager) StageBundle(ctx context.Context, bundle enginekit.KernelBundle) 
 				}
 				m = SlotMapping{Region: rep, Layer: -1}
 			}
-			k := slotKey{m.Region, m.Layer, m.SubSlot}
+			layer := m.Layer
+			if op.LayerMask != nil {
+				layer = *op.LayerMask
+			}
+			k := slotKey{m.Region, layer, m.SubSlot}
 			if _, clobbered := enabledKeys[k]; clobbered {
 				continue
 			}
-			ops = append(ops, PatchOp{Region: m.Region, Layer: m.Layer, SubSlot: m.SubSlot, Enable: false})
+			ops = append(ops, PatchOp{Region: m.Region, Layer: layer, SubSlot: m.SubSlot, Enable: false})
 		}
 	}
-	st, err := s.M.Stage(ctx, ops, nil, bundle.MaxLogitKL)
+	policy := s.Policy
+	if policy.MaxKL == 0 {
+		policy.MaxKL = bundle.MaxLogitKL
+	}
+	if policy.ExpectedKVEpochDigest == "" {
+		policy.ExpectedKVEpochDigest = bundle.EffectiveKVEpochDigest()
+	}
+	st, err := s.M.StageWithPolicy(ctx, ops, s.Probes, policy)
 	if err != nil {
 		return nil, err
 	}

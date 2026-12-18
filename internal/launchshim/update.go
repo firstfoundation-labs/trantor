@@ -267,6 +267,26 @@ func runnableFile(path, role string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
+// IsEphemeralToolrunPath reports whether path points inside an ephemeral trantor-toolrun slot.
+func IsEphemeralToolrunPath(path string) bool {
+	norm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	if norm == "" || norm == "." {
+		return false
+	}
+	parts := strings.Split(norm, "/")
+	seenToolrun := false
+	for _, seg := range parts {
+		if strings.EqualFold(seg, "trantor-toolrun") {
+			seenToolrun = true
+			continue
+		}
+		if seenToolrun && strings.EqualFold(seg, "slots") {
+			return true
+		}
+	}
+	return false
+}
+
 func writeAtomicJSON(path string, value any) error {
 	b, err := json.Marshal(value)
 	if err != nil {

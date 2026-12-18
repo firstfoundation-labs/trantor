@@ -123,6 +123,43 @@ func (s *Server) writeResponsesStream(w http.ResponseWriter, resp responsesRespo
 				})
 				nextSeq++
 			}
+		} else if item.Type == "custom_tool_call" {
+			type customToolCallInputDeltaEvent struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				OutputIndex    int    `json:"output_index"`
+				ItemID         string `json:"item_id"`
+				Delta          string `json:"delta"`
+			}
+			type customToolCallInputDoneEvent struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				OutputIndex    int    `json:"output_index"`
+				ItemID         string `json:"item_id"`
+				Input          string `json:"input"`
+			}
+			itemID := item.ID
+			if itemID == "" {
+				itemID = item.CallID
+			}
+			if item.Input != "" {
+				_ = writeSSEEvent(w, "response.custom_tool_call_input.delta", customToolCallInputDeltaEvent{
+					Type:           "response.custom_tool_call_input.delta",
+					SequenceNumber: nextSeq,
+					OutputIndex:    i,
+					ItemID:         itemID,
+					Delta:          item.Input,
+				})
+				nextSeq++
+				_ = writeSSEEvent(w, "response.custom_tool_call_input.done", customToolCallInputDoneEvent{
+					Type:           "response.custom_tool_call_input.done",
+					SequenceNumber: nextSeq,
+					OutputIndex:    i,
+					ItemID:         itemID,
+					Input:          item.Input,
+				})
+				nextSeq++
+			}
 		}
 
 		// response.output_item.done

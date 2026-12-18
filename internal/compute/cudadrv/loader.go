@@ -40,22 +40,24 @@ var (
 type CUResult uint32
 
 const (
-	CUDASuccess             CUResult = 0
-	CUDAErrorInvalidValue   CUResult = 1
-	CUDAErrorOutOfMemory    CUResult = 2
-	CUDAErrorNotInitialized CUResult = 3
-	CUDAErrorDeinitialized  CUResult = 4
-	CUDAErrorNoDevice       CUResult = 100
-	CUDAErrorInvalidDevice  CUResult = 101
-	CUDAErrorInvalidImage   CUResult = 200
-	CUDAErrorInvalidContext CUResult = 201
-	CUDAErrorNotFound       CUResult = 500
-	CUDAErrorNotReady       CUResult = 600
-	CUDAErrorIllegalAddress CUResult = 700
-	CUDAErrorLaunchOutOfRes CUResult = 701
-	CUDAErrorLaunchTimeout  CUResult = 702
-	CUDAErrorLaunchFailed   CUResult = 719
-	CUDAErrorUnknown        CUResult = 999
+	CUDASuccess                 CUResult = 0
+	CUDAErrorInvalidValue       CUResult = 1
+	CUDAErrorOutOfMemory        CUResult = 2
+	CUDAErrorNotInitialized     CUResult = 3
+	CUDAErrorDeinitialized      CUResult = 4
+	CUDAErrorNoDevice           CUResult = 100
+	CUDAErrorInvalidDevice      CUResult = 101
+	CUDAErrorInvalidImage       CUResult = 200
+	CUDAErrorInvalidContext     CUResult = 201
+	CUDAErrorECCUncorrectable   CUResult = 214
+	CUDAErrorNotFound           CUResult = 500
+	CUDAErrorNotReady           CUResult = 600
+	CUDAErrorIllegalAddress     CUResult = 700
+	CUDAErrorLaunchOutOfRes     CUResult = 701
+	CUDAErrorLaunchTimeout      CUResult = 702
+	CUDAErrorHardwareStackError CUResult = 714
+	CUDAErrorLaunchFailed       CUResult = 719
+	CUDAErrorUnknown            CUResult = 999
 )
 
 func (r CUResult) String() string {
@@ -78,6 +80,8 @@ func (r CUResult) String() string {
 		return "CUDA_ERROR_INVALID_IMAGE"
 	case CUDAErrorInvalidContext:
 		return "CUDA_ERROR_INVALID_CONTEXT"
+	case CUDAErrorECCUncorrectable:
+		return "CUDA_ERROR_ECC_UNCORRECTABLE"
 	case CUDAErrorNotFound:
 		return "CUDA_ERROR_NOT_FOUND"
 	case CUDAErrorNotReady:
@@ -88,6 +92,8 @@ func (r CUResult) String() string {
 		return "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES"
 	case CUDAErrorLaunchTimeout:
 		return "CUDA_ERROR_LAUNCH_TIMEOUT"
+	case CUDAErrorHardwareStackError:
+		return "CUDA_ERROR_HARDWARE_STACK_ERROR"
 	case CUDAErrorLaunchFailed:
 		return "CUDA_ERROR_LAUNCH_FAILED"
 	case CUDAErrorUnknown:
@@ -347,6 +353,7 @@ type FFIDriver struct {
 	cuLaunchKernel   uintptr
 	cuDriverGetVer   uintptr
 	cuCtxSynchronize uintptr
+	cuFuncGetAttr    uintptr
 }
 
 func OpenDriver(paths ...string) (*FFIDriver, error) {
@@ -386,6 +393,7 @@ func OpenDriver(paths ...string) (*FFIDriver, error) {
 		{"cuLaunchKernel", &d.cuLaunchKernel, true},
 		{"cuDriverGetVersion", &d.cuDriverGetVer, false},
 		{"cuCtxSynchronize", &d.cuCtxSynchronize, false},
+		{"cuFuncGetAttribute", &d.cuFuncGetAttr, false},
 	}
 	for _, s := range syms {
 		addr, err := lib.Sym(s.name)
@@ -535,6 +543,79 @@ func (d *FFIDriver) LaunchKernel(fn FunctionHandle, cfg LaunchConfig, kernelPara
 	return checkCUResult("cuLaunchKernel", r1)
 }
 
+type FuncAttr uint32
+
+const (
+	CUFuncAttrMaxThreadsPerBlock FuncAttr = 0
+	CUFuncAttrSharedSizeBytes    FuncAttr = 1
+	CUFuncAttrConstSizeBytes     FuncAttr = 2
+	CUFuncAttrLocalSizeBytes     FuncAttr = 3
+	CUFuncAttrNumRegs            FuncAttr = 4
+)
+
+type PostLoadFuncAttrs struct {
+	MaxThreadsPerBlock int `json:"max_threads_per_block"`
+	SharedSizeBytes    int `json:"shared_size_bytes"`
+	LocalSizeBytes     int `json:"local_size_bytes"`
+	NumRegs            int `json:"num_regs"`
+}
+
+func (d *FFIDriver) FuncGetAttribute(fn FunctionHandle, attr FuncAttr) (int, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return 0, ErrDriverClosed
+	}
+	if d.cuFuncGetAttr == 0 {
+		return 0, fmt.Errorf("%w: cuFuncGetAttribute", ErrMissingSymbol)
+	}
+	var val int32
+	r1, _, err := ffi.SyscallN(d.cuFuncGetAttr, uintptr(unsafe.Pointer(&val)), uintptr(attr), uintptr(fn))
+	runtime.KeepAlive(&val)
+	if err != nil && r1 == 0 {
+		return 0, err
+	}
+	if err := checkCUResult("cuFuncGetAttribute", r1); err != nil {
+		return 0, err
+	}
+	return int(val), nil
+}
+
+func (d *FFIDriver) QueryPostLoadAttrs(fn FunctionHandle) (PostLoadFuncAttrs, error) {
+	localBytes, err := d.FuncGetAttribute(fn, CUFuncAttrLocalSizeBytes)
+	if err != nil {
+		return PostLoadFuncAttrs{}, err
+	}
+	numRegs, err := d.FuncGetAttribute(fn, CUFuncAttrNumRegs)
+	if err != nil {
+		return PostLoadFuncAttrs{}, err
+	}
+	sharedBytes, err := d.FuncGetAttribute(fn, CUFuncAttrSharedSizeBytes)
+	if err != nil {
+		return PostLoadFuncAttrs{}, err
+	}
+	maxThreads, _ := d.FuncGetAttribute(fn, CUFuncAttrMaxThreadsPerBlock)
+	return PostLoadFuncAttrs{
+		MaxThreadsPerBlock: maxThreads,
+		SharedSizeBytes:    sharedBytes,
+		LocalSizeBytes:     localBytes,
+		NumRegs:            numRegs,
+	}, nil
+}
+
+func CrossCheckFuncAttrs(attrs PostLoadFuncAttrs, maxRegs, maxSharedBytes int) error {
+	if attrs.LocalSizeBytes != 0 {
+		return fmt.Errorf("cudadrv: post-load CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES=%d (must be 0)", attrs.LocalSizeBytes)
+	}
+	if maxRegs > 0 && attrs.NumRegs > maxRegs {
+		return fmt.Errorf("cudadrv: post-load CU_FUNC_ATTRIBUTE_NUM_REGS=%d exceeds max_regs=%d", attrs.NumRegs, maxRegs)
+	}
+	if maxSharedBytes > 0 && attrs.SharedSizeBytes > maxSharedBytes {
+		return fmt.Errorf("cudadrv: post-load CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES=%d exceeds max_shared=%d", attrs.SharedSizeBytes, maxSharedBytes)
+	}
+	return nil
+}
+
 func (d *FFIDriver) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -636,7 +717,13 @@ func isContextPoison(err error) bool {
 		return false
 	}
 	switch ce.Code {
-	case CUDAErrorIllegalAddress, CUDAErrorLaunchFailed, CUDAErrorDeinitialized, CUDAErrorInvalidContext:
+	case CUDAErrorIllegalAddress,
+		CUDAErrorLaunchFailed,
+		CUDAErrorDeinitialized,
+		CUDAErrorInvalidContext,
+		CUDAErrorECCUncorrectable,
+		CUDAErrorLaunchTimeout,
+		CUDAErrorHardwareStackError:
 		return true
 	default:
 		return false

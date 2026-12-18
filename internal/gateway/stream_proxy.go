@@ -720,7 +720,7 @@ func (s *Server) finishChatLiveStream(
 			return true
 		}
 	}
-	usage := comp.Usage
+	usage := normalizeOpenAIChatUsage(comp.Usage)
 	final := chunk(ChatDelta{}, &finish, nil)
 	if len(adjs) > 0 || len(resultAdmissions) > 0 || inputTriggerRoute != nil {
 		final.Trantor = &FakExt{Adjudications: adjs, ResultAdmissions: resultAdmissions, InputTriggerRoute: inputTriggerRoute}
@@ -860,17 +860,26 @@ func (s *Server) streamChatLive(ctx context.Context, w http.ResponseWriter, req 
 		lastWrite = time.Now()
 		return werr
 	}
+	effectiveMaxTokens := sessionTurn.maxTokensFor(req.MaxTokens)
+	var reserveEnforcer *thinkingReserveStreamEnforcer
+	if budget, ok := s.thinkingAnswerBudget(effectiveMaxTokens); ok {
+		reserveEnforcer = newThinkingReserveStreamEnforcer(budget)
+	}
 	reasoningFragments := newUTF8FragmentBuffer(emitReasoning)
 	guard := newLiftGuard(emitContent)
-	utf8Fragments := newUTF8FragmentBuffer(func(s string) error {
+	utf8Fragments := newUTF8FragmentBuffer(func(frag string) error {
 		if !started {
 			if err := heldActivity(); err != nil {
 				return err
 			}
 		}
-		return guard.write(s)
+		if reserveEnforcer != nil {
+			frag = reserveEnforcer.Observe(frag)
+		}
+		return guard.write(frag)
 	})
 	opts := append(chatWireSampleOpts(req, sessionTurn, loopDepth), agent.WithPerTokenStream(true))
+	opts = s.appendThinkingAnswerReserveOpt(opts, effectiveMaxTokens)
 	if serviceTier, err := parseClientServiceTier(req.ServiceTier); err == nil {
 		opts = serviceTier.appendSampleOpt(opts)
 	}
@@ -903,6 +912,9 @@ func (s *Server) streamChatLive(ctx context.Context, w http.ResponseWriter, req 
 	}
 	if err != nil {
 		return s.handleChatLiveStreamError(ctx, w, flusher, reqModel, reqTrace, began, hb, started, headersSent, writeErr, err, comp)
+	}
+	if reserveEnforcer != nil && reserveEnforcer.Forced() {
+		comp.Message.Content = reserveEnforcer.Output()
 	}
 
 	s.accountStreamedTurn(ctx, sessionTurn, comp, req.Messages, began, reqModel, ttft)

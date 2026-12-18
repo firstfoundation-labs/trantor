@@ -101,7 +101,7 @@ func packedQ4KRequestReserveSupported(p *InKernelPlanner, s *model.Session) bool
 		s.M.Q2KEmbedding == nil || (s.M.Q2KEmbedding.Format() != "Q4_K" && s.M.Q2KEmbedding.Format() != "Q6_K") {
 		return false
 	}
-	return s.M.Cfg.IsQwen35Hybrid() && !s.M.Cfg.IsMoE() &&
+	return s.StateCapabilities().SupportsPackedQ4KRequestReserve &&
 		p.backend == nil && p.q4k && p.metal &&
 		s.Backend == nil && s.Q4K && s.Metal && s.MetalQ4K &&
 		!s.Q4 && !s.F16 && !s.GPTQ && s.PrecisionPolicy == nil &&
@@ -218,7 +218,7 @@ func (p *InKernelPlanner) generateReusedContextWithBias(ctx context.Context, ids
 	if err != nil {
 		return
 	}
-	if closeSession || p.v41EngramLookAhead || visionPrefill != nil || (p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.IsQwen35Hybrid() && cachedLogits == nil) {
+	if closeSession || p.v41EngramLookAhead || visionPrefill != nil || (p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.StateCapabilities().SupportsHybridMetalSequence && cachedLogits == nil) {
 		defer finishInKernelCleanup(&err, s.Close)
 	}
 	if measurement != nil {
@@ -286,7 +286,7 @@ func (p *InKernelPlanner) generateReusedContextWithBias(ctx context.Context, ids
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	if p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.IsQwen35Hybrid() {
+	if p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.StateCapabilities().SupportsHybridMetalSequence {
 		var executed bool
 		executed, err = s.FinalizeQwen35MetalGDNPreprojectedSequence()
 		if err != nil {
@@ -391,7 +391,7 @@ func (p *InKernelPlanner) prepareDecodeSession(
 				qwen35MetalStateIdentityEnabled = true
 			}
 		}
-		if p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.IsQwen35Hybrid() && cachedLogits == nil {
+		if p.qwen35MetalGDNSequence && p.backend == nil && p.metal && p.q4k && p.m.Cfg.StateCapabilities().SupportsHybridMetalSequence && cachedLogits == nil {
 			if err := s.EnableQwen35MetalGDNPreprojectedSequence(); err != nil {
 				if !qwen35GDNSequenceRetryFresh(err, matched) {
 					if qwen35MetalStateIdentityEnabled {
@@ -523,7 +523,7 @@ func (p *InKernelPlanner) prefillWithPrefixReuse(
 		if err != nil {
 			return
 		}
-		if p.m != nil && p.m.Cfg.IsQwen4Family() {
+		if p.m != nil && p.m.Cfg.StateCapabilities().SupportsQwen4WarmPrefillReceipt {
 			if rec, ok := s.LastQwen4WarmPrefillReceipt(); ok {
 				if rec.CacheablePrefixTokens > cacheableOut {
 					cacheableOut = rec.CacheablePrefixTokens
@@ -791,7 +791,7 @@ type decodeLane struct {
 
 func captureQwen35MetalForwardSequenceReceipt(p *InKernelPlanner, s *model.Session, measurement *nativeInferenceMeasurement) {
 	if p == nil || s == nil || p.m == nil ||
-		p.backend != nil || !p.metal || !p.q4k || !p.m.Cfg.IsQwen35Hybrid() {
+		p.backend != nil || !p.metal || !p.q4k || !p.m.Cfg.StateCapabilities().SupportsHybridMetalSequence {
 		return
 	}
 	// Read the session's actual route selection unconditionally: the resident GDN
@@ -826,7 +826,7 @@ func qwen35GDNSequenceRetryFresh(err error, matched int) bool {
 
 func shouldEnableQwen35MetalStateIdentity(p *InKernelPlanner, measurement *nativeInferenceMeasurement, ids []int, matched int, cachedLogits []float32) bool {
 	return p != nil && p.m != nil && measurement != nil && !measurement.inferenceDisabled &&
-		p.backend == nil && p.metal && p.q4k && p.m.Cfg.IsQwen35Hybrid() &&
+		p.backend == nil && p.metal && p.q4k && p.m.Cfg.StateCapabilities().SupportsHybridMetalSequence &&
 		cachedLogits == nil && matched == 0 && len(ids) == 32
 }
 

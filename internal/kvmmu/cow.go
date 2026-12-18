@@ -43,61 +43,86 @@ func (t *V2PTable) AppendTokens(tokens []int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	remaining := tokens
-
-	// If the last page has space, attempt append or COW
+	var lastPage *PhysicalPage
+	toAppendLast := 0
+	needCOW := false
 	if len(t.PageIDs) > 0 {
 		lastID := t.PageIDs[len(t.PageIDs)-1]
-		lastPage := t.pool.Page(lastID)
-		if lastPage != nil && lastPage.NumTokens < PageTokens {
-			space := PageTokens - lastPage.NumTokens
-			toAppend := len(remaining)
-			if toAppend > space {
-				toAppend = space
+		lp := t.pool.Page(lastID)
+		if lp != nil && lp.NumTokens < PageTokens {
+			lastPage = lp
+			space := PageTokens - lp.NumTokens
+			toAppendLast = len(tokens)
+			if toAppendLast > space {
+				toAppendLast = space
 			}
-
-			if lastPage.RefCount.Load() == 1 {
-				// Direct append to non-shared page
-				for i := 0; i < toAppend; i++ {
-					lastPage.Tokens[lastPage.NumTokens+i] = remaining[i]
-				}
-				lastPage.NumTokens += toAppend
-				t.TotalTokens += toAppend
-				remaining = remaining[toAppend:]
-			} else if lastPage.RefCount.Load() > 1 {
-				// Copy-On-Write for shared page:
-				newPage := t.pool.AllocatePage()
-				if newPage == nil {
-					return errors.New("kvmmu: failed to allocate page from pool")
-				}
-				for i := 0; i < lastPage.NumTokens; i++ {
-					newPage.Tokens[i] = lastPage.Tokens[i]
-				}
-				newPage.NumTokens = lastPage.NumTokens
-
-				if oldRefs := lastPage.RefCount.Add(-1); oldRefs <= 0 {
-					t.pool.FreePage(lastPage.ID)
-				}
-
-				for i := 0; i < toAppend; i++ {
-					newPage.Tokens[newPage.NumTokens+i] = remaining[i]
-				}
-				newPage.NumTokens += toAppend
-				newPage.RefCount.Store(1)
-
-				t.PageIDs[len(t.PageIDs)-1] = newPage.ID
-				t.TotalTokens += toAppend
-				remaining = remaining[toAppend:]
+			if lp.RefCount.Load() > 1 {
+				needCOW = true
 			}
 		}
 	}
 
-	// Allocates fresh pages from pool as needed for remaining tokens, setting RefCount = 1
-	for len(remaining) > 0 {
-		newPage := t.pool.AllocatePage()
-		if newPage == nil {
-			return errors.New("kvmmu: failed to allocate page from pool")
+	remainingAfterLast := len(tokens) - toAppendLast
+	extraPages := 0
+	if remainingAfterLast > 0 {
+		extraPages = (remainingAfterLast + PageTokens - 1) / PageTokens
+	}
+	totalAlloc := extraPages
+	if needCOW {
+		totalAlloc++
+	}
+
+	var allocated []*PhysicalPage
+	if totalAlloc > 0 {
+		allocated = make([]*PhysicalPage, 0, totalAlloc)
+		for i := 0; i < totalAlloc; i++ {
+			p := t.pool.AllocatePage()
+			if p == nil {
+				for _, prev := range allocated {
+					t.pool.FreePage(prev.ID)
+				}
+				return errors.New("kvmmu: failed to allocate page from pool")
+			}
+			allocated = append(allocated, p)
 		}
+	}
+
+	remaining := tokens
+	allocIdx := 0
+
+	if lastPage != nil && toAppendLast > 0 {
+		if !needCOW {
+			for i := 0; i < toAppendLast; i++ {
+				lastPage.Tokens[lastPage.NumTokens+i] = remaining[i]
+			}
+			lastPage.NumTokens += toAppendLast
+			t.TotalTokens += toAppendLast
+			remaining = remaining[toAppendLast:]
+		} else {
+			cowPage := allocated[allocIdx]
+			allocIdx++
+			for i := 0; i < lastPage.NumTokens; i++ {
+				cowPage.Tokens[i] = lastPage.Tokens[i]
+			}
+			cowPage.NumTokens = lastPage.NumTokens
+			for i := 0; i < toAppendLast; i++ {
+				cowPage.Tokens[cowPage.NumTokens+i] = remaining[i]
+			}
+			cowPage.NumTokens += toAppendLast
+			cowPage.RefCount.Store(1)
+
+			if oldRefs := lastPage.RefCount.Add(-1); oldRefs <= 0 {
+				t.pool.FreePage(lastPage.ID)
+			}
+			t.PageIDs[len(t.PageIDs)-1] = cowPage.ID
+			t.TotalTokens += toAppendLast
+			remaining = remaining[toAppendLast:]
+		}
+	}
+
+	for len(remaining) > 0 {
+		newPage := allocated[allocIdx]
+		allocIdx++
 		newPage.RefCount.Store(1)
 
 		toAppend := len(remaining)

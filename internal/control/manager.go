@@ -25,13 +25,15 @@ type EpochObserver func(vc VersionedConfig)
 // Manager coordinates the hot-swappable control plane, shift-left validation,
 // double-buffered LKG, monotonic epochs, and canary auto-rollback watchdog.
 type Manager struct {
-	mu           sync.Mutex
-	active       atomic.Pointer[VersionedConfig]
-	lkg          atomic.Pointer[VersionedConfig]
-	eventStream  *EventStream
-	watchdog     *Watchdog
-	queueDepthFn QueueDepthSource
-	observers    []EpochObserver
+	mu              sync.Mutex
+	active          atomic.Pointer[VersionedConfig]
+	lkg             atomic.Pointer[VersionedConfig]
+	wiredFields     atomic.Pointer[WiredFields]
+	strictWiredMode atomic.Bool
+	eventStream     *EventStream
+	watchdog        *Watchdog
+	queueDepthFn    QueueDepthSource
+	observers       []EpochObserver
 }
 
 // NewManager initializes a Manager with the initial configuration at Epoch 1.
@@ -53,6 +55,7 @@ func NewManager(initial ServingConfig, wcfg WatchdogConfig, qfn QueueDepthSource
 	}
 	m.active.Store(initialVersioned)
 	m.lkg.Store(initialVersioned)
+	m.wiredFields.Store(DefaultWiredFields())
 
 	m.watchdog = NewWatchdog(wcfg, m.handleWatchdogRollback, m.handleWatchdogPromote)
 
@@ -98,6 +101,41 @@ func (m *Manager) Watchdog() *Watchdog {
 	return m.watchdog
 }
 
+func (m *Manager) SetStrictWiredMode(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.strictWiredMode.Store(enabled)
+}
+
+func (m *Manager) StrictWiredMode() bool {
+	if m == nil {
+		return false
+	}
+	return m.strictWiredMode.Load()
+}
+
+func (m *Manager) WiredFields() *WiredFields {
+	if m == nil {
+		return nil
+	}
+	return m.wiredFields.Load()
+}
+
+func (m *Manager) SetWiredFields(wf *WiredFields) {
+	if m == nil || wf == nil {
+		return
+	}
+	m.wiredFields.Store(wf)
+}
+
+func (m *Manager) EffectiveCapabilities() CapabilitiesSnapshot {
+	if m == nil {
+		return (*WiredFields)(nil).Snapshot(false)
+	}
+	return m.wiredFields.Load().Snapshot(m.strictWiredMode.Load())
+}
+
 // RegisterObserver registers a callback invoked on active configuration changes.
 func (m *Manager) RegisterObserver(obs EpochObserver) {
 	m.mu.Lock()
@@ -115,8 +153,18 @@ func (m *Manager) activeQueueDepth() int {
 // Apply executes a configuration update. If dryRun is true, it performs shift-left
 // validation, computes diff and resource impact, and returns without altering state.
 func (m *Manager) Apply(patch ConfigPatch, dryRun bool) (*ApplyResult, error) {
+	return m.ApplyWithProvenance(patch, dryRun, MutationProvenance{})
+}
+
+func (m *Manager) ApplyWithProvenance(patch ConfigPatch, dryRun bool, prov MutationProvenance) (*ApplyResult, error) {
 	if m == nil {
 		return nil, errors.New("nil control manager")
+	}
+
+	if m.strictWiredMode.Load() {
+		if err := m.wiredFields.Load().CheckPatch(patch); err != nil {
+			return nil, err
+		}
 	}
 
 	cur := m.Active()
@@ -143,6 +191,13 @@ func (m *Manager) Apply(patch ConfigPatch, dryRun bool) (*ApplyResult, error) {
 
 	m.mu.Lock()
 
+	if m.strictWiredMode.Load() {
+		if err := m.wiredFields.Load().CheckPatch(patch); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
+
 	// Re-fetch under lock to guarantee monotonic epoch ordering
 	cur = *m.active.Load()
 	candidate = cur.Config.Apply(patch)
@@ -168,6 +223,8 @@ func (m *Manager) Apply(patch ConfigPatch, dryRun bool) (*ApplyResult, error) {
 		Event:     EventSystemConfigApplied,
 		FromEpoch: cur.Epoch,
 		ToEpoch:   newEpoch,
+		Actor:     prov.Actor,
+		Reason:    prov.Reason,
 		Detail:    "configuration hot-swapped and candidate canary evaluation started",
 		Config:    candidate,
 	})
@@ -199,6 +256,10 @@ func (m *Manager) DryRun(patch ConfigPatch) (*ApplyResult, error) {
 
 // Rollback restores the Last-Known-Good (LKG) configuration with a monotonic epoch bump.
 func (m *Manager) Rollback(trigger, detail string) (*VersionedConfig, error) {
+	return m.RollbackWithProvenance(trigger, detail, MutationProvenance{})
+}
+
+func (m *Manager) RollbackWithProvenance(trigger, detail string, prov MutationProvenance) (*VersionedConfig, error) {
 	if m == nil {
 		return nil, errors.New("nil control manager")
 	}
@@ -227,6 +288,8 @@ func (m *Manager) Rollback(trigger, detail string) (*VersionedConfig, error) {
 		Event:     eventName,
 		FromEpoch: cur.Epoch,
 		ToEpoch:   newEpoch,
+		Actor:     prov.Actor,
+		Reason:    prov.Reason,
 		Trigger:   trigger,
 		Detail:    detail,
 		Config:    lkg.Config,
@@ -246,7 +309,10 @@ func (m *Manager) Rollback(trigger, detail string) (*VersionedConfig, error) {
 }
 
 func (m *Manager) handleWatchdogRollback(trigger, detail string) error {
-	_, err := m.Rollback(trigger, detail)
+	_, err := m.RollbackWithProvenance(trigger, detail, MutationProvenance{
+		Actor:  "watchdog",
+		Reason: trigger,
+	})
 	return err
 }
 
@@ -261,6 +327,8 @@ func (m *Manager) handleWatchdogPromote(epoch uint64) error {
 			Event:     EventSystemConfigCommittedLKG,
 			FromEpoch: cur.Epoch,
 			ToEpoch:   cur.Epoch,
+			Actor:     "watchdog",
+			Reason:    "canary_stabilized",
 			Detail:    "candidate stabilized throughout window; committed as LKG",
 			Config:    cur.Config,
 		})

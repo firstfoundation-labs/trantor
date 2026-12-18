@@ -41,7 +41,7 @@ func (s *Server) resources() []mcpResource {
 			"machine-readable self-description: server name/version, the MCP protocol revisions this server speaks, and the full tool catalog with descriptions",
 			func(s *Server) any {
 				return map[string]any{
-					"name":             "trantor-gateway",
+					"name":             s.mcpServerName(),
 					"version":          s.version,
 					"protocolVersions": mcpProtocolVersions,
 					"tools":            s.toolCatalogSummary(),
@@ -244,14 +244,26 @@ func (s *Server) readResource(params json.RawMessage) (any, *rpcError) {
 		return nil, e
 	}
 	cleanURI := strings.TrimRight(p.URI, "/")
-	if cleanURI == "trantor://capabilities" || strings.HasPrefix(p.URI, "trantor://capabilities?") || strings.HasPrefix(p.URI, "trantor://server/capabilities?") {
+	if cleanURI == "trantor://capabilities" || strings.HasPrefix(p.URI, "trantor://capabilities?") || strings.HasPrefix(p.URI, "trantor://server/capabilities?") ||
+		cleanURI == "trantor://capabilities" || strings.HasPrefix(p.URI, "trantor://capabilities?") ||
+		cleanURI == "trantor://server/capabilities" || strings.HasPrefix(p.URI, "trantor://server/capabilities?") {
 		p.URI = "trantor://server/capabilities"
 	}
-	if cleanURI == "trantor://tools" || strings.HasPrefix(p.URI, "trantor://tools?") || strings.HasPrefix(p.URI, "trantor://server/tools?") {
+	if cleanURI == "trantor://tools" || strings.HasPrefix(p.URI, "trantor://tools?") || strings.HasPrefix(p.URI, "trantor://server/tools?") ||
+		cleanURI == "trantor://tools" || strings.HasPrefix(p.URI, "trantor://tools?") ||
+		cleanURI == "trantor://server/tools" || strings.HasPrefix(p.URI, "trantor://server/tools?") {
 		p.URI = "trantor://server/tools"
 	}
-	if cleanURI == "trantor://hardware/inventory" || strings.HasPrefix(p.URI, "trantor://hardware/inventory?") {
+	if cleanURI == "trantor://server/cache-semantics" || strings.HasPrefix(p.URI, "trantor://server/cache-semantics?") ||
+		strings.HasPrefix(p.URI, "trantor://server/cache-semantics?") {
+		p.URI = mcpCacheSemanticsURI
+	}
+	if cleanURI == "trantor://hardware/inventory" || strings.HasPrefix(p.URI, "trantor://hardware/inventory?") ||
+		cleanURI == "trantor://hardware/inventory" || strings.HasPrefix(p.URI, "trantor://hardware/inventory?") {
 		p.URI = "trantor://hardware/inventory"
+	}
+	if strings.HasPrefix(p.URI, "trantor://context/missing/") {
+		p.URI = contextq.MCPMissingContextURIPrefix + strings.TrimPrefix(p.URI, "trantor://context/missing/")
 	}
 	if req, ok := contextq.MCPMissingContextResourceRequest(p.URI, 0); ok {
 		plan := selfquery.MissingContextClarifications([]string{req.Key})

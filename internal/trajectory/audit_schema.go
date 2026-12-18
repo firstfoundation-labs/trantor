@@ -217,7 +217,22 @@ func auditOpaqueShapeField(path, key string) bool {
 		"trackedFileBackups", "wireIngestContext", "modelUsage", "toolUseResult":
 		return true
 	}
-	return path == "$.attachment.data"
+	switch path {
+	case "$.attachment.data",
+		"$.payload.item.changes",
+		"$.payload.item.agents_states",
+		"$.payload.state.command_sessions.sessions",
+		"$.payload.state.host_skills.entries",
+		"$.payload.state.host_skills.roots",
+		"$.payload.state.cloud_skills.entries",
+		"$.payload.state.cloud_skills.roots",
+		"$.payload.state.skills.entries",
+		"$.payload.state.skills.roots",
+		"$.payload.state.tools",
+		"$.payload.state.top_level_tools":
+		return true
+	}
+	return false
 }
 
 func auditJSONType(value any) string {

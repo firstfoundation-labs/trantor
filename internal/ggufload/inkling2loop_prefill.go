@@ -564,7 +564,7 @@ func inkling2RowsMatMul(vd compute.Inkling2VerifyDevice, m ink2Mat, x, y ink2Ref
 	case compute.Q8_0:
 		q, fresh := codes(x, m.cols)
 		return vd.Ink2VQ8Rows(m.t, x, ink2Ref{}, q, y, rows, fresh)
-	case compute.Q5_K, compute.Q6_K:
+	case compute.Q4_K, compute.Q5_K, compute.Q6_K:
 		return vd.Ink2VRows(m.t, x, y, rows)
 	}
 	return false, nil
@@ -665,6 +665,31 @@ func (p *ink2Prefill) mixPlain(states []ink2Ref, queries ink2Ref, nq int) []ink2
 // stage, the result of each equal to control's.
 func (p *ink2Prefill) controls(cur, msg []ink2Ref, c *ink2Ctrl) []ink2Ref {
 	return p.controlsAt(cur, msg, c, 0)
+}
+
+type ink2ControlMultiNormDevice interface {
+	Ink2PControlMultiNorm(cur, msg, down, gain, forget, g, out, norms []ink2Ref, n, rank, T int, eps float32) error
+}
+
+// controlsAtNorm runs controllers j0..j0+len(cur)-1 and folds per-controller in-place
+// RMS norms when the verify device supports Ink2PControlMultiNorm (matching decode).
+func (p *ink2Prefill) controlsAtNorm(cur, msg []ink2Ref, c *ink2Ctrl, j0 int, norms []ink2Ref) ([]ink2Ref, bool) {
+	if norms != nil {
+		if nd, ok := p.vd.(ink2ControlMultiNormDevice); ok {
+			h := p.s.hp.Hidden
+			J := len(cur)
+			g, out := make([]ink2Ref, J), make([]ink2Ref, J)
+			gs, outs := p.tmp(J*p.T*c.rank), p.tmp(J*p.T*h)
+			for j := range g {
+				g[j], out[j] = at(gs, j*p.T*c.rank), at(outs, j*p.T*h)
+			}
+			if p.s.err == nil {
+				p.fail(nd.Ink2PControlMultiNorm(cur, msg, c.down[j0:j0+J], c.gain[j0:j0+J], c.forget[j0:j0+J], g, out, norms, h, c.rank, p.T, p.s.hp.NormEps))
+			}
+			return out, true
+		}
+	}
+	return p.controlsAt(cur, msg, c, j0), false
 }
 
 // controlsAt is controls for controllers j0..j0+len(cur)-1, each with the decode
@@ -801,9 +826,16 @@ func (p *ink2Prefill) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, msgs [
 		}
 	}
 	if msgs != nil {
-		if p.verify {
-			o := p.controls(in[:], msgs[:3], c)
+		if (p.verify || p.fewRows) && p.vd != nil {
+			ctrlNorms := []ink2Ref{l.qNorm, l.kNorm, l.vNorm}
+			if local {
+				ctrlNorms = []ink2Ref{l.attnNorm, l.attnNorm, l.attnNorm}
+			}
+			o, ctrlNormed := p.controlsAtNorm(in[:], msgs[:3], c, 0, ctrlNorms)
 			in = [3]ink2Ref{o[0], o[1], o[2]}
+			if ctrlNormed {
+				normed = true
+			}
 		} else if o, ok := p.controlBatch(in[:], msgs[:3], c); ok {
 			in = [3]ink2Ref{o[0], o[1], o[2]}
 		} else {
@@ -936,12 +968,17 @@ func (p *ink2Prefill) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, msgs [
 	var x ink2Ref
 	if msgs != nil {
 		x = p.mix(with(*blocks, cur), l.ffnResQ, 1)[0]
-		if p.verify {
-			x = p.controlsAt([]ink2Ref{x}, msgs[3:4], c, 3)[0]
+		ffnNormed := false
+		if (p.verify || p.fewRows) && p.vd != nil {
+			var o []ink2Ref
+			o, ffnNormed = p.controlsAtNorm([]ink2Ref{x}, msgs[3:4], c, 3, []ink2Ref{l.ffnNorm})
+			x = o[0]
 		} else {
 			x = p.control(x, msgs[3], c, 3)
 		}
-		x = p.rms(x, l.ffnNorm, h, hp.NormEps)
+		if !ffnNormed {
+			x = p.rms(x, l.ffnNorm, h, hp.NormEps)
+		}
 	} else {
 		x = p.mixNorm(with(*blocks, cur), l.ffnResQ, 1, []ink2Ref{l.ffnNorm})[0]
 	}

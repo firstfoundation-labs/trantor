@@ -46,6 +46,10 @@ void fmetal_d2h(void *host, void *srcBuf, size_t bytes);
 /* copy `bytes` from srcBuf[srcOff..] into dstBuf[dstOff..] (byte offsets) — the KV
  * append/grow primitive (the buffer-handle analogue of cudaMemcpyDeviceToDevice). */
 void fmetal_copy_at(void *dstBuf, size_t dstOff, void *srcBuf, size_t srcOff, size_t bytes);
+/* GPU device-to-device buffer copy via MTLBlitCommandEncoder on the shared queue.
+ * Commits and waits until completed so source and destination are independent on return.
+ * Returns 1 on success, 0 on failure. */
+int fmetal_d2d(void *dstBuf, void *srcBuf, size_t bytes);
 
 /* y[P,out] = x[P,in] @ W[out,in]^T  (all row-major f32) via MPSMatrixMultiplication
  * (transposeRight=YES, interiorColumns=in). */
@@ -67,6 +71,8 @@ int fmetal_command_encode_rmsnorm_f32(void *owner, void *dX, void *dW, void *dY,
                                       int rows, int n, float eps);
 int fmetal_command_encode_swiglu_f32(void *owner, void *dG, void *dU, void *dY, int n);
 int fmetal_command_encode_add_f32(void *owner, void *dDst, void *dSrc, int n);
+int fmetal_command_encode_copy_buffer(void *owner, void *dstBuf, size_t dstOff,
+                                      void *srcBuf, size_t srcOff, size_t bytes);
 int fmetal_command_finish(void *owner, fmetal_command_receipt *receipt);
 void fmetal_command_abort(void *owner);
 

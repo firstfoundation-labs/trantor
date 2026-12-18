@@ -82,7 +82,208 @@ func (p *OpenAICompatProposer) ProposeBatch(ctx context.Context, input ProposalI
 	return nil, fmt.Errorf("parse batch proposal JSON: invalid array or object")
 }
 
+type MultiTurnRefinementConfig struct {
+	MaxTurns             int
+	MinSpeedupPct        float64
+	MaxCoTSummaryChars   int
+	ArchCaps             string
+	Archive              *SteppingStoneArchive
+	SteppingStoneK       int
+	Seed                 int64
+	StopOnNoImproveTurns int
+}
+
+type MultiTurnEvalOutcome struct {
+	BaselineUS      float64
+	CandidateUS     float64
+	CUPTI           CUPTIStallReport
+	ArchCaps        string
+	OpFamily        string
+	KernelBefore    string
+	KernelAfter     string
+	Backend         string
+	SourceRef       string
+	CandidateDigest string
+	BitExactSafe    bool
+	Error           string
+}
+
+type MultiTurnEvalFunc func(ctx context.Context, turn int, prop Proposal) (MultiTurnEvalOutcome, error)
+
+type MultiTurnProposalResult struct {
+	BestProposal     Proposal              `json:"best_proposal"`
+	HasQualifiedBest bool                  `json:"has_qualified_best"`
+	BestSpeedupPct   float64               `json:"best_speedup_pct,omitempty"`
+	BestReward       float64               `json:"best_reward,omitempty"`
+	Turns            []RefinementTurnTrace `json:"turns,omitempty"`
+	CoTSummary       string                `json:"cot_summary,omitempty"`
+	EarlyStopped     bool                  `json:"early_stopped,omitempty"`
+}
+
+func (p *OpenAICompatProposer) ProposeMultiTurn(
+	ctx context.Context,
+	input ProposalInput,
+	cfg MultiTurnRefinementConfig,
+	evalFn MultiTurnEvalFunc,
+) (MultiTurnProposalResult, error) {
+	if evalFn == nil {
+		return MultiTurnProposalResult{}, errors.New("evalFn is required")
+	}
+	if cfg.MaxTurns <= 0 {
+		cfg.MaxTurns = DefaultRefinementTurns
+	}
+	if cfg.MinSpeedupPct <= 0 {
+		cfg.MinSpeedupPct = DefaultMinSpeedupPct
+	}
+	if cfg.MaxCoTSummaryChars <= 0 {
+		cfg.MaxCoTSummaryChars = DefaultMaxCoTSummaryChar
+	}
+	if cfg.SteppingStoneK <= 0 {
+		cfg.SteppingStoneK = DefaultSteppingStoneK
+	}
+
+	sysPrompt := "You are an external multi-turn RSI kernel and policy optimizer for pkg/enginekit. Use cot_history, last_cupti stall counters, and stepping_stones from MAP-Elites to propose a targeted refinement that exceeds min_speedup_pct. Respond with a single JSON object containing hypothesis, rationale, and policy (workload_rules, control_overrides, custom_params). Never attempt to disable locked cyber floors."
+
+	var (
+		res             MultiTurnProposalResult
+		lastCUPTI       *CUPTIStallReport
+		noImproveStreak int
+	)
+
+	for turn := 1; turn <= cfg.MaxTurns; turn++ {
+		if err := ctx.Err(); err != nil {
+			res.CoTSummary = SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+			return res, err
+		}
+
+		cotHistory := SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+		var stones []SteppingStone
+		if cfg.Archive != nil {
+			stones = cfg.Archive.SampleSteppingStones(cfg.ArchCaps, cfg.SteppingStoneK, cfg.Seed+int64(turn))
+		}
+
+		turnPayload := struct {
+			Input          ProposalInput     `json:"input"`
+			Turn           int               `json:"turn"`
+			MaxTurns       int               `json:"max_turns"`
+			MinSpeedupPct  float64           `json:"min_speedup_pct"`
+			CoTHistory     string            `json:"cot_history,omitempty"`
+			LastCUPTI      *CUPTIStallReport `json:"last_cupti,omitempty"`
+			SteppingStones []SteppingStone   `json:"stepping_stones,omitempty"`
+		}{
+			Input:          input,
+			Turn:           turn,
+			MaxTurns:       cfg.MaxTurns,
+			MinSpeedupPct:  cfg.MinSpeedupPct,
+			CoTHistory:     cotHistory,
+			LastCUPTI:      lastCUPTI,
+			SteppingStones: stones,
+		}
+
+		content, err := p.callChatCompletionPayload(ctx, sysPrompt, turnPayload, 768)
+		if err != nil {
+			res.CoTSummary = SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+			return res, fmt.Errorf("turn %d propose: %w", turn, err)
+		}
+		var prop Proposal
+		if err := json.Unmarshal([]byte(content), &prop); err != nil {
+			res.CoTSummary = SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+			return res, fmt.Errorf("turn %d parse proposal JSON: %w", turn, err)
+		}
+
+		outcome, evalErr := evalFn(ctx, turn, prop)
+		if evalErr != nil {
+			res.CoTSummary = SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+			return res, fmt.Errorf("turn %d evaluate: %w", turn, evalErr)
+		}
+
+		cuptiCopy := outcome.CUPTI
+		dominantStall := cuptiCopy.DominantStallPipe()
+		lastCUPTI = &cuptiCopy
+
+		speedupPct, reward, qualified := AntiOutlierSpeedupReward(outcome.BaselineUS, outcome.CandidateUS, cfg.MinSpeedupPct)
+		if outcome.Error != "" {
+			qualified = false
+			reward = 0
+		}
+
+		decision := "filtered"
+		improved := false
+		if outcome.Error != "" {
+			decision = "error"
+		} else if qualified {
+			decision = "qualified"
+			if cfg.Archive != nil {
+				arch := outcome.ArchCaps
+				if arch == "" {
+					arch = cfg.ArchCaps
+				}
+				cfg.Archive.Insert(SteppingStone{
+					ID:              fmt.Sprintf("mt-turn-%d", turn),
+					ArchCaps:        arch,
+					OpFamily:        outcome.OpFamily,
+					KernelBefore:    outcome.KernelBefore,
+					KernelAfter:     outcome.KernelAfter,
+					Backend:         outcome.Backend,
+					Hypothesis:      prop.Hypothesis,
+					Rationale:       prop.Rationale,
+					CoTSummary:      prop.Rationale,
+					SourceRef:       outcome.SourceRef,
+					CandidateDigest: outcome.CandidateDigest,
+					BaselineUS:      outcome.BaselineUS,
+					CandidateUS:     outcome.CandidateUS,
+					SpeedupPct:      speedupPct,
+					Reward:          reward,
+					BitExactSafe:    outcome.BitExactSafe,
+					CUPTI:           cuptiCopy,
+					InsertedTurn:    turn,
+				})
+			}
+			if !res.HasQualifiedBest || reward > res.BestReward || (reward == res.BestReward && speedupPct > res.BestSpeedupPct) {
+				res.BestProposal = prop
+				res.HasQualifiedBest = true
+				res.BestSpeedupPct = speedupPct
+				res.BestReward = reward
+				improved = true
+			}
+		}
+
+		res.Turns = append(res.Turns, RefinementTurnTrace{
+			Turn:          turn,
+			Hypothesis:    prop.Hypothesis,
+			Rationale:     prop.Rationale,
+			CoTSummary:    prop.Rationale,
+			BaselineUS:    outcome.BaselineUS,
+			CandidateUS:   outcome.CandidateUS,
+			SpeedupPct:    speedupPct,
+			Reward:        reward,
+			Qualified:     qualified,
+			DominantStall: dominantStall,
+			CUPTI:         &cuptiCopy,
+			Decision:      decision,
+			Error:         outcome.Error,
+		})
+
+		if improved {
+			noImproveStreak = 0
+		} else {
+			noImproveStreak++
+			if cfg.StopOnNoImproveTurns > 0 && noImproveStreak >= cfg.StopOnNoImproveTurns {
+				res.EarlyStopped = true
+				break
+			}
+		}
+	}
+
+	res.CoTSummary = SummarizeRefinementHistory(res.Turns, cfg.MaxCoTSummaryChars)
+	return res, nil
+}
+
 func (p *OpenAICompatProposer) callChatCompletion(ctx context.Context, systemPrompt string, input ProposalInput, maxTokens int) (string, error) {
+	return p.callChatCompletionPayload(ctx, systemPrompt, input, maxTokens)
+}
+
+func (p *OpenAICompatProposer) callChatCompletionPayload(ctx context.Context, systemPrompt string, payload any, maxTokens int) (string, error) {
 	if strings.TrimSpace(p.AgentURL) == "" {
 		return "", errors.New("AgentURL is required")
 	}
@@ -90,7 +291,7 @@ func (p *OpenAICompatProposer) callChatCompletion(ctx context.Context, systemPro
 	if model == "" {
 		model = "qwen3.8-8b"
 	}
-	inputJSON, err := json.Marshal(input)
+	inputJSON, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}

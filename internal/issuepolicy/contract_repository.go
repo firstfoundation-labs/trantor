@@ -27,7 +27,7 @@ func normalizeRepository(repo string) (string, bool) {
 }
 
 // CompanionRepo names one of the two companion repositories an issue may
-// belong to. The public core repo is anthony-chaudhary/trantor; trantor-companion is
+// belong to. The public core repo is firstfoundation-labs/trantor; trantor-companion is
 // the private companion.
 type CompanionRepo int
 
@@ -35,9 +35,9 @@ const (
 	// RepoUnresolved means the owning companion repository could not be
 	// determined from the declared paths.
 	RepoUnresolved CompanionRepo = iota
-	// RepoPublic is the public core repository anthony-chaudhary/trantor.
+	// RepoPublic is the public core repository firstfoundation-labs/trantor.
 	RepoPublic
-	// RepoPrivate is the private companion repository anthony-chaudhary/trantor-companion.
+	// RepoPrivate is the private companion repository firstfoundation-labs/trantor-companion.
 	RepoPrivate
 )
 
@@ -46,9 +46,9 @@ const (
 func (c CompanionRepo) Name() string {
 	switch c {
 	case RepoPublic:
-		return "anthony-chaudhary/trantor"
+		return "firstfoundation-labs/trantor"
 	case RepoPrivate:
-		return "anthony-chaudhary/trantor-companion"
+		return "firstfoundation-labs/trantor-companion"
 	default:
 		return ""
 	}

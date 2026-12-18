@@ -262,7 +262,11 @@ func probeDryRunLocalArtifact(resolvedURI string) (bool, string) {
 		sizeMatchesPin := func(fi os.FileInfo) bool {
 			return !pinned || pin.Bytes <= 0 || fi.Size() == pin.Bytes
 		}
-		if modelsDir := strings.TrimSpace(os.Getenv("TRANTOR_MODELS_DIR")); modelsDir != "" {
+		modelsDir := strings.TrimSpace(os.Getenv("TRANTOR_MODELS_DIR"))
+		if modelsDir == "" {
+			modelsDir = strings.TrimSpace(os.Getenv("TRANTOR_MODELS_DIR"))
+		}
+		if modelsDir != "" {
 			for _, candidate := range []string{
 				filepath.Join(modelsDir, "gguf", base),
 				filepath.Join(modelsDir, base),

@@ -43,9 +43,9 @@ services:
 
   trantor:
     # The published distroless image (~13 MB, nonroot). To build from source instead,
-    # comment `image:` and use: build: https://github.com/anthony-chaudhary/trantor.git
+    # comment `image:` and use: build: https://github.com/firstfoundation-labs/trantor.git
     # Pin a release tag (e.g. :0.36.0) for production rather than :latest.
-    image: ghcr.io/anthony-chaudhary/trantor:latest
+    image: ghcr.io/firstfoundation-labs/trantor:latest
     restart: unless-stopped
     depends_on:
       ollama-pull:

@@ -250,6 +250,9 @@ func metaFor(tool string) map[string]string {
 	if m, ok := progressiveToolMeta(tool); ok {
 		return m
 	}
+	if m, ok := persistentToolMeta(tool); ok {
+		return m
+	}
 	if readOnlyTools[tool] || vdso.IsClaudeNativeReadTool(tool) {
 		return map[string]string{"readOnlyHint": "true", "idempotentHint": "true"}
 	}

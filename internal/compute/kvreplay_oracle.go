@@ -2,9 +2,9 @@ package compute
 
 import (
 	"math"
+	"math/bits"
 
 	"firstfoundation.si/trantor/internal/mathx"
-	"firstfoundation.si/trantor/internal/replayoracle"
 )
 
 // KVReplayResult is the structured replay row #2675 needs for policy comparisons.
@@ -112,27 +112,167 @@ func ReplayKVCacheMulti(events []KVReplayEvent, budget int, policies ...KVEvictP
 // to a farthest-next-use approximation. It is a thin shim over replayoracle.Belady; the
 // algorithm lives in the tier-1 oracle package so the model-side benches can share it.
 func BeladyKVReplayOracle(events []KVReplayEvent, budget int) KVReplayOracleResult {
-	r := replayoracle.Belady(toReplayEvents(events), budget)
-	return KVReplayOracleResult{HitTokens: r.HitTokens, AccessTokens: r.AccessTokens, Exact: r.Exact}
+	return beladyKVReplay(events, budget, false)
 }
 
-// BeladyKVReplayBypassOracle is BeladyKVReplayOracle for a cache with admission control:
-// a miss may be declined (bypassed) instead of admitted. BeladyKVReplayOracle models
-// demand paging, so it is the bound for always-admit policies (LRU, cost-aware) but NOT
-// for a policy that can bypass, which can legitimately exceed it. A thin shim over
-// replayoracle.BeladyWithBypass.
 func BeladyKVReplayBypassOracle(events []KVReplayEvent, budget int) KVReplayOracleResult {
-	r := replayoracle.BeladyWithBypass(toReplayEvents(events), budget)
-	return KVReplayOracleResult{HitTokens: r.HitTokens, AccessTokens: r.AccessTokens, Exact: r.Exact}
+	return beladyKVReplay(events, budget, true)
 }
 
-// toReplayEvents projects compute's replay rows onto the shared oracle event type.
-func toReplayEvents(events []KVReplayEvent) []replayoracle.Event {
-	out := make([]replayoracle.Event, len(events))
-	for i, ev := range events {
-		out[i] = replayoracle.Event{SpanID: ev.SpanID, Tokens: ev.Tokens}
+func beladyKVReplay(events []KVReplayEvent, budget int, bypass bool) KVReplayOracleResult {
+	filtered := make([]KVReplayEvent, 0, len(events))
+	access := 0
+	for _, ev := range events {
+		if ev.Tokens > 0 {
+			filtered = append(filtered, ev)
+			access += ev.Tokens
+		}
 	}
-	return out
+	if len(filtered) == 0 {
+		return KVReplayOracleResult{Exact: true}
+	}
+	if budget <= 0 {
+		hits := 0
+		seen := map[int]bool{}
+		for _, ev := range filtered {
+			if seen[ev.SpanID] {
+				hits += ev.Tokens
+			}
+			seen[ev.SpanID] = true
+		}
+		return KVReplayOracleResult{HitTokens: hits, AccessTokens: access, Exact: true}
+	}
+
+	spanIndex := map[int]int{}
+	var spanIDs []int
+	for _, ev := range filtered {
+		if _, ok := spanIndex[ev.SpanID]; !ok {
+			spanIndex[ev.SpanID] = len(spanIDs)
+			spanIDs = append(spanIDs, ev.SpanID)
+		}
+	}
+	if len(spanIDs) > 63 {
+		hits := beladyKVReplayGreedyHits(filtered, budget, bypass)
+		return KVReplayOracleResult{HitTokens: hits, AccessTokens: access, Exact: false}
+	}
+
+	sizes := make([]int, len(spanIDs))
+	for _, ev := range filtered {
+		idx := spanIndex[ev.SpanID]
+		if ev.Tokens > sizes[idx] {
+			sizes[idx] = ev.Tokens
+		}
+	}
+	weights := make(map[uint64]int)
+	maskWeight := func(mask uint64) int {
+		if w, ok := weights[mask]; ok {
+			return w
+		}
+		total := 0
+		m := mask
+		for m != 0 {
+			bit := bits.TrailingZeros64(m)
+			total += sizes[bit]
+			m &^= 1 << uint(bit)
+		}
+		weights[mask] = total
+		return total
+	}
+
+	type key struct {
+		pos  int
+		mask uint64
+	}
+	memo := map[key]int{}
+	var best func(int, uint64) int
+	best = func(pos int, mask uint64) int {
+		if pos >= len(filtered) {
+			return 0
+		}
+		k := key{pos: pos, mask: mask}
+		if v, ok := memo[k]; ok {
+			return v
+		}
+		ev := filtered[pos]
+		idx := spanIndex[ev.SpanID]
+		bit := uint64(1) << uint(idx)
+		if mask&bit != 0 {
+			v := ev.Tokens + best(pos+1, mask)
+			memo[k] = v
+			return v
+		}
+		candidates := mask | bit
+		bestFuture := -1
+		if bypass {
+			bestFuture = best(pos+1, mask)
+		}
+		for sub := candidates; ; sub = (sub - 1) & candidates {
+			if sub&bit != 0 && maskWeight(sub) <= budget {
+				if v := best(pos+1, sub); v > bestFuture {
+					bestFuture = v
+				}
+			}
+			if sub == 0 {
+				break
+			}
+		}
+		if bestFuture < 0 {
+			bestFuture = best(pos+1, mask)
+		}
+		memo[k] = bestFuture
+		return bestFuture
+	}
+
+	return KVReplayOracleResult{HitTokens: best(0, 0), AccessTokens: access, Exact: true}
+}
+
+func beladyKVReplayGreedyHits(events []KVReplayEvent, budget int, bypass bool) int {
+	resident := map[int]int{}
+	residentTokens := 0
+	hits := 0
+	for i, ev := range events {
+		if _, ok := resident[ev.SpanID]; ok {
+			hits += ev.Tokens
+			continue
+		}
+		if bypass && budget > 0 && residentTokens+ev.Tokens > budget && len(resident) > 0 {
+			_, victimDistance := beladyKVFarthestNextUse(events, i+1, resident)
+			if beladyKVNextUseDistance(events, i+1, ev.SpanID) >= victimDistance {
+				continue
+			}
+		}
+		for budget > 0 && residentTokens+ev.Tokens > budget && len(resident) > 0 {
+			victim, _ := beladyKVFarthestNextUse(events, i+1, resident)
+			residentTokens -= resident[victim]
+			delete(resident, victim)
+		}
+		if budget <= 0 || ev.Tokens <= budget {
+			resident[ev.SpanID] = ev.Tokens
+			residentTokens += ev.Tokens
+		}
+	}
+	return hits
+}
+
+func beladyKVFarthestNextUse(events []KVReplayEvent, start int, resident map[int]int) (int, int) {
+	victim := 0
+	bestDistance := -1
+	for id := range resident {
+		distance := beladyKVNextUseDistance(events, start, id)
+		if bestDistance < 0 || distance > bestDistance || (distance == bestDistance && id < victim) {
+			victim, bestDistance = id, distance
+		}
+	}
+	return victim, bestDistance
+}
+
+func beladyKVNextUseDistance(events []KVReplayEvent, start, id int) int {
+	for j := start; j < len(events); j++ {
+		if events[j].SpanID == id {
+			return j - start
+		}
+	}
+	return len(events) + 1
 }
 
 func evictionsPerHit(evictions, hitTokens int) float64 {

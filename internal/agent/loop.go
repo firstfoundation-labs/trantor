@@ -164,6 +164,10 @@ type ArmMetrics struct {
 	ProgressiveStats   *ProgressiveToolStats `json:"progressive_stats,omitempty"`
 	CtxPeak            int                   `json:"ctx_peak,omitempty"`
 	TurnTelemetry      []TurnTelemetry       `json:"turn_telemetry,omitempty"`
+	ModelSwitches      int                   `json:"model_switches,omitempty"`
+	KVPrefixResets     int                   `json:"kv_prefix_resets,omitempty"`
+	FinalPhase         string                `json:"final_phase,omitempty"`
+	Persistent         *PersistentMetrics    `json:"persistent,omitempty"`
 }
 
 // RunResult is the full A/B outcome.
@@ -383,6 +387,9 @@ func execArmedTool(ctx context.Context, tool, rawArgs string) ([]byte, bool, boo
 	}
 	if c.Engine == "" && armedProgressiveTools.Load() {
 		progressiveToolGate{}.Adjudicate(ctx, c)
+	}
+	if c.Engine == "" && persistentControllerFromContext(ctx) != nil {
+		persistentToolGate{}.Adjudicate(ctx, c)
 	}
 	if c.Engine != "" {
 		eng := abi.Engine(c.Engine)
@@ -636,12 +643,22 @@ func runArm(ctx context.Context, task string, trantor bool, maxTurns int, log *[
 	if trantor {
 		m.Arm = "trantor"
 	}
+	if cfg.persistentConfig != nil && cfg.persistentConfig.Enabled {
+		pc, perr := NewPersistentController(*cfg.persistentConfig, task)
+		if perr != nil {
+			return m, perr
+		}
+		cfg.persistent = pc
+		registerPersistentToolRuntime()
+		ctx = withPersistentController(ctx, pc)
+		m.Persistent = pc.Metrics()
+	}
 	if cfg.progressiveSurface != nil {
 		_, _ = ArmProgressiveTools()
 	}
 	var k *kernel.Kernel
 	if trantor {
-		isolated := cfg.taskState != nil || cfg.swarmRuntime != nil || cfg.isolatedPolicy != nil
+		isolated := cfg.taskState != nil || cfg.swarmRuntime != nil || cfg.isolatedPolicy != nil || cfg.persistent != nil
 		configureRuntime(!isolated)
 		if !isolated {
 			if cfg.policySnapshot != nil {
@@ -662,8 +679,8 @@ func runArm(ctx context.Context, task string, trantor bool, maxTurns int, log *[
 			if cfg.isolatedPolicy != nil {
 				policy = *cfg.isolatedPolicy
 			}
-			if cfg.taskState != nil || cfg.swarmRuntime != nil {
-				allow := make(map[string]bool, len(policy.Allow)+5)
+			if cfg.taskState != nil || cfg.swarmRuntime != nil || cfg.persistent != nil {
+				allow := make(map[string]bool, len(policy.Allow)+8)
 				for name, admitted := range policy.Allow {
 					allow[name] = admitted
 				}
@@ -677,6 +694,13 @@ func runArm(ctx context.Context, task string, trantor bool, maxTurns int, log *[
 				if cfg.swarmRuntime != nil {
 					if _, denied := policy.Deny[ToolSwarm]; !denied {
 						allow[ToolSwarm] = true
+					}
+				}
+				if cfg.persistent != nil {
+					for _, name := range persistentToolNames() {
+						if _, denied := policy.Deny[name]; !denied {
+							allow[name] = true
+						}
 					}
 				}
 				policy.Allow = allow
@@ -730,12 +754,24 @@ func runArm(ctx context.Context, task string, trantor bool, maxTurns int, log *[
 		m.ResumedPendingTurn = resume
 	}
 
+	dp, err := newDualPhaseState(cfg.dualPhase)
+	if err != nil {
+		return m, err
+	}
+	if dp != nil {
+		if epModel := dp.router.ActiveEndpoint().Model; epModel != "" {
+			model = epModel
+		}
+		m.FinalPhase = string(dp.router.CurrentPhase())
+	}
+
 	runner := armRunner{
 		cfg:          &cfg,
 		metrics:      &m,
 		trantor:          trantor,
 		kernel:       k,
 		speculation:  sp,
+		dualPhase:    dp,
 		messages:     messages,
 		tools:        tools,
 		progressive:  cfg.progressiveSurface,
@@ -747,6 +783,8 @@ func runArm(ctx context.Context, task string, trantor bool, maxTurns int, log *[
 		task:         task,
 		envelopeSink: cfg.envelopeSink,
 		finish:       newFinishState(cfg.finishProtocol),
+		persistent:   cfg.persistent,
+		spans:        newStepSpanState(cfg),
 	}
 	// Resolve the recoverable-infrastructure re-prompt budget: negative disables the arm
 	// (0 — the historical loop), zero means unset (DefaultInfraRepromptBudget), positive is

@@ -12,8 +12,42 @@ import (
 	"sync"
 	"unsafe"
 
+	"firstfoundation.si/trantor/internal/compute"
 	"firstfoundation.si/trantor/internal/compute/ffi"
 )
+
+var (
+	defaultNVJitLinkMu       sync.Mutex
+	defaultNVJitLinkCompiler *NVJitLinkCompiler
+)
+
+func init() {
+	compute.RegisterNVJitLinkPTXToCubin(compilePTXToCubinViaDefaultNVJitLink)
+}
+
+func compilePTXToCubinViaDefaultNVJitLink(ptx []byte, smArch string, flags []string) ([]byte, string, error) {
+	defaultNVJitLinkMu.Lock()
+	comp := defaultNVJitLinkCompiler
+	if comp == nil {
+		backend, err := OpenNVJitLink()
+		if err != nil {
+			defaultNVJitLinkMu.Unlock()
+			return nil, "", err
+		}
+		comp = NewNVJitLinkCompiler(backend, CacheConfig{})
+		defaultNVJitLinkCompiler = comp
+	}
+	defaultNVJitLinkMu.Unlock()
+
+	res, err := comp.CompilePTX(ptx, NVJitLinkOptions{
+		SMArch: smArch,
+		Flags:  flags,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return res.Cubin, res.InfoLog, nil
+}
 
 var (
 	ErrNoNVJitLink     = errors.New("cudadrv: libnvJitLink library not available")

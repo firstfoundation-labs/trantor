@@ -32,6 +32,10 @@ int fcuda_qwen4moe_argmax_batch_f32(const float *logits, int B, int n, int *h_ou
 int fcuda_qwen4moe_gdn_step_batch_ptrs_f32(const float *qkvz, const float *ba, const float *conv_w, const float *a_log, const float *dt_bias, const float *norm_w, void *const *h_conv_rings, void *const *h_rec_states, const int *h_ring_lens, float *core_out, int B, int n_k_heads, int n_v_heads, int k_dim, int v_dim, int conv_k, float eps, int tiled_v_heads);
 int fcuda_qwen4moe_qsa_step_batch_ptrs_f32(const float *q_raw, const float *k_in, const float *v_in, const float *q_norm_w, const float *k_norm_w, void *const *h_k_caches, void *const *h_v_caches, const int *h_cur_pos, const int *h_pos_t, const int *h_pos_h, const int *h_pos_w, float *attn_out, int B, int n_heads, int n_kv_heads, int head_dim, int rotary_dim, double theta, int sec_h, int sec_w, float eps, int gain1p, int output_gate);
 int fcuda_qwen4moe_ple_dilated_conv_add_batch_ptrs_f32(float *streams, const float *gv, const float *conv_in, const float *conv_w, void *const *h_conv_rings, const int *h_ring_lens, int B, int hc_dim, int conv_k, int dilation);
+void fcuda_qwen4moe_batch_graph_reset(void);
+int fcuda_qwen4moe_batch_graph_begin_capture(int B, const int *h_cur_pos, const int *h_pos_t, const int *h_pos_h, const int *h_pos_w);
+int fcuda_qwen4moe_batch_graph_end_capture(void);
+int fcuda_qwen4moe_batch_graph_launch(int B, const int *h_cur_pos, const int *h_pos_t, const int *h_pos_h, const int *h_pos_w);
 
 #ifdef __cplusplus
 }

@@ -51,3 +51,68 @@ func Base(p string) string {
 	}
 	return p
 }
+
+func DualEnv(getenv func(string) string, primary, legacy string) string {
+	if getenv == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(getenv(legacy))
+}
+
+func pathExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func dualSubPath(base, primarySub, legacySub string, rel ...string) string {
+	primaryParts := make([]string, 0, 2+len(rel))
+	legacyParts := make([]string, 0, 2+len(rel))
+	if base != "" {
+		primaryParts = append(primaryParts, base)
+		legacyParts = append(legacyParts, base)
+	}
+	primaryParts = append(primaryParts, primarySub)
+	legacyParts = append(legacyParts, legacySub)
+	primaryParts = append(primaryParts, rel...)
+	legacyParts = append(legacyParts, rel...)
+	primary := filepath.Join(primaryParts...)
+	legacy := filepath.Join(legacyParts...)
+	if pathExists(primary) {
+		return primary
+	}
+	if pathExists(legacy) {
+		return legacy
+	}
+	return primary
+}
+
+func DualUserConfigPath(rel ...string) string {
+	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return dualSubPath(dir, "trantor", "trantor", rel...)
+	}
+	return DualWorkspaceDotPath("", rel...)
+}
+
+func DualUserCachePath(rel ...string) string {
+	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return dualSubPath(dir, "trantor", "trantor", rel...)
+	}
+	return ""
+}
+
+func DualHomeDotPath(rel ...string) string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return dualSubPath(home, ".trantor", ".trantor", rel...)
+	}
+	return ""
+}
+
+func DualWorkspaceDotPath(root string, rel ...string) string {
+	return dualSubPath(strings.TrimSpace(root), ".trantor", ".trantor", rel...)
+}

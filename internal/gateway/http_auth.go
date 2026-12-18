@@ -18,13 +18,14 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		if !s.enforceAuthScope(w, r) {
 			return
 		}
-		if requiresRequestOutcomeAuth(r) || ((s.requireKey != "" || s.keyset != nil) && !s.authExempt(r)) {
+		ks := s.activeKeyset()
+		if requiresRequestOutcomeAuth(r) || ((s.requireKey != "" || ks != nil) && !s.authExempt(r)) {
 			tok, ok := gatewayCredential(r)
 			got := sha256.Sum256([]byte(tok))
 			authed := ok && s.requireKey != "" && subtle.ConstantTimeCompare(got[:], want[:]) == 1
 			principal := ""
 			if ok {
-				if p, sc, matched := s.keyset.lookupScoped(tok); matched {
+				if p, sc, matched := ks.lookupScoped(tok); matched {
 					authed = true
 					principal = p
 					if sc&keyScopeAdmin == 0 && operatorPlaneRoute(r.URL.Path) {
@@ -43,9 +44,9 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			if principal != "" {
 				r = r.WithContext(WithPrincipal(r.Context(), principal))
 			}
-		} else if s.keyset != nil {
+		} else if ks != nil {
 			if tok, ok := gatewayCredential(r); ok {
-				if p, _, matched := s.keyset.lookupScoped(tok); matched {
+				if p, _, matched := ks.lookupScoped(tok); matched {
 					r = r.WithContext(WithPrincipal(r.Context(), p))
 				}
 			}
@@ -63,7 +64,7 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) authExempt(r *http.Request) bool {
-	if isControlDirectivePath(r.URL.Path) {
+	if isControlDirectivePath(r.URL.Path) || operatorPlaneRoute(r.URL.Path) {
 		return false
 	}
 	if r.URL.Path == gatewayauth.KeyProofPath {
@@ -159,7 +160,7 @@ func gatewayCredential(r *http.Request) (string, bool) {
 	if k := r.Header.Get("X-Api-Key"); k != "" {
 		return k, true
 	}
-	if isControlDirectivePath(r.URL.Path) {
+	if isControlDirectivePath(r.URL.Path) || operatorPlaneRoute(r.URL.Path) {
 		return "", false
 	}
 	if g := r.Header.Get("X-Goog-Api-Key"); g != "" {

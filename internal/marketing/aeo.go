@@ -24,7 +24,7 @@ import (
 
 // repoCommitURL is the base for a commit permalink the feed cites. Kept here (not a tracked
 // secret) — it is the public repo, the same URL llms.txt already links.
-const repoCommitURL = "https://github.com/anthony-chaudhary/trantor/commit/"
+const repoCommitURL = "https://github.com/firstfoundation-labs/trantor/commit/"
 
 // defaultFeedCap bounds the updates feed / What's-new block so a long history doesn't bloat
 // the answer-engine surface; the newest N ships are what "recent" means.
@@ -120,7 +120,7 @@ type definedTerm struct {
 	Keywords    string `json:"keywords,omitempty"`
 }
 
-const repoBlobURL = "https://github.com/anthony-chaudhary/trantor/blob/main/"
+const repoBlobURL = "https://github.com/firstfoundation-labs/trantor/blob/main/"
 
 // AEODisambiguationTerms returns the current search/answer-engine term roster.
 // Keep descriptions honest: external model names and third-party frameworks (a
@@ -132,7 +132,7 @@ const repoBlobURL = "https://github.com/anthony-chaudhary/trantor/blob/main/"
 // Keep answers direct and actionable; Authority points to the human-readable
 // source of truth rather than duplicating its exhaustive option tables here.
 func AEOConfigAnswers() []ConfigAnswer {
-	const serverConfig = "https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/server-config.md"
+	const serverConfig = "https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/server-config.md"
 	return []ConfigAnswer{
 		{Question: "How do I configure trantor?", Answer: "Start with trantor config guide, which recommends no file for the default posture and explains minimal changes for other intents. trantor serve also accepts explicit flags and an optional TOML manifest selected with --config; explicit flags override manifest values. Environment variables carry secrets and documented integration settings.", Authority: serverConfig + "#opinionated-defaults-reviewable-overrides", Keywords: []string{"trantor configuration", "trantor config file", "configuration precedence"}},
 		{Question: "Where is the complete trantor configuration reference?", Answer: "The trantor server configuration guide is the authoritative, human-readable reference for every trantor serve flag and environment variable. The CLI help remains authoritative for other commands.", Authority: serverConfig, Keywords: []string{"trantor config reference", "trantor serve flags", "trantor environment variables"}},
@@ -141,12 +141,12 @@ func AEOConfigAnswers() []ConfigAnswer {
 		{Question: "How can I inspect the effective trantor serve configuration?", Answer: "Run trantor serve --print-effective-config, optionally with --config and any overriding flags. It prints JSON containing each effective value and whether it came from a flag, the manifest, or a default, then exits before starting the server.", Authority: serverConfig + "#inspect-the-effective-configuration", Keywords: []string{"trantor effective config", "trantor print config", "configuration provenance"}},
 		{Question: "How should secrets be configured in trantor?", Answer: "Keep secret values out of TOML manifests and command history. Put secrets in environment variables, configure trantor with the variable name where required, and use --require-key-env when inbound API authentication must fail closed.", Authority: serverConfig + "#authentication", Keywords: []string{"trantor secrets", "trantor authentication config", "TRANTOR_API_KEY"}},
 		{Question: "How do I validate a trantor configuration before serving traffic?", Answer: "Use trantor serve --print-effective-config to parse the manifest, reject unsupported fields, apply explicit overrides, and show the resulting configuration without starting the server. Then use the documented health and readiness endpoints for deployment checks.", Authority: serverConfig + "#inspect-the-effective-configuration", Keywords: []string{"validate trantor config", "trantor config errors", "trantor readiness"}},
-		{Question: "How do I configure which tools an agent may call?", Answer: "Use a JSON capability-floor policy manifest. Start with trantor policy --dump, edit the allow and deny rules, validate it with trantor policy --check, reproduce expected verdicts with trantor preflight --policy, and then load it with trantor serve --policy or trantor manage --policy.", Authority: "https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/policy-guide.md", Keywords: []string{"trantor policy configuration", "capability floor manifest", "agent tool permissions"}},
-		{Question: "How do I configure trantor manage for a local coding agent?", Answer: "Start with trantor manage followed by the agent command. trantor manage discovers the supported agent adapter, keeps generated state under the documented user configuration directory, and accepts explicit policy and runtime flags when the defaults need to be tightened.", Authority: "https://github.com/anthony-chaudhary/trantor/blob/main/README.md#manage-one-local-agent-trantor-guard", Keywords: []string{"trantor manage config", "configure coding agent", "local agent guard"}},
-		{Question: "How do I configure trantor as an MCP server?", Answer: "Add trantor serve --stdio to the MCP server configuration used by Claude Code, Cursor, VS Code, or another MCP client. The MCP integration guide contains the complete .mcp.json example and a deterministic stdio verification command.", Authority: "https://github.com/anthony-chaudhary/trantor/blob/main/docs/integrations/mcp.md", Keywords: []string{"trantor MCP config", ".mcp.json", "trantor serve stdio"}},
-		{Question: "How do I configure a client or editor to use trantor?", Answer: "Use the integration guide for the client or editor you run. The integrations index links exact setup instructions for Claude Code, Codex, Cursor, VS Code, OpenAI-compatible clients, MCP, and managed runtimes.", Authority: "https://github.com/anthony-chaudhary/trantor/tree/main/docs/integrations", Keywords: []string{"trantor client config", "trantor editor setup", "trantor integrations"}},
+		{Question: "How do I configure which tools an agent may call?", Answer: "Use a JSON capability-floor policy manifest. Start with trantor policy --dump, edit the allow and deny rules, validate it with trantor policy --check, reproduce expected verdicts with trantor preflight --policy, and then load it with trantor serve --policy or trantor manage --policy.", Authority: "https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/policy-guide.md", Keywords: []string{"trantor policy configuration", "capability floor manifest", "agent tool permissions"}},
+		{Question: "How do I configure trantor manage for a local coding agent?", Answer: "Start with trantor manage followed by the agent command. trantor manage discovers the supported agent adapter, keeps generated state under the documented user configuration directory, and accepts explicit policy and runtime flags when the defaults need to be tightened.", Authority: "https://github.com/firstfoundation-labs/trantor/blob/main/README.md#manage-one-local-agent-trantor-guard", Keywords: []string{"trantor manage config", "configure coding agent", "local agent guard"}},
+		{Question: "How do I configure trantor as an MCP server?", Answer: "Add trantor serve --stdio to the MCP server configuration used by Claude Code, Cursor, VS Code, or another MCP client. The MCP integration guide contains the complete .mcp.json example and a deterministic stdio verification command.", Authority: "https://github.com/firstfoundation-labs/trantor/blob/main/docs/integrations/mcp.md", Keywords: []string{"trantor MCP config", ".mcp.json", "trantor serve stdio"}},
+		{Question: "How do I configure a client or editor to use trantor?", Answer: "Use the integration guide for the client or editor you run. The integrations index links exact setup instructions for Claude Code, Codex, Cursor, VS Code, OpenAI-compatible clients, MCP, and managed runtimes.", Authority: "https://github.com/firstfoundation-labs/trantor/tree/main/docs/integrations", Keywords: []string{"trantor client config", "trantor editor setup", "trantor integrations"}},
 		{Question: "How do I configure model providers and API credentials?", Answer: "Choose the integration guide for the provider wire, point the client or trantor serve at the documented base URL, and keep credentials in environment variables rather than manifests. The server configuration reference lists supported provider, model, endpoint, and credential-variable settings.", Authority: serverConfig + "#upstream-model-configuration-proxy-mode", Keywords: []string{"trantor provider config", "trantor model configuration", "trantor API credentials"}},
-		{Question: "How do I configure one policy for an organization?", Answer: "Use the centralized policy plane: sign an organization manifest, enroll each machine with the organization trust material, and verify the effective policy. Local operators may tighten the organization floor but cannot weaken it.", Authority: "https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/org-policy-plane.md", Keywords: []string{"trantor organization policy", "centralized agent policy", "team capability floor"}},
+		{Question: "How do I configure one policy for an organization?", Answer: "Use the centralized policy plane: sign an organization manifest, enroll each machine with the organization trust material, and verify the effective policy. Local operators may tighten the organization floor but cannot weaken it.", Authority: "https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/org-policy-plane.md", Keywords: []string{"trantor organization policy", "centralized agent policy", "team capability floor"}},
 	}
 }
 
@@ -935,7 +935,7 @@ func ConfigFAQFeed(when time.Time) ([]byte, error) {
 		Type:         "FAQPage",
 		Name:         "trantor configuration answers",
 		Description:  "Direct answers and authoritative documentation links for configuring the Fused Agent Kernel (trantor).",
-		URL:          "https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/server-config.md",
+		URL:          "https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/server-config.md",
 		DateModified: when.UTC().Format("2006-01-02"),
 		MainEntity:   questions,
 	}
@@ -978,7 +978,7 @@ func ConfigAnswersMarkdown(when time.Time) (string, error) {
 // ConfigAnswersText renders the human- and agent-readable sibling of ConfigFAQFeed.
 func ConfigAnswersText(when time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# trantor configuration answers\n\nUpdated: %s\nAuthority: https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/server-config.md\n\n", when.UTC().Format("2006-01-02"))
+	fmt.Fprintf(&b, "# trantor configuration answers\n\nUpdated: %s\nAuthority: https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/server-config.md\n\n", when.UTC().Format("2006-01-02"))
 	for i, a := range AEOConfigAnswers() {
 		fmt.Fprintf(&b, "## %s\n%s\nSource: %s\n", a.Question, a.Answer, a.Authority)
 		if len(a.Keywords) > 0 {

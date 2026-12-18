@@ -19,12 +19,21 @@ const (
 )
 
 var (
-	ErrSlotABIMissingKernel = errors.New("cubinelf: target kernel not found")
-	ErrSlotABIMissingNVInfo = errors.New("cubinelf: target .nv.info section not found")
-	ErrSlotABIParamMismatch = errors.New("cubinelf: kernel parameter layout does not match FakSlotArgPack")
-	ErrSlotABICDPForbidden  = errors.New("cubinelf: CUDA dynamic parallelism is forbidden in slot kernels")
-	ErrSlotABIPTXInvalid    = errors.New("cubinelf: invalid PTX kernel image")
+	ErrSlotABIMissingKernel    = errors.New("cubinelf: target kernel not found")
+	ErrSlotABIMissingNVInfo    = errors.New("cubinelf: target .nv.info section not found")
+	ErrSlotABIParamMismatch    = errors.New("cubinelf: kernel parameter layout does not match FakSlotArgPack")
+	ErrSlotABICDPForbidden     = errors.New("cubinelf: CUDA dynamic parallelism is forbidden in slot kernels")
+	ErrSlotABIPTXInvalid       = errors.New("cubinelf: invalid PTX kernel image")
+	ErrSlotABISpillForbidden   = errors.New("cubinelf: local stack frame / register spill is forbidden in slot kernels")
+	ErrSlotABIRegCountExceeded = errors.New("cubinelf: register count exceeds slot cap")
+	ErrSlotABISMArchMismatch   = errors.New("cubinelf: target SM architecture mismatch")
 )
+
+type SlotABIPolicy struct {
+	RequireZeroSpill bool
+	MaxRegCount      uint32
+	ExpectedSMArch   uint32
+}
 
 type SlotParamSpec struct {
 	Ordinal uint16 `json:"ordinal"`
@@ -34,14 +43,19 @@ type SlotParamSpec struct {
 }
 
 type SlotABIReport struct {
-	Format     string          `json:"format"`
-	Entry      string          `json:"entry"`
-	SMArch     uint32          `json:"sm_arch,omitempty"`
-	Params     []SlotParamSpec `json:"params,omitempty"`
-	HasCDP     bool            `json:"has_cdp"`
-	CDPSymbols []string        `json:"cdp_symbols,omitempty"`
-	Passed     bool            `json:"passed"`
-	Violations []string        `json:"violations,omitempty"`
+	Format      string          `json:"format"`
+	Entry       string          `json:"entry"`
+	SMArch      uint32          `json:"sm_arch,omitempty"`
+	FrameSize   uint32          `json:"frame_size"`
+	HasFrame    bool            `json:"has_frame,omitempty"`
+	RegCount    uint32          `json:"reg_count,omitempty"`
+	HasRegCount bool            `json:"has_reg_count,omitempty"`
+	HasLocalMem bool            `json:"has_local_mem,omitempty"`
+	Params      []SlotParamSpec `json:"params,omitempty"`
+	HasCDP      bool            `json:"has_cdp"`
+	CDPSymbols  []string        `json:"cdp_symbols,omitempty"`
+	Passed      bool            `json:"passed"`
+	Violations  []string        `json:"violations,omitempty"`
 }
 
 func FakSlotArgPackLayout() []SlotParamSpec {
@@ -77,13 +91,21 @@ func isForbiddenCDPSymbol(name string) bool {
 }
 
 func VerifyImageSlotABI(image []byte, entry string) (SlotABIReport, error) {
+	return VerifyImageSlotABIWithPolicy(image, entry, SlotABIPolicy{})
+}
+
+func VerifyImageSlotABIWithPolicy(image []byte, entry string, policy SlotABIPolicy) (SlotABIReport, error) {
 	if len(image) >= 4 && image[0] == 0x7f && image[1] == 'E' && image[2] == 'L' && image[3] == 'F' {
-		return VerifyCubinSlotABI(image, entry)
+		return VerifyCubinSlotABIWithPolicy(image, entry, policy)
 	}
-	return VerifyPTXSlotABI(image, entry)
+	return VerifyPTXSlotABIWithPolicy(image, entry, policy)
 }
 
 func VerifyCubinSlotABI(raw []byte, entry string) (SlotABIReport, error) {
+	return VerifyCubinSlotABIWithPolicy(raw, entry, SlotABIPolicy{})
+}
+
+func VerifyCubinSlotABIWithPolicy(raw []byte, entry string, policy SlotABIPolicy) (SlotABIReport, error) {
 	c, err := OpenCubin(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		return SlotABIReport{
@@ -93,10 +115,14 @@ func VerifyCubinSlotABI(raw []byte, entry string) (SlotABIReport, error) {
 		}, err
 	}
 	defer c.Close()
-	return VerifyOpenedCubinSlotABI(c, entry)
+	return VerifyOpenedCubinSlotABIWithPolicy(c, entry, policy)
 }
 
 func VerifyOpenedCubinSlotABI(c *Cubin, entry string) (SlotABIReport, error) {
+	return VerifyOpenedCubinSlotABIWithPolicy(c, entry, SlotABIPolicy{})
+}
+
+func VerifyOpenedCubinSlotABIWithPolicy(c *Cubin, entry string, policy SlotABIPolicy) (SlotABIReport, error) {
 	entry = strings.TrimSpace(entry)
 	if c == nil || c.File == nil {
 		return SlotABIReport{
@@ -126,21 +152,25 @@ func VerifyOpenedCubinSlotABI(c *Cubin, entry string) (SlotABIReport, error) {
 		return report, err
 	}
 
+	kernelSymIdx := findCubinKernelSymbolIndex(c, resolvedEntry)
+
 	cdpSeen := make(map[string]struct{})
-	rawParams, kernelCDP, err := scanCubinNVInfoSection(c, kernelNVInfo, true)
+	kernelMeta, err := scanCubinNVInfoSection(c, kernelNVInfo, true, kernelSymIdx)
 	if err != nil {
 		report.Violations = append(report.Violations, err.Error())
 		return report, err
 	}
-	recordCDPFinding(&report, cdpSeen, kernelCDP, kernelNVInfo.Name)
+	recordCDPFinding(&report, cdpSeen, kernelMeta.cdpAttrs, kernelNVInfo.Name)
+	mergeCubinNVInfoMeta(&report, kernelMeta)
 
 	if globalNVInfo := findCubinNVInfoSection(c, nvInfoGlobalSection); globalNVInfo != nil && globalNVInfo != kernelNVInfo {
-		_, globalCDP, err := scanCubinNVInfoSection(c, globalNVInfo, false)
+		globalMeta, err := scanCubinNVInfoSection(c, globalNVInfo, false, kernelSymIdx)
 		if err != nil {
 			report.Violations = append(report.Violations, err.Error())
 			return report, err
 		}
-		recordCDPFinding(&report, cdpSeen, globalCDP, globalNVInfo.Name)
+		recordCDPFinding(&report, cdpSeen, globalMeta.cdpAttrs, globalNVInfo.Name)
+		mergeCubinNVInfoMeta(&report, globalMeta)
 	}
 
 	symCDP, err := scanCubinSymbolTables(c)
@@ -150,11 +180,13 @@ func VerifyOpenedCubinSlotABI(c *Cubin, entry string) (SlotABIReport, error) {
 	}
 	recordCDPFinding(&report, cdpSeen, symCDP, "symtab")
 
-	sortedParams, paramViolations := validateSlotParamSpecs(rawParams)
+	sortedParams, paramViolations := validateSlotParamSpecs(kernelMeta.params)
 	report.Params = sortedParams
 	report.Violations = append(report.Violations, paramViolations...)
 
-	finalErr := finalizeSlotABIError(report.HasCDP, report.CDPSymbols, paramViolations)
+	policyErrs := evaluateSlotABIPolicy(&report, policy, true)
+
+	finalErr := finalizeSlotABIError(report.HasCDP, report.CDPSymbols, paramViolations, policyErrs)
 	report.Passed = finalErr == nil
 	return report, finalErr
 }
@@ -201,36 +233,94 @@ func findCubinNVInfoSection(c *Cubin, name string) *elf.Section {
 	return fallback
 }
 
-func scanCubinNVInfoSection(c *Cubin, sec *elf.Section, collectParams bool) ([]SlotParamSpec, []string, error) {
+type cubinNVInfoScan struct {
+	params      []SlotParamSpec
+	cdpAttrs    []string
+	frameSize   uint32
+	hasFrame    bool
+	regCount    uint32
+	hasRegCount bool
+}
+
+func findCubinKernelSymbolIndex(c *Cubin, entry string) uint32 {
+	syms, err := c.File.Symbols()
+	if err != nil {
+		return 0
+	}
+	for i, sym := range syms {
+		if sym.Name == entry {
+			return uint32(i + 1)
+		}
+	}
+	return 0
+}
+
+func mergeCubinNVInfoMeta(report *SlotABIReport, meta cubinNVInfoScan) {
+	if meta.hasFrame {
+		if !report.HasFrame || meta.frameSize > report.FrameSize {
+			report.FrameSize = meta.frameSize
+		}
+		report.HasFrame = true
+	}
+	if meta.hasRegCount {
+		if !report.HasRegCount || meta.regCount > report.RegCount {
+			report.RegCount = meta.regCount
+		}
+		report.HasRegCount = true
+	}
+}
+
+func scanCubinNVInfoSection(c *Cubin, sec *elf.Section, isKernelSection bool, kernelSymIdx uint32) (cubinNVInfoScan, error) {
 	raw, err := c.SectionBytes(sec)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", sec.Name, err)
+		return cubinNVInfoScan{}, fmt.Errorf("%s: %w", sec.Name, err)
 	}
-	var params []SlotParamSpec
-	var cdpAttrs []string
+	var out cubinNVInfoScan
 	for entry, iterErr := range IterNVInfo(raw) {
 		if iterErr != nil {
-			return nil, nil, fmt.Errorf("%s: %w", sec.Name, iterErr)
+			return cubinNVInfoScan{}, fmt.Errorf("%s: %w", sec.Name, iterErr)
 		}
 		switch entry.Attr {
 		case EIATTR_KPARAM_INFO:
-			if !collectParams {
+			if !isKernelSection {
 				continue
 			}
 			kp, decErr := DecodeKParamInfo(entry)
 			if decErr != nil {
-				return nil, nil, fmt.Errorf("%s: %w", sec.Name, decErr)
+				return cubinNVInfoScan{}, fmt.Errorf("%s: %w", sec.Name, decErr)
 			}
-			params = append(params, SlotParamSpec{
+			out.params = append(out.params, SlotParamSpec{
 				Ordinal: kp.Ordinal,
 				Offset:  kp.Offset,
 				Size:    kp.Size,
 			})
+		case EIATTR_FRAME_SIZE:
+			fs, decErr := DecodeFrameSize(entry)
+			if decErr != nil {
+				return cubinNVInfoScan{}, fmt.Errorf("%s: %w", sec.Name, decErr)
+			}
+			if isKernelSection || kernelSymIdx == 0 || fs.SymbolIndex == 0 || fs.SymbolIndex == kernelSymIdx {
+				if !out.hasFrame || fs.FrameSize > out.frameSize {
+					out.frameSize = fs.FrameSize
+				}
+				out.hasFrame = true
+			}
+		case EIATTR_REGCOUNT:
+			rc, decErr := DecodeRegCount(entry)
+			if decErr != nil {
+				return cubinNVInfoScan{}, fmt.Errorf("%s: %w", sec.Name, decErr)
+			}
+			if isKernelSection || kernelSymIdx == 0 || rc.SymbolIndex == 0 || rc.SymbolIndex == kernelSymIdx {
+				if !out.hasRegCount || rc.RegCount > out.regCount {
+					out.regCount = rc.RegCount
+				}
+				out.hasRegCount = true
+			}
 		case EIATTR_NEED_CNP_WRAPPER, EIATTR_NEED_CNP_PATCH:
-			cdpAttrs = append(cdpAttrs, entry.Attr.String())
+			out.cdpAttrs = append(out.cdpAttrs, entry.Attr.String())
 		}
 	}
-	return params, cdpAttrs, nil
+	return out, nil
 }
 
 func scanCubinSymbolTables(c *Cubin) ([]string, error) {
@@ -313,7 +403,44 @@ func validateSlotParamSpecs(params []SlotParamSpec) ([]SlotParamSpec, []string) 
 	return sorted, violations
 }
 
-func finalizeSlotABIError(hasCDP bool, cdpSymbols []string, paramViolations []string) error {
+func evaluateSlotABIPolicy(report *SlotABIReport, policy SlotABIPolicy, isCubin bool) []error {
+	var errs []error
+	if policy.RequireZeroSpill {
+		if isCubin && report.FrameSize > 0 {
+			msg := fmt.Sprintf("EIATTR_FRAME_SIZE=%d > 0", report.FrameSize)
+			report.Violations = append(report.Violations, msg)
+			errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABISpillForbidden, msg))
+		}
+		if !isCubin && report.HasLocalMem {
+			msg := "PTX uses .local / local memory spill"
+			report.Violations = append(report.Violations, msg)
+			errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABISpillForbidden, msg))
+		}
+	}
+	if policy.MaxRegCount > 0 && report.HasRegCount && report.RegCount > policy.MaxRegCount {
+		msg := fmt.Sprintf("EIATTR_REGCOUNT=%d exceeds cap %d", report.RegCount, policy.MaxRegCount)
+		report.Violations = append(report.Violations, msg)
+		errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABIRegCountExceeded, msg))
+	}
+	if policy.ExpectedSMArch > 0 {
+		if isCubin {
+			if report.SMArch != policy.ExpectedSMArch {
+				msg := fmt.Sprintf("cubin sm_%d != required sm_%d", report.SMArch, policy.ExpectedSMArch)
+				report.Violations = append(report.Violations, msg)
+				errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABISMArchMismatch, msg))
+			}
+		} else {
+			if report.SMArch == 0 || report.SMArch > policy.ExpectedSMArch {
+				msg := fmt.Sprintf("PTX target sm_%d incompatible with device sm_%d", report.SMArch, policy.ExpectedSMArch)
+				report.Violations = append(report.Violations, msg)
+				errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABISMArchMismatch, msg))
+			}
+		}
+	}
+	return errs
+}
+
+func finalizeSlotABIError(hasCDP bool, cdpSymbols []string, paramViolations []string, extraErrs []error) error {
 	var errs []error
 	if hasCDP {
 		errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABICDPForbidden, strings.Join(cdpSymbols, ", ")))
@@ -321,6 +448,7 @@ func finalizeSlotABIError(hasCDP bool, cdpSymbols []string, paramViolations []st
 	if len(paramViolations) > 0 {
 		errs = append(errs, fmt.Errorf("%w: %s", ErrSlotABIParamMismatch, strings.Join(paramViolations, "; ")))
 	}
+	errs = append(errs, extraErrs...)
 	switch len(errs) {
 	case 0:
 		return nil
@@ -332,6 +460,10 @@ func finalizeSlotABIError(hasCDP bool, cdpSymbols []string, paramViolations []st
 }
 
 func VerifyPTXSlotABI(ptx []byte, entry string) (SlotABIReport, error) {
+	return VerifyPTXSlotABIWithPolicy(ptx, entry, SlotABIPolicy{})
+}
+
+func VerifyPTXSlotABIWithPolicy(ptx []byte, entry string, policy SlotABIPolicy) (SlotABIReport, error) {
 	entry = strings.TrimSpace(entry)
 	report := SlotABIReport{
 		Format: "ptx",
@@ -356,6 +488,7 @@ func VerifyPTXSlotABI(ptx []byte, entry string) (SlotABIReport, error) {
 	}
 
 	report.SMArch = parsePTXSMArch(cleanPTX)
+	report.HasLocalMem = scanPTXLocalSpill(cleanPTX)
 
 	cdpSeen := make(map[string]struct{})
 	recordCDPFinding(&report, cdpSeen, scanPTXCDPSymbols(cleanPTX), "ptx")
@@ -384,9 +517,36 @@ func VerifyPTXSlotABI(ptx []byte, entry string) (SlotABIReport, error) {
 	report.Params = sortedParams
 	report.Violations = append(report.Violations, allParamViolations...)
 
-	finalErr := finalizeSlotABIError(report.HasCDP, report.CDPSymbols, allParamViolations)
+	policyErrs := evaluateSlotABIPolicy(&report, policy, false)
+
+	finalErr := finalizeSlotABIError(report.HasCDP, report.CDPSymbols, allParamViolations, policyErrs)
 	report.Passed = finalErr == nil
 	return report, finalErr
+}
+
+func scanPTXLocalSpill(cleanPTX string) bool {
+	for i := 0; i < len(cleanPTX); {
+		if cleanPTX[i] == '"' {
+			i = skipPTXString(cleanPTX, i)
+			continue
+		}
+		if cleanPTX[i] == '.' && (i == 0 || !isPTXIdentOrDotByte(cleanPTX[i-1])) {
+			if strings.HasPrefix(cleanPTX[i:], ".local") &&
+				(i+len(".local") == len(cleanPTX) || !isPTXIdentByte(cleanPTX[i+len(".local")])) {
+				return true
+			}
+		}
+		if (cleanPTX[i] == 'l' || cleanPTX[i] == 's') && (i == 0 || !isPTXIdentOrDotByte(cleanPTX[i-1])) {
+			if strings.HasPrefix(cleanPTX[i:], "ld.local") || strings.HasPrefix(cleanPTX[i:], "st.local") {
+				end := i + len("ld.local")
+				if end == len(cleanPTX) || !isPTXIdentByte(cleanPTX[end]) {
+					return true
+				}
+			}
+		}
+		i++
+	}
+	return false
 }
 
 func joinWithCDPError(hasCDP bool, cdpSymbols []string, err error) error {

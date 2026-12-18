@@ -29,3 +29,11 @@ Hardware Abstraction Layer (`Backend`), tensor `Dtype` dispatch, FlashAttention-
 go test -count=1 -short ./internal/compute/layoutcontract/...
 go test -count=1 -short ./internal/compute -run "TestFlashAttentionOnlineSoftmax|TestResolveCUDAHotReloadShape|TestHotReloadSlotCatalogCompleteness|TestValidateHotReloadHWWitness|TestPrefillCostModelStructure|TestNVArchTable|TestDeviceTopKTruncationMatchesHostOracle|TestVulkanDecodePriorityBetweenPrefillChunks"
 ```
+
+## Compiler & SASS Toolchain Moved to `trantor-tir`
+
+Standalone pure-Go compiler, verifier, and SASS/MSL toolchain packages live in `firstfoundation-labs/trantor-tir` (`../trantor-tir`, `GOWORK=off`, zero CGo). `trantor-lab` integrates strictly across versioned JSON/PTX/cubin artifact seams until `firstfoundation.si/tir` is published:
+
+- **Moved & reaped after `7be6fdfa9` (0 callers in `trantor-lab`; git history preserved at `7be6fdfa9`):** `cubinstrip`, `sasstables`, `sassopt`, `gocubin`, `gokernel` → canonical `trantor-tir` packages.
+- **Ported to `trantor-tir`, retained as temporary runtime/CLI seams (`trantor-lab`):** `cubinelf`, `cubinjit`, `layoutcontract`, `mslaudit`, `sasscorpus`, `sassprobe`, `sassaudit`, `sassmodel` (active callers in `trantor-engine`, `trantor-dev`, `trantor engine reload`, `cudadrv`, `graphswap`, `sassclimb`).
+- **Canonical `trantor-lab` runtime seams (artifact consumers):** `internal/compute/tir_canary.go`, `internal/compute/tir_row_launcher.go`, `internal/compute/cudadrv`, `internal/compute/ffi`, `internal/compute/graphswap`, `internal/compute/graphswapc`, `internal/cybermask`, `pkg/enginekit/climb/killgate`.

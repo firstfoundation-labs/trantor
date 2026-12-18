@@ -19,6 +19,7 @@ type ScalarConfig struct {
 	CompletionDeadlineMs    uint32 `json:"completion_deadline_ms"`
 	StreamProgressTimeoutMs uint32 `json:"stream_progress_timeout_ms"`
 	MaxWaitingSeqs          uint32 `json:"max_waiting_seqs"`
+	MaxTotalTokens          int    `json:"max_total_tokens,omitempty"`
 	CompactHistoryBudget    int    `json:"compact_history_budget"`
 	CompactAnchorHead       int    `json:"compact_anchor_head"`
 	LogLevel                string `json:"log_level"`
@@ -33,6 +34,7 @@ type ScalarConfigPatch struct {
 	CompletionDeadlineMs    *uint32 `json:"completion_deadline_ms,omitempty"`
 	StreamProgressTimeoutMs *uint32 `json:"stream_progress_timeout_ms,omitempty"`
 	MaxWaitingSeqs          *uint32 `json:"max_waiting_seqs,omitempty"`
+	MaxTotalTokens          *int    `json:"max_total_tokens,omitempty"`
 	CompactHistoryBudget    *int    `json:"compact_history_budget,omitempty"`
 	CompactAnchorHead       *int    `json:"compact_anchor_head,omitempty"`
 	LogLevel                *string `json:"log_level,omitempty"`
@@ -64,6 +66,9 @@ func (c *ScalarConfig) Validate() error {
 	}
 	if c.MaxWaitingSeqs > maxWaitingSeqsCeiling {
 		return errors.New("max_waiting_seqs exceeds ceiling of 1000000")
+	}
+	if c.MaxTotalTokens < 0 {
+		return errors.New("max_total_tokens must be >= 0")
 	}
 	if c.CompactHistoryBudget < 0 || c.CompactHistoryBudget > maxCompactHistoryBudgetTokens {
 		return errors.New("compact_history_budget must be between 0 and 10000000")
@@ -99,6 +104,7 @@ func (s *Server) VersionedConfig() VersionedScalarConfig {
 			CompactHistoryBudget: s.compactHistoryBudget,
 			CompactAnchorHead:    anchor,
 			MaxWaitingSeqs:       defaultMaxWaitingSeqs,
+			MaxTotalTokens:       s.MaxTotalTokens(),
 			LogLevel:             "info",
 		},
 	}
@@ -134,6 +140,9 @@ func (s *Server) PatchScalarConfig(patch ScalarConfigPatch) (*ScalarConfig, uint
 	if patch.MaxWaitingSeqs != nil {
 		next.MaxWaitingSeqs = *patch.MaxWaitingSeqs
 	}
+	if patch.MaxTotalTokens != nil {
+		next.MaxTotalTokens = *patch.MaxTotalTokens
+	}
 	if patch.CompactHistoryBudget != nil {
 		next.CompactHistoryBudget = *patch.CompactHistoryBudget
 	}
@@ -147,6 +156,11 @@ func (s *Server) PatchScalarConfig(patch ScalarConfigPatch) (*ScalarConfig, uint
 	if err := next.Validate(); err != nil {
 		return nil, 0, err
 	}
+	if patch.MaxTotalTokens != nil {
+		if err := s.CheckMaxTotalTokens(next.MaxTotalTokens); err != nil {
+			return nil, 0, err
+		}
+	}
 
 	newEpoch := cur.Epoch + 1
 	nextVersioned := &VersionedScalarConfig{
@@ -155,7 +169,9 @@ func (s *Server) PatchScalarConfig(patch ScalarConfigPatch) (*ScalarConfig, uint
 	}
 	s.versionedConfig.Store(nextVersioned)
 
-	// Propagate dynamic updates to admission controller under lock
+	if patch.MaxTotalTokens != nil {
+		s.SetMaxTotalTokens(next.MaxTotalTokens)
+	}
 	s.admissionMu.RLock()
 	ctl := s.admissionCtl
 	s.admissionMu.RUnlock()
@@ -171,6 +187,11 @@ func (s *Server) SetScalarConfig(sc ScalarConfig) (uint64, error) {
 	if err := sc.Validate(); err != nil {
 		return 0, err
 	}
+	if sc.MaxTotalTokens > 0 {
+		if err := s.CheckMaxTotalTokens(sc.MaxTotalTokens); err != nil {
+			return 0, err
+		}
+	}
 	s.controlConfigMu.Lock()
 	defer s.controlConfigMu.Unlock()
 
@@ -181,6 +202,7 @@ func (s *Server) SetScalarConfig(sc ScalarConfig) (uint64, error) {
 		Config: sc,
 	})
 
+	s.SetMaxTotalTokens(sc.MaxTotalTokens)
 	s.admissionMu.RLock()
 	ctl := s.admissionCtl
 	s.admissionMu.RUnlock()

@@ -127,8 +127,8 @@ func inkling2ApplyConfidenceWidth(props []int, d inkling2Drafter) []int {
 // Inkling2SpecStats extends the greedy stats with the speculative step counts.
 type Inkling2SpecStats struct {
 	Inkling2LoopGreedyStats
-	Verifies, Drafted, Accepted, PlainSteps int
-	Draft, Verify                           time.Duration
+	Verifies, Drafted, Accepted, PlainSteps, AdaptiveCutoffs int
+	Draft, Verify                                            time.Duration
 }
 
 var inkling2SpecKVDisableOnce sync.Once
@@ -470,6 +470,10 @@ func inkling2ResidentSpecGreedyUntilContext(ctx context.Context, m *Inkling2Loop
 	st.Prefill = time.Since(start)
 	out := make([]int, 0, n+depth)
 	costs, _ := d.(inkling2CostObserver)
+	var stepCosts *inkling2StepCosts
+	if depth > 0 && inkling2SpecAdaptiveEnabled(os.LookupEnv) {
+		stepCosts = newInkling2StepCosts(depth)
+	}
 	// verify rows that leave the decode GEMV's bits need plain steps of the same
 	// arithmetic: a width-1 verify
 	verifyPlain := inkling2VerifyMMA(be)
@@ -482,10 +486,26 @@ func inkling2ResidentSpecGreedyUntilContext(ctx context.Context, m *Inkling2Loop
 		if err := ctx.Err(); err != nil {
 			return nil, st, err
 		}
+		effDepth := depth
+		if stepCosts != nil {
+			effDepth = stepCosts.SelectDepth(depth)
+		}
+		var props []int
+		if effDepth > 0 {
+			t0 := time.Now()
+			props = inkling2ApplyConfidenceWidth(d.Draft(out, effDepth), d)
+			draftTook := time.Since(t0)
+			st.Draft += draftTook
+			if stepCosts != nil && len(props) > 0 {
+				stepCosts.ObserveDraftCost(draftTook)
+			}
+		} else {
+			st.AdaptiveCutoffs++
+			if stepCosts != nil {
+				stepCosts.ObservePlainStep()
+			}
+		}
 		t0 := time.Now()
-		props := inkling2ApplyConfidenceWidth(d.Draft(out, depth), d)
-		st.Draft += time.Since(t0)
-		t0 = time.Now()
 		if s.err != nil {
 			return nil, st, s.err
 		}
@@ -494,8 +514,12 @@ func inkling2ResidentSpecGreedyUntilContext(ctx context.Context, m *Inkling2Loop
 			if next, err = s.step(next); err != nil {
 				return nil, st, err
 			}
+			took := time.Since(t0)
 			if costs != nil {
-				costs.ObserveCost(1, time.Since(t0))
+				costs.ObserveCost(1, took)
+			}
+			if stepCosts != nil {
+				stepCosts.ObserveCost(1, took)
 			}
 			st.PlainSteps++
 			if err := d.Observe(s, []int{out[len(out)-1]}, 1); err != nil {
@@ -519,6 +543,12 @@ func inkling2ResidentSpecGreedyUntilContext(ctx context.Context, m *Inkling2Loop
 		took := time.Since(t0)
 		if costs != nil {
 			costs.ObserveCost(len(fed), took)
+		}
+		if stepCosts != nil {
+			stepCosts.ObserveCost(len(fed), took)
+			if !plain {
+				stepCosts.ObserveAcceptance(len(props), a)
+			}
 		}
 		if plain {
 			st.PlainSteps++

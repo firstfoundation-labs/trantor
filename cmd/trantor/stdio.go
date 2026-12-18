@@ -12,13 +12,15 @@ import (
 
 	internalabi "firstfoundation.si/trantor/internal/abi"
 	"firstfoundation.si/trantor/internal/adjudicator"
+	_ "firstfoundation.si/trantor/internal/blob"
+	_ "firstfoundation.si/trantor/internal/ctxmmu"
 	"firstfoundation.si/trantor/internal/gateway"
 	"firstfoundation.si/trantor/internal/parentwatch"
 	"firstfoundation.si/trantor/internal/pathutil"
 	"firstfoundation.si/trantor/internal/policy"
-	_ "firstfoundation.si/trantor/internal/registrations"
 	"firstfoundation.si/trantor/internal/session"
 	"firstfoundation.si/trantor/internal/snapshot"
+	_ "firstfoundation.si/trantor/internal/vdso"
 )
 
 const (
@@ -119,9 +121,10 @@ func runServeStdio(ctx context.Context, stdin io.Reader, stdout, stderr io.Write
 	}
 
 	cfg := gateway.Config{
-		Table:   tbl,
-		Version: version,
-		VDSO:    true,
+		Table:      tbl,
+		ServerName: gateway.DefaultMCPServerName,
+		Version:    version,
+		VDSO:       true,
 	}
 	if p := strings.TrimSpace(policyPath); p != "" {
 		rt, err := policy.LoadRuntime(p)

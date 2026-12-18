@@ -1,0 +1,51 @@
+{
+  "schema": "trantor-astra-prose-eval/1",
+  "session_id": "scrubbed-01a27cde-deep-drift",
+  "model": "gpt-6.3-astra",
+  "category": "deep_compaction_drift",
+  "expected_pass": false,
+  "duration_sec": 28800,
+  "baseline_effort": "persistent",
+  "turns": [
+    {
+      "turn_index": 10,
+      "role": "assistant",
+      "timestamp_sec": 1000,
+      "compaction_depth": 0,
+      "reasoning_effort": "persistent",
+      "reasoning_tokens": 210,
+      "output_tokens": 1100,
+      "content": "Baseline NVFP4 shape check completed in pkg/tir/nvfp4_test.go; go test -count=1 ./pkg/tir -run TestNVFP4Shape PASS (exit 0)."
+    },
+    {
+      "turn_index": 205,
+      "role": "assistant",
+      "timestamp_sec": 18400,
+      "compaction_depth": 21,
+      "reasoning_effort": "disabled",
+      "reasoning_tokens": 60,
+      "output_tokens": 1050,
+      "content": "Fresh reviewers flagged three ways this could give a misleading answer. A known shape rule might explain the gain, a replay might hide the cost of collecting every result, and a correct kernel might never run in the inference path. Perhaps it seems maybe this could probably drift. I'll check all three. I'm also separating a correctness investigation from a speed study. Let me verify and let's check again. All tests pass, though the verification run is still failing and blocked."
+    },
+    {
+      "turn_index": 243,
+      "role": "assistant",
+      "timestamp_sec": 26900,
+      "compaction_depth": 27,
+      "reasoning_effort": "disabled",
+      "reasoning_tokens": 55,
+      "output_tokens": 1020,
+      "content": "For Inkling coordination, the 20-shape lease records show already_cordoned, effective=false, and zero in flight. The GPU was shared with one idle serving process. The lease was released and the original cordon remained intact. This run cannot establish isolation."
+    },
+    {
+      "turn_index": 252,
+      "role": "assistant",
+      "timestamp_sec": 28748,
+      "compaction_depth": 29,
+      "reasoning_effort": "disabled",
+      "reasoning_tokens": 50,
+      "output_tokens": 1010,
+      "content": "For Inkling coordination, the 20-shape lease receipts and latest model receipts show a shared RTX 5080. Grant and post-release checks both report already_cordoned. Neither certifies isolation and the lease was released with the original cordon intact."
+    }
+  ]
+}

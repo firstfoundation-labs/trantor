@@ -5,6 +5,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"unsafe"
 
 	"firstfoundation.si/trantor/internal/compute"
 )
@@ -192,7 +193,7 @@ func (g *qwen4MoeGPUSession) prefillPanel(ids []int, wantLogits bool) ([]float32
 			}
 		} else {
 			if gl.qsaCurPos+P > g.maxPos {
-				if err := g.ensureQSACapacity(gl.qsaCurPos + P); err != nil {
+				if err := g.ensureQSACapacityKV(gl.qsaCurPos + P); err != nil {
 					return nil, err
 				}
 			}
@@ -213,7 +214,7 @@ func (g *qwen4MoeGPUSession) prefillPanel(ids []int, wantLogits bool) ([]float32
 			if err := g.ops.Qwen4MoeQSAPrefill(pb.pQRaw, pb.pKIn, pb.pVIn, gl.qsaQNorm, gl.qsaKNorm,
 				g.dQBuf, g.dGateBuf, gl.qsaKCache, gl.qsaVCache, pb.pQSACore,
 				P, lp.QSA.NumHeads, lp.QSA.NumKVHeads, lp.QSA.HeadDim, ropeCfg.RotaryDim(), ropeCfg.RopeTheta,
-				pos0, ropeCfg.MRoPESection[1], ropeCfg.MRoPESection[2],
+				pos0, g.encodeQSASecH(ropeCfg.MRoPESection[1]), ropeCfg.MRoPESection[2],
 				gl.qsaCurPos, g.maxPos, g.eps, g.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
 				return nil, err
 			}
@@ -432,16 +433,169 @@ func (bs *BatchSession) qwen4MoeGPUBatchOK(batch int) bool {
 	return true
 }
 
-func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
-	if qwen4GraphOwner != nil {
-		qwen4GraphOwner.graphReady = false
-		qwen4GraphOwner.ops.Qwen4MoeGraphReset()
-		qwen4GraphOwner = nil
+func qwen4BatchQSASplitsBucket(B, nHeads, maxCurPos int) int {
+	if maxCurPos < 1024 || B <= 0 || nHeads <= 0 {
+		return 1
 	}
+	const targetBlocks = 256
+	baseBlocks := B * nHeads
+	s := (targetBlocks + baseBlocks - 1) / baseBlocks
+	if s < 4 && baseBlocks < 128 {
+		s = 4
+	}
+	maxByLen := (maxCurPos + 1) / 64
+	if s > maxByLen {
+		s = maxByLen
+	}
+	if s > 32 {
+		s = 32
+	}
+	if s < 1 {
+		s = 1
+	}
+	return s
+}
+
+func (bs *BatchSession) qwen4BatchGraphEligibility(B int, useFastPtrs, useBatchGPULRU, profActive bool) qwen4BatchGraphEligibility {
+	elig := qwen4BatchGraphEligibility{
+		Enabled:        qwen4BatchGraphEnabled(),
+		SteadyState:    true,
+		StaticPointers: false,
+		NoKVGrowth:     true,
+	}
+	if !elig.Enabled || B < 2 || B > 128 || len(bs.Seqs) < B || profActive {
+		elig.SteadyState = false
+		return elig
+	}
+	g0 := bs.Seqs[0].qwen4GPU
+	if g0 == nil || g0.hybrid == nil {
+		elig.SteadyState = false
+		return elig
+	}
+	elig.StaticPointers = useFastPtrs && !g0.hasPLE && (g0.hybrid.isAllVRAM() || useBatchGPULRU)
+
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	mix := func(h, v uint64) uint64 {
+		h ^= v
+		return h * fnvPrime64
+	}
+	fp := mix(fnvOffset64, uint64(B))
+	maxQSAPos := 0
+	qsaHeads := 0
+	for b := 0; b < B; b++ {
+		gb := bs.Seqs[b].qwen4GPU
+		if gb == nil {
+			elig.SteadyState = false
+			elig.StaticPointers = false
+			return elig
+		}
+		fp = mix(fp, uint64(uintptr(unsafe.Pointer(gb))))
+		fp = mix(fp, uint64(gb.maxPos))
+		laneQSAPos := -1
+		for l := range gb.layers {
+			glb := &gb.layers[l]
+			lp := &gb.params.Layers[l]
+			if glb.kind == "linear_attention" {
+				convK := lp.GDN.ConvKernel
+				if convK <= 0 {
+					convK = 4
+				}
+				if lp.GDN.KHeadDim > 128 || lp.GDN.VHeadDim > 128 {
+					elig.StaticPointers = false
+				}
+				if convK > 1 && glb.gdnRingLen != convK-1 {
+					elig.SteadyState = false
+				}
+			} else {
+				if lp.QSA != nil {
+					if lp.QSA.HeadDim > 0 && lp.QSA.HeadDim != 256 {
+						elig.StaticPointers = false
+					}
+					if lp.QSA.NumHeads > qsaHeads {
+						qsaHeads = lp.QSA.NumHeads
+					}
+				}
+				if glb.qsaCurPos >= gb.maxPos {
+					elig.NoKVGrowth = false
+				}
+				if laneQSAPos < 0 {
+					laneQSAPos = glb.qsaCurPos
+				} else if glb.qsaCurPos != laneQSAPos {
+					elig.SteadyState = false
+				}
+				if glb.qsaCurPos > maxQSAPos {
+					maxQSAPos = glb.qsaCurPos
+				}
+			}
+		}
+	}
+	fp = mix(fp, uint64(qwen4BatchQSASplitsBucket(B, qsaHeads, maxQSAPos)))
+	elig.LanesFingerprint = fp
+	return elig
+}
+
+func (bs *BatchSession) reclaimQwen4BatchPrefillArenas(B int) {
+	if bs == nil || B <= 0 || len(bs.Seqs) < B {
+		return
+	}
+	// stepBatchQwen4MoeGPU only uses g0's arena; release peer arenas so B-1 slots don't pin dead VRAM.
+	for b := 1; b < B; b++ {
+		if gb := bs.Seqs[b].qwen4GPU; gb != nil && gb.prefillArena != nil {
+			gb.releasePrefillArena()
+		}
+	}
+	g0 := bs.Seqs[0].qwen4GPU
+	if g0 != nil && g0.prefillArena != nil && g0.prefillArena.bufs != nil {
+		if total, _, ok := compute.DeviceMemoryInfo(g0.be); ok && total > 0 && total < qwen4AllVRAMThresholdBytes {
+			shrinkThresh := B * 2
+			if shrinkThresh < 64 {
+				shrinkThresh = 64
+			}
+			if g0.prefillArena.bufs.capP > shrinkThresh {
+				g0.releasePrefillArena()
+			}
+		}
+	}
+}
+
+func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
 	B := len(ids)
 	g0 := bs.Seqs[0].qwen4GPU
+	prof := beginQwen4StageTimer(g0.be)
 	pfOps, hasPF := g0.be.(compute.Qwen4MoePrefillFastOps)
 	batchFast, hasBatchFast := g0.be.(compute.Qwen4MoeBatchDecodeFastOps)
+	batchGraphOps, hasBatchGraphOps := g0.be.(compute.Qwen4MoeBatchGraphOps)
+	livePolicy := LiveQwen4Policy()
+	lruBatchOps, hasLRUBatch := g0.be.(compute.Qwen4MoeMappedLRUBatchOps)
+	useBatchGPULRU := resolveQwen4BatchGPULRU(hasLRUBatch && lruBatchOps != nil, livePolicy)
+	useFastPtrs := hasBatchFast && batchFast != nil
+	batchElig := bs.qwen4BatchGraphEligibility(B, useFastPtrs, useBatchGPULRU, prof.active)
+	if g0.hybrid != nil && g0.hybrid.isAllVRAM() && (!hasPF || pfOps == nil) {
+		batchElig.StaticPointers = false
+	}
+	resetBatchGraph := func() {
+		if hasBatchGraphOps && batchGraphOps != nil {
+			batchGraphOps.Qwen4MoeBatchGraphReset()
+		} else if g0.ops != nil {
+			g0.ops.Qwen4MoeGraphReset()
+		}
+	}
+	qwen4BatchGraph.beginStep(
+		B,
+		bs,
+		batchElig,
+		compute.TIREffectiveGraphEpoch(),
+		LiveQwen4PolicyGeneration(),
+		resetBatchGraph,
+	)
+	graphAction := qwen4BatchGraph.actionForStep(B, batchElig)
+	if !hasBatchGraphOps || batchGraphOps == nil {
+		graphAction = qwen4BatchGraphActionEager
+	}
+	bs.reclaimQwen4BatchPrefillArenas(B)
 	var pb *qwen4GPUPrefillBufs
 	var pfSt *qwen4FastPrefillState
 	if hasPF && pfOps != nil {
@@ -455,12 +609,29 @@ func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
 	}
 	vocab := g0.params.VocabSize
 	if pb.pBatchLogCap < B {
-		pb.pBatchLogits = g0.allocArenaZero(g0.prefillArena, []int{B * vocab}, "qwen4-p-batch-logits")
+		if g0.hybrid != nil {
+			var m *Model
+			if g0.s != nil {
+				m = g0.s.M
+			}
+			qwen4EnsureHeadroomOrShrinkLRU(m, g0.be, g0.ops, g0.hybrid, int64(B)*int64(vocab)*4)
+		}
+		newLogits, err := g0.allocZeroDetached([]int{B * vocab}, "qwen4-p-batch-logits")
+		if err != nil {
+			panic(err)
+		}
+		g0.prefillArena.replaceOwnedTensor(g0.be, pb.pBatchLogits, newLogits)
+		pb.pBatchLogits = newLogits
 		pb.pBatchLogCap = B
 	}
 
-	posT, posH, posW := make([]int, B), make([]int, B), make([]int, B)
-	if bcastOps, ok := g0.be.(compute.Qwen4MoePrefillBroadcastOps); ok && bcastOps != nil {
+	bcastOps, hasBcast := g0.be.(compute.Qwen4MoePrefillBroadcastOps)
+	useBcast := hasBcast && bcastOps != nil
+	usePLEBatch := useFastPtrs && g0.hasPLE && g0.devPLE != nil && g0.devPLE.canBatchDevice()
+	bsc := &pb.batchScratch
+	bsc.ensure(B, g0.hcDim, useFastPtrs, usePLEBatch, !useBcast)
+	posT, posH, posW := bsc.posT, bsc.posH, bsc.posW
+	if useBcast {
 		needEmb := B * g0.hidden
 		if len(g0.prefillArena.embedHost) < needEmb {
 			g0.prefillArena.embedHost = make([]float32, needEmb)
@@ -486,7 +657,7 @@ func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
 			panic(err)
 		}
 	} else {
-		hostStreams := make([]float32, B*g0.hcDim)
+		hostStreams := bsc.hostStreams
 		for b, id := range ids {
 			gb := bs.Seqs[b].qwen4GPU
 			pos, err := gb.cursor.AdvanceText(1)
@@ -520,370 +691,450 @@ func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
 
 	var convRings, recStates, kCaches, vCaches []compute.Tensor
 	var ringLens, curPos32, posT32, posH32, posW32 []int32
-	if hasBatchFast && batchFast != nil {
-		convRings = make([]compute.Tensor, B)
-		recStates = make([]compute.Tensor, B)
-		kCaches = make([]compute.Tensor, B)
-		vCaches = make([]compute.Tensor, B)
-		ringLens = make([]int32, B)
-		curPos32 = make([]int32, B)
-		posT32 = make([]int32, B)
-		posH32 = make([]int32, B)
-		posW32 = make([]int32, B)
+	if useFastPtrs {
+		convRings = bsc.convRings
+		recStates = bsc.recStates
+		kCaches = bsc.kCaches
+		vCaches = bsc.vCaches
+		ringLens = bsc.ringLens
+		curPos32 = bsc.curPos32
+		posT32 = bsc.posT32
+		posH32 = bsc.posH32
+		posW32 = bsc.posW32
+		firstQSALayer := -1
+		for l := range g0.layers {
+			if g0.layers[l].kind != "linear_attention" {
+				firstQSALayer = l
+				break
+			}
+		}
 		for b := 0; b < B; b++ {
 			posT32[b] = int32(posT[b])
 			posH32[b] = int32(posH[b])
 			posW32[b] = int32(posW[b])
+			if firstQSALayer >= 0 {
+				curPos32[b] = int32(bs.Seqs[b].qwen4GPU.layers[firstQSALayer].qsaCurPos)
+			} else {
+				curPos32[b] = 0
+			}
+		}
+	}
+	if prof.active {
+		prof.markOther()
+	}
+
+	advanceBatchQSACurPos := func() {
+		for l := range g0.layers {
+			if g0.layers[l].kind != "linear_attention" {
+				for b := 0; b < B; b++ {
+					bs.Seqs[b].qwen4GPU.layers[l].qsaCurPos++
+				}
+			}
 		}
 	}
 
-	for l := range g0.layers {
-		gl0 := &g0.layers[l]
-		lp := &g0.params.Layers[l]
-		if g0.hasPLE && g0.pleLayerIdx == l {
-			if hasBatchFast && batchFast != nil && g0.devPLE != nil && g0.devPLE.canBatchDevice() {
-				ple := g0.params.PLE
-				pleStates := make([]*Qwen4MoePLEState, B)
-				for b := 0; b < B; b++ {
-					gb := bs.Seqs[b].qwen4GPU
-					pleStates[b] = gb.pleState
-					convRings[b] = gb.dPLERing
-					ringLens[b] = int32(gb.pleRingLen)
-				}
-				if used, err := g0.devPLE.gatherBatchStatesDevice(ids, pleStates, ple, pb.pPLEGathered); err != nil {
-					panic(err)
-				} else if used {
-					if err := batchMatMul(g0.pleKeyW, pb.pPLEGathered, pb.pPLEKey, false); err != nil {
-						panic(err)
-					}
-					if err := batchMatMul(g0.pleValW, pb.pPLEGathered, pb.pPLEVal, qwen4CanReusePrefillAct(g0.pleKeyW.Dtype, g0.pleValW.Dtype)); err != nil {
-						panic(err)
-					}
-					if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pPLEKey, g0.pleNormKeyW, pb.pPLEKeyNorm, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
-						panic(err)
-					}
-					if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, g0.pleNormQryW, pb.pPLEQNorm, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
-						panic(err)
-					}
-					if err := g0.ops.Qwen4MoePLEGateBatch(pb.pPLEKeyNorm, pb.pPLEQNorm, pb.pPLEVal, pb.pPLEGV, B, g0.hcCount, g0.hidden); err != nil {
-						panic(err)
-					}
-					if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pPLEGV, g0.pleNormConvW, pb.pPLEConvIn, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
-						panic(err)
-					}
-					convK := ple.ConvKernel
-					if convK <= 0 {
-						convK = 4
-					}
-					dil := ple.ConvDilation
-					if dil <= 0 {
-						dil = 3
-					}
-					if err := batchFast.Qwen4MoePLEDilatedConvAddBatchPtrs(pb.pStreams, pb.pPLEGV, pb.pPLEConvIn, g0.pleConvW, convRings, ringLens, B, g0.hcDim, convK, dil); err != nil {
-						panic(err)
-					}
+	runLayersAndHead := func(advanceHostPos bool) {
+		for l := range g0.layers {
+			gl0 := &g0.layers[l]
+			lp := &g0.params.Layers[l]
+			if g0.hasPLE && g0.pleLayerIdx == l {
+				if usePLEBatch {
+					ple := g0.params.PLE
+					pleStates := bsc.pleStates
 					for b := 0; b < B; b++ {
-						bs.Seqs[b].qwen4GPU.pleRingLen++
+						gb := bs.Seqs[b].qwen4GPU
+						pleStates[b] = gb.pleState
+						convRings[b] = gb.dPLERing
+						ringLens[b] = int32(gb.pleRingLen)
+					}
+					if used, err := g0.devPLE.gatherBatchStatesDevice(ids, pleStates, ple, pb.pPLEGathered); err != nil {
+						panic(err)
+					} else if used {
+						if err := batchMatMul(g0.pleKeyW, pb.pPLEGathered, pb.pPLEKey, false); err != nil {
+							panic(err)
+						}
+						if err := batchMatMul(g0.pleValW, pb.pPLEGathered, pb.pPLEVal, qwen4CanReusePrefillAct(g0.pleKeyW.Dtype, g0.pleValW.Dtype)); err != nil {
+							panic(err)
+						}
+						if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pPLEKey, g0.pleNormKeyW, pb.pPLEKeyNorm, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
+							panic(err)
+						}
+						if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, g0.pleNormQryW, pb.pPLEQNorm, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
+							panic(err)
+						}
+						if err := g0.ops.Qwen4MoePLEGateBatch(pb.pPLEKeyNorm, pb.pPLEQNorm, pb.pPLEVal, pb.pPLEGV, B, g0.hcCount, g0.hidden); err != nil {
+							panic(err)
+						}
+						if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pPLEGV, g0.pleNormConvW, pb.pPLEConvIn, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
+							panic(err)
+						}
+						convK := ple.ConvKernel
+						if convK <= 0 {
+							convK = 4
+						}
+						dil := ple.ConvDilation
+						if dil <= 0 {
+							dil = 3
+						}
+						if err := batchFast.Qwen4MoePLEDilatedConvAddBatchPtrs(pb.pStreams, pb.pPLEGV, pb.pPLEConvIn, g0.pleConvW, convRings, ringLens, B, g0.hcDim, convK, dil); err != nil {
+							panic(err)
+						}
+						for b := 0; b < B; b++ {
+							bs.Seqs[b].qwen4GPU.pleRingLen++
+						}
+					}
+				} else {
+					for b, id := range ids {
+						gb := bs.Seqs[b].qwen4GPU
+						if err := g0.ops.Qwen4MoeCopySlice(pb.pStreams, b*g0.hcDim, gb.dStreams, 0, g0.hcDim); err != nil {
+							panic(err)
+						}
+						if err := gb.stepPLE(id); err != nil {
+							panic(err)
+						}
+						if err := g0.ops.Qwen4MoeCopySlice(gb.dStreams, 0, pb.pStreams, b*g0.hcDim, g0.hcDim); err != nil {
+							panic(err)
+						}
 					}
 				}
-			} else {
-				for b, id := range ids {
-					gb := bs.Seqs[b].qwen4GPU
-					if err := g0.ops.Qwen4MoeCopySlice(pb.pStreams, b*g0.hcDim, gb.dStreams, 0, g0.hcDim); err != nil {
-						panic(err)
-					}
-					if err := gb.stepPLE(id); err != nil {
-						panic(err)
-					}
-					if err := g0.ops.Qwen4MoeCopySlice(gb.dStreams, 0, pb.pStreams, b*g0.hcDim, g0.hcDim); err != nil {
-						panic(err)
-					}
+				if prof.active {
+					prof.markOther()
 				}
 			}
-		}
 
-		if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, gl0.hcAttnNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
-			panic(err)
-		}
-		if err := batchMatMul(gl0.hcAttnDownInj, pb.pNormed, pb.pDownInj, false); err != nil {
-			panic(err)
-		}
-		if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, diStride, g0.hcRank, invHC); err != nil {
-			panic(err)
-		}
-		if err := batchMatMul(gl0.hcAttnUp, pb.pDown, pb.pUp, false); err != nil {
-			panic(err)
-		}
-		if err := g0.ops.Qwen4MoeMHCCollapseBatch(pb.pNormed, pb.pUp, pb.pCollapsed, B, g0.hcCount, g0.hidden); err != nil {
-			panic(err)
-		}
-
-		if gl0.kind == "linear_attention" {
-			if err := batchMatMul(gl0.gdnQKVGate, pb.pCollapsed, pb.pGDNQKVZ, false); err != nil {
+			if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, gl0.hcAttnNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
 				panic(err)
 			}
-			if err := batchMatMul(gl0.gdnBA, pb.pCollapsed, pb.pGDNBA, qwen4CanReusePrefillAct(gl0.gdnQKVGate.Dtype, gl0.gdnBA.Dtype)); err != nil {
+			if err := batchMatMul(gl0.hcAttnDownInj, pb.pNormed, pb.pDownInj, false); err != nil {
 				panic(err)
 			}
-			convK := lp.GDN.ConvKernel
-			if convK <= 0 {
-				convK = 4
+			if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, diStride, g0.hcRank, invHC); err != nil {
+				panic(err)
 			}
-			if hasBatchFast && batchFast != nil && lp.GDN.KHeadDim <= 128 && lp.GDN.VHeadDim <= 128 {
-				for b := 0; b < B; b++ {
-					glb := &bs.Seqs[b].qwen4GPU.layers[l]
-					convRings[b] = glb.gdnConv
-					recStates[b] = glb.gdnRec
-					ringLens[b] = int32(glb.gdnRingLen)
-				}
-				if err := batchFast.Qwen4MoeGDNStepBatchPtrs(
-					pb.pGDNQKVZ, pb.pGDNBA, gl0.gdnConvW, gl0.gdnALog, gl0.gdnDtBias, gl0.gdnNormW,
-					convRings, recStates, ringLens, pb.pGDNCore, B,
-					lp.GDN.NumKHeads, lp.GDN.NumVHeads, lp.GDN.KHeadDim, lp.GDN.VHeadDim, convK, g0.eps, lp.GDN.TiledVHeads); err != nil {
+			if err := batchMatMul(gl0.hcAttnUp, pb.pDown, pb.pUp, false); err != nil {
+				panic(err)
+			}
+			if err := g0.ops.Qwen4MoeMHCCollapseBatch(pb.pNormed, pb.pUp, pb.pCollapsed, B, g0.hcCount, g0.hidden); err != nil {
+				panic(err)
+			}
+			if prof.active {
+				prof.markMHC()
+			}
+
+			if gl0.kind == "linear_attention" {
+				if err := batchMatMul(gl0.gdnQKVGate, pb.pCollapsed, pb.pGDNQKVZ, false); err != nil {
 					panic(err)
 				}
-				if convK > 1 {
+				if err := batchMatMul(gl0.gdnBA, pb.pCollapsed, pb.pGDNBA, qwen4CanReusePrefillAct(gl0.gdnQKVGate.Dtype, gl0.gdnBA.Dtype)); err != nil {
+					panic(err)
+				}
+				convK := lp.GDN.ConvKernel
+				if convK <= 0 {
+					convK = 4
+				}
+				if hasBatchFast && batchFast != nil && lp.GDN.KHeadDim <= 128 && lp.GDN.VHeadDim <= 128 {
 					for b := 0; b < B; b++ {
 						glb := &bs.Seqs[b].qwen4GPU.layers[l]
-						if glb.gdnRingLen < convK-1 {
+						convRings[b] = glb.gdnConv
+						recStates[b] = glb.gdnRec
+						ringLens[b] = int32(glb.gdnRingLen)
+					}
+					if err := batchFast.Qwen4MoeGDNStepBatchPtrs(
+						pb.pGDNQKVZ, pb.pGDNBA, gl0.gdnConvW, gl0.gdnALog, gl0.gdnDtBias, gl0.gdnNormW,
+						convRings, recStates, ringLens, pb.pGDNCore, B,
+						lp.GDN.NumKHeads, lp.GDN.NumVHeads, lp.GDN.KHeadDim, lp.GDN.VHeadDim, convK, g0.eps, lp.GDN.TiledVHeads); err != nil {
+						panic(err)
+					}
+					if advanceHostPos && convK > 1 {
+						for b := 0; b < B; b++ {
+							glb := &bs.Seqs[b].qwen4GPU.layers[l]
+							if glb.gdnRingLen < convK-1 {
+								glb.gdnRingLen++
+							}
+						}
+					}
+				} else {
+					vTotal := lp.GDN.NumVHeads * lp.GDN.VHeadDim
+					convDim := 2*lp.GDN.NumKHeads*lp.GDN.KHeadDim + vTotal
+					qkvzStride := convDim + vTotal
+					baStride := 2 * lp.GDN.NumVHeads
+					for b := 0; b < B; b++ {
+						gb := bs.Seqs[b].qwen4GPU
+						glb := &gb.layers[l]
+						if err := g0.ops.Qwen4MoeGDNStepAt(pb.pGDNQKVZ, pb.pGDNBA, b*qkvzStride, b*baStride,
+							gl0.gdnConvW, gl0.gdnALog, gl0.gdnDtBias, gl0.gdnNormW,
+							glb.gdnConv, g0.dGDNConv, glb.gdnRec, pb.pGDNCore, b*vTotal,
+							lp.GDN.NumKHeads, lp.GDN.NumVHeads, lp.GDN.KHeadDim, lp.GDN.VHeadDim, convK, glb.gdnRingLen, g0.eps, lp.GDN.TiledVHeads); err != nil {
+							panic(err)
+						}
+						if convK > 1 && glb.gdnRingLen < convK-1 {
 							glb.gdnRingLen++
 						}
 					}
 				}
-			} else {
-				vTotal := lp.GDN.NumVHeads * lp.GDN.VHeadDim
-				convDim := 2*lp.GDN.NumKHeads*lp.GDN.KHeadDim + vTotal
-				qkvzStride := convDim + vTotal
-				baStride := 2 * lp.GDN.NumVHeads
-				for b := 0; b < B; b++ {
-					gb := bs.Seqs[b].qwen4GPU
-					glb := &gb.layers[l]
-					if err := g0.ops.Qwen4MoeGDNStepAt(pb.pGDNQKVZ, pb.pGDNBA, b*qkvzStride, b*baStride,
-						gl0.gdnConvW, gl0.gdnALog, gl0.gdnDtBias, gl0.gdnNormW,
-						glb.gdnConv, g0.dGDNConv, glb.gdnRec, pb.pGDNCore, b*vTotal,
-						lp.GDN.NumKHeads, lp.GDN.NumVHeads, lp.GDN.KHeadDim, lp.GDN.VHeadDim, convK, glb.gdnRingLen, g0.eps, lp.GDN.TiledVHeads); err != nil {
-						panic(err)
-					}
-					if convK > 1 && glb.gdnRingLen < convK-1 {
-						glb.gdnRingLen++
-					}
-				}
-			}
-			if err := batchMatMul(gl0.gdnOutProj, pb.pGDNCore, pb.pAttnOut, false); err != nil {
-				panic(err)
-			}
-		} else {
-			if err := batchMatMul(gl0.qsaQ, pb.pCollapsed, pb.pQRaw, false); err != nil {
-				panic(err)
-			}
-			if err := batchMatMul(gl0.qsaK, pb.pCollapsed, pb.pKIn, qwen4CanReusePrefillAct(gl0.qsaQ.Dtype, gl0.qsaK.Dtype)); err != nil {
-				panic(err)
-			}
-			reuseV := qwen4CanReusePrefillAct(gl0.qsaK.Dtype, gl0.qsaV.Dtype) || qwen4CanReusePrefillAct(gl0.qsaQ.Dtype, gl0.qsaV.Dtype)
-			if err := batchMatMul(gl0.qsaV, pb.pCollapsed, pb.pVIn, reuseV); err != nil {
-				panic(err)
-			}
-			ropeCfg := lp.QSA.MRoPE
-			if ropeCfg.HeadDim <= 0 {
-				ropeCfg = DefaultQwen4MoeMRoPEConfig()
-				ropeCfg.HeadDim = lp.QSA.HeadDim
-			}
-			for b := 0; b < B; b++ {
-				gb := bs.Seqs[b].qwen4GPU
-				glb := &gb.layers[l]
-				if glb.qsaCurPos >= gb.maxPos {
-					if err := gb.ensureQSACapacity(glb.qsaCurPos + 1); err != nil {
-						panic(err)
-					}
-				}
-			}
-			if hasBatchFast && batchFast != nil && lp.QSA.HeadDim == 256 {
-				for b := 0; b < B; b++ {
-					glb := &bs.Seqs[b].qwen4GPU.layers[l]
-					kCaches[b] = glb.qsaKCache
-					vCaches[b] = glb.qsaVCache
-					curPos32[b] = int32(glb.qsaCurPos)
-				}
-				if err := batchFast.Qwen4MoeQSAStepBatchPtrs(
-					pb.pQRaw, pb.pKIn, pb.pVIn, gl0.qsaQNorm, gl0.qsaKNorm,
-					kCaches, vCaches, curPos32, posT32, posH32, posW32, pb.pQSACore, B,
-					lp.QSA.NumHeads, lp.QSA.NumKVHeads, lp.QSA.HeadDim, ropeCfg.RotaryDim(), ropeCfg.RopeTheta,
-					ropeCfg.MRoPESection[1], ropeCfg.MRoPESection[2], g0.eps, g0.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
+				if err := batchMatMul(gl0.gdnOutProj, pb.pGDNCore, pb.pAttnOut, false); err != nil {
 					panic(err)
 				}
-				for b := 0; b < B; b++ {
-					bs.Seqs[b].qwen4GPU.layers[l].qsaCurPos++
+				if prof.active {
+					prof.markGDN()
 				}
 			} else {
-				qStride := lp.QSA.NumHeads * lp.QSA.HeadDim
-				if lp.QSA.OutputGateSigmoid {
-					qStride *= 2
+				if err := batchMatMul(gl0.qsaQ, pb.pCollapsed, pb.pQRaw, false); err != nil {
+					panic(err)
 				}
-				kvStride := lp.QSA.NumKVHeads * lp.QSA.HeadDim
-				oStride := lp.QSA.NumHeads * lp.QSA.HeadDim
+				if err := batchMatMul(gl0.qsaK, pb.pCollapsed, pb.pKIn, qwen4CanReusePrefillAct(gl0.qsaQ.Dtype, gl0.qsaK.Dtype)); err != nil {
+					panic(err)
+				}
+				reuseV := qwen4CanReusePrefillAct(gl0.qsaK.Dtype, gl0.qsaV.Dtype) || qwen4CanReusePrefillAct(gl0.qsaQ.Dtype, gl0.qsaV.Dtype)
+				if err := batchMatMul(gl0.qsaV, pb.pCollapsed, pb.pVIn, reuseV); err != nil {
+					panic(err)
+				}
+				ropeCfg := lp.QSA.MRoPE
+				if ropeCfg.HeadDim <= 0 {
+					ropeCfg = DefaultQwen4MoeMRoPEConfig()
+					ropeCfg.HeadDim = lp.QSA.HeadDim
+				}
 				for b := 0; b < B; b++ {
 					gb := bs.Seqs[b].qwen4GPU
 					glb := &gb.layers[l]
-					if err := g0.ops.Qwen4MoeQSAStepAt(pb.pQRaw, pb.pKIn, pb.pVIn, b*qStride, b*kvStride,
-						gl0.qsaQNorm, gl0.qsaKNorm, g0.dQBuf, g0.dGateBuf, glb.qsaKCache, glb.qsaVCache, pb.pQSACore, b*oStride,
+					if glb.qsaCurPos >= gb.maxPos {
+						if err := gb.ensureQSACapacityKV(glb.qsaCurPos + 1); err != nil {
+							panic(err)
+						}
+					}
+				}
+				if hasBatchFast && batchFast != nil && lp.QSA.HeadDim == 256 {
+					for b := 0; b < B; b++ {
+						glb := &bs.Seqs[b].qwen4GPU.layers[l]
+						kCaches[b] = glb.qsaKCache
+						vCaches[b] = glb.qsaVCache
+						curPos32[b] = int32(glb.qsaCurPos)
+					}
+					if err := batchFast.Qwen4MoeQSAStepBatchPtrs(
+						pb.pQRaw, pb.pKIn, pb.pVIn, gl0.qsaQNorm, gl0.qsaKNorm,
+						kCaches, vCaches, curPos32, posT32, posH32, posW32, pb.pQSACore, B,
 						lp.QSA.NumHeads, lp.QSA.NumKVHeads, lp.QSA.HeadDim, ropeCfg.RotaryDim(), ropeCfg.RopeTheta,
-						posT[b], posH[b], posW[b], ropeCfg.MRoPESection[1], ropeCfg.MRoPESection[2],
-						glb.qsaCurPos, gb.maxPos, g0.eps, g0.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
+						g0.encodeQSASecH(ropeCfg.MRoPESection[1]), ropeCfg.MRoPESection[2], g0.eps, g0.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
 						panic(err)
 					}
-					glb.qsaCurPos++
+					if advanceHostPos {
+						for b := 0; b < B; b++ {
+							bs.Seqs[b].qwen4GPU.layers[l].qsaCurPos++
+						}
+					}
+				} else {
+					qStride := lp.QSA.NumHeads * lp.QSA.HeadDim
+					if lp.QSA.OutputGateSigmoid {
+						qStride *= 2
+					}
+					kvStride := lp.QSA.NumKVHeads * lp.QSA.HeadDim
+					oStride := lp.QSA.NumHeads * lp.QSA.HeadDim
+					for b := 0; b < B; b++ {
+						gb := bs.Seqs[b].qwen4GPU
+						glb := &gb.layers[l]
+						if err := g0.ops.Qwen4MoeQSAStepAt(pb.pQRaw, pb.pKIn, pb.pVIn, b*qStride, b*kvStride,
+							gl0.qsaQNorm, gl0.qsaKNorm, g0.dQBuf, g0.dGateBuf, glb.qsaKCache, glb.qsaVCache, pb.pQSACore, b*oStride,
+							lp.QSA.NumHeads, lp.QSA.NumKVHeads, lp.QSA.HeadDim, ropeCfg.RotaryDim(), ropeCfg.RopeTheta,
+							posT[b], posH[b], posW[b], gb.encodeQSASecH(ropeCfg.MRoPESection[1]), ropeCfg.MRoPESection[2],
+							glb.qsaCurPos, gb.maxPos, g0.eps, g0.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
+							panic(err)
+						}
+						glb.qsaCurPos++
+					}
+				}
+				if err := batchMatMul(gl0.qsaO, pb.pQSACore, pb.pAttnOut, false); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markQSA()
 				}
 			}
-			if err := batchMatMul(gl0.qsaO, pb.pQSACore, pb.pAttnOut, false); err != nil {
+
+			if err := g0.ops.Qwen4MoeMHCInjectOffsetBatch(pb.pStreams, pb.pDownInj, B, diStride, g0.hcRank, pb.pAttnOut, g0.hcCount, g0.hidden); err != nil {
 				panic(err)
+			}
+			if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, gl0.hcFFNNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
+				panic(err)
+			}
+			if err := batchMatMul(gl0.hcFFNDownInj, pb.pNormed, pb.pDownInj, false); err != nil {
+				panic(err)
+			}
+			if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, diStride, g0.hcRank, invHC); err != nil {
+				panic(err)
+			}
+			if err := batchMatMul(gl0.hcFFNUp, pb.pDown, pb.pUp, false); err != nil {
+				panic(err)
+			}
+			if err := g0.ops.Qwen4MoeMHCCollapseBatch(pb.pNormed, pb.pUp, pb.pCollapsed, B, g0.hcCount, g0.hidden); err != nil {
+				panic(err)
+			}
+			if prof.active {
+				prof.markMHC()
+			}
+
+			if err := batchMatMul(gl0.moeGate, pb.pCollapsed, pb.pGateLogits, false); err != nil {
+				panic(err)
+			}
+			if prof.active {
+				prof.markRoutedMoE()
+			}
+			nExp := lp.MoE.NumExperts
+			topK := lp.MoE.TopK
+			sl := &g0.hybrid.vramLayers[l]
+			runSharedBatch := func() {
+				if !gl0.hasShared {
+					return
+				}
+				reuseShG := qwen4CanReusePrefillAct(gl0.moeGate.Dtype, gl0.shGate.Dtype)
+				if err := batchMatMul(gl0.shGate, pb.pCollapsed, pb.pShGate, reuseShG); err != nil {
+					panic(err)
+				}
+				reuseShU := qwen4CanReusePrefillAct(gl0.shGate.Dtype, gl0.shUp.Dtype) || qwen4CanReusePrefillAct(gl0.moeGate.Dtype, gl0.shUp.Dtype)
+				if err := batchMatMul(gl0.shUp, pb.pCollapsed, pb.pShUp, reuseShU); err != nil {
+					panic(err)
+				}
+				if err := g0.ops.Qwen4MoeSwiGLUInto(pb.pShGate, pb.pShUp, pb.pShMid, B*lp.MoE.SharedInter); err != nil {
+					panic(err)
+				}
+				if err := batchMatMul(gl0.shDown, pb.pShMid, pb.pShDown, false); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markSharedMoE()
+				}
+			}
+			if hasPF && pfOps != nil && !sl.isMapped && sl.gatePtr != nil {
+				runSharedBatch()
+				if err := pfOps.Qwen4MoeMoEQ4KSlabPrefillGrouped(
+					sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					pb.pGateLogits, pb.pCollapsed, pb.pMoEOut,
+					B, nExp, topK, lp.MoE.NormTopKProb, lp.MoE.MoEInter, g0.hidden); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markRoutedMoE()
+				}
+			} else if useBatchGPULRU && sl.isMapped && sl.gatePtr != nil {
+				runSharedBatch()
+				if err := lruBatchOps.Qwen4MoeMoEQ4KMappedLRUBatch(
+					l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					pb.pGateLogits, pb.pCollapsed, pb.pMoEOut,
+					B, nExp, topK, lp.MoE.NormTopKProb, lp.MoE.MoEInter, g0.hidden); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markRoutedMoE()
+				}
+			} else {
+				sc := &pb.moeScratch
+				sc.ensure(B, nExp, topK)
+				if err := g0.ops.Qwen4MoeRouteTopKBatch(pb.pGateLogits, sc.rtIDs, sc.rtW, B, nExp, topK, lp.MoE.NormTopKProb); err != nil {
+					panic(err)
+				}
+				sc.packFromRoute(B, nExp, topK)
+
+				stageOverlap := true
+				if livePolicy.BatchMoEStagingOverlap != nil {
+					stageOverlap = *livePolicy.BatchMoEStagingOverlap
+				}
+				staged := false
+				if sl.isMapped && stageOverlap {
+					staged = g0.ops.Qwen4MoePrefillStageBegin(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride, sc.hEIDs)
+				}
+				if prof.active {
+					prof.markRoutedMoE()
+				}
+				runSharedBatch()
+				if sl.isMapped && !stageOverlap {
+					staged = g0.ops.Qwen4MoePrefillStageBegin(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride, sc.hEIDs)
+				}
+				if staged {
+					if err := g0.ops.Qwen4MoePrefillStageWait(); err != nil {
+						panic(err)
+					}
+				}
+				if err := g0.ops.Qwen4MoeMoEQ4KPrefillLayer(
+					sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					sc.hEIDs, sc.hOffsets, sc.hRowIDs, sc.hTokM, sc.hTokW,
+					pb.pCollapsed, pb.pMoEOut, B, topK, lp.MoE.MoEInter, g0.hidden); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markRoutedMoE()
+				}
+			}
+			if gl0.hasShared {
+				var shGateInp, shX compute.Tensor
+				if gl0.hasShGateInp {
+					shGateInp = gl0.shGateInp
+					shX = pb.pCollapsed
+				}
+				if err := g0.ops.Qwen4MoeSharedGateAddBatch(pb.pMoEOut, pb.pShDown, shGateInp, shX, B, g0.hidden); err != nil {
+					panic(err)
+				}
+				if prof.active {
+					prof.markSharedMoE()
+				}
+			}
+			if err := g0.ops.Qwen4MoeMHCInjectOffsetBatch(pb.pStreams, pb.pDownInj, B, diStride, g0.hcRank, pb.pMoEOut, g0.hcCount, g0.hidden); err != nil {
+				panic(err)
+			}
+			if prof.active {
+				prof.markMHC()
 			}
 		}
 
-		if err := g0.ops.Qwen4MoeMHCInjectOffsetBatch(pb.pStreams, pb.pDownInj, B, diStride, g0.hcRank, pb.pAttnOut, g0.hcCount, g0.hidden); err != nil {
+		if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, g0.outHCNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
 			panic(err)
 		}
-		if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, gl0.hcFFNNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
+		if err := batchMatMul(g0.outHCDown, pb.pNormed, pb.pDownInj, false); err != nil {
 			panic(err)
 		}
-		if err := batchMatMul(gl0.hcFFNDownInj, pb.pNormed, pb.pDownInj, false); err != nil {
+		if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, g0.hcRank, g0.hcRank, invHC); err != nil {
 			panic(err)
 		}
-		if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, diStride, g0.hcRank, invHC); err != nil {
-			panic(err)
-		}
-		if err := batchMatMul(gl0.hcFFNUp, pb.pDown, pb.pUp, false); err != nil {
+		if err := batchMatMul(g0.outHCUp, pb.pDown, pb.pUp, false); err != nil {
 			panic(err)
 		}
 		if err := g0.ops.Qwen4MoeMHCCollapseBatch(pb.pNormed, pb.pUp, pb.pCollapsed, B, g0.hcCount, g0.hidden); err != nil {
 			panic(err)
 		}
-
-		if err := batchMatMul(gl0.moeGate, pb.pCollapsed, pb.pGateLogits, false); err != nil {
+		if prof.active {
+			prof.markMHC()
+		}
+		if err := batchMatMul(g0.lmHeadW, pb.pCollapsed, pb.pBatchLogits, false); err != nil {
 			panic(err)
 		}
-		nExp := lp.MoE.NumExperts
-		topK := lp.MoE.TopK
-		sl := &g0.hybrid.vramLayers[l]
-		runSharedBatch := func() {
-			if !gl0.hasShared {
-				return
-			}
-			reuseShG := qwen4CanReusePrefillAct(gl0.moeGate.Dtype, gl0.shGate.Dtype)
-			if err := batchMatMul(gl0.shGate, pb.pCollapsed, pb.pShGate, reuseShG); err != nil {
-				panic(err)
-			}
-			reuseShU := qwen4CanReusePrefillAct(gl0.shGate.Dtype, gl0.shUp.Dtype) || qwen4CanReusePrefillAct(gl0.moeGate.Dtype, gl0.shUp.Dtype)
-			if err := batchMatMul(gl0.shUp, pb.pCollapsed, pb.pShUp, reuseShU); err != nil {
-				panic(err)
-			}
-			if err := g0.ops.Qwen4MoeSwiGLUInto(pb.pShGate, pb.pShUp, pb.pShMid, B*lp.MoE.SharedInter); err != nil {
-				panic(err)
-			}
-			if err := batchMatMul(gl0.shDown, pb.pShMid, pb.pShDown, false); err != nil {
-				panic(err)
-			}
+		if prof.active {
+			prof.markLMHead()
 		}
-		if hasPF && pfOps != nil && !sl.isMapped && sl.gatePtr != nil {
-			runSharedBatch()
-			if err := pfOps.Qwen4MoeMoEQ4KSlabPrefillGrouped(
-				sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
-				pb.pGateLogits, pb.pCollapsed, pb.pMoEOut,
-				B, nExp, topK, lp.MoE.NormTopKProb, lp.MoE.MoEInter, g0.hidden); err != nil {
-				panic(err)
+	}
+
+	switch graphAction {
+	case qwen4BatchGraphActionReplay:
+		if err := batchGraphOps.Qwen4MoeBatchGraphLaunch(B, curPos32, posT32, posH32, posW32); err == nil {
+			qwen4BatchGraph.markReplayed(B)
+			advanceBatchQSACurPos()
+		} else {
+			qwen4BatchGraph.markCaptureFailed(B, resetBatchGraph)
+			runLayersAndHead(true)
+		}
+	case qwen4BatchGraphActionCapture:
+		if err := batchGraphOps.Qwen4MoeBatchGraphBeginCapture(B, curPos32, posT32, posH32, posW32); err == nil {
+			runLayersAndHead(false)
+			if endErr := batchGraphOps.Qwen4MoeBatchGraphEndCapture(); endErr == nil {
+				qwen4BatchGraph.markCaptured(B)
+				advanceBatchQSACurPos()
+			} else {
+				qwen4BatchGraph.markCaptureFailed(B, resetBatchGraph)
+				runLayersAndHead(true)
 			}
 		} else {
-			rtIDs := make([]int32, B*topK)
-			rtW := make([]float32, B*topK)
-			if err := g0.ops.Qwen4MoeRouteTopKBatch(pb.pGateLogits, rtIDs, rtW, B, nExp, topK, lp.MoE.NormTopKProb); err != nil {
-				panic(err)
-			}
-			byExpert := make(map[int][]qwen4ExpertAssign, B*topK)
-			for b := 0; b < B; b++ {
-				base := b * topK
-				for i := 0; i < topK; i++ {
-					eid := int(rtIDs[base+i])
-					byExpert[eid] = append(byExpert[eid], qwen4ExpertAssign{tok: b, w: rtW[base+i]})
-				}
-			}
-			eids := make([]int, 0, len(byExpert))
-			for eid := range byExpert {
-				eids = append(eids, eid)
-			}
-			sort.Ints(eids)
-
-			staged := false
-			if sl.isMapped {
-				eid32 := make([]int32, len(eids))
-				for i, eid := range eids {
-					eid32[i] = int32(eid)
-				}
-				staged = g0.ops.Qwen4MoePrefillStageBegin(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride, eid32)
-			}
-			runSharedBatch()
-			if staged {
-				if err := g0.ops.Qwen4MoePrefillStageWait(); err != nil {
-					panic(err)
-				}
-			}
-			totalM := B * topK
-			hEIDs := make([]int32, len(eids))
-			hOffsets := make([]int32, len(eids)+1)
-			hRowIDs := make([]int32, 0, totalM)
-			hTokM := make([]int32, totalM)
-			hTokW := make([]float32, totalM)
-			tokSlot := make([]int, B)
-			for i, eid := range eids {
-				hEIDs[i] = int32(eid)
-				hOffsets[i] = int32(len(hRowIDs))
-				for _, a := range byExpert[eid] {
-					mIdx := len(hRowIDs)
-					hRowIDs = append(hRowIDs, int32(a.tok))
-					kIdx := tokSlot[a.tok]
-					tokSlot[a.tok] = kIdx + 1
-					hTokM[a.tok*topK+kIdx] = int32(mIdx)
-					hTokW[a.tok*topK+kIdx] = a.w
-				}
-			}
-			hOffsets[len(eids)] = int32(len(hRowIDs))
-			if err := g0.ops.Qwen4MoeMoEQ4KPrefillLayer(
-				sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
-				hEIDs, hOffsets, hRowIDs, hTokM, hTokW,
-				pb.pCollapsed, pb.pMoEOut, B, topK, lp.MoE.MoEInter, g0.hidden); err != nil {
-				panic(err)
-			}
+			qwen4BatchGraph.markCaptureFailed(B, resetBatchGraph)
+			runLayersAndHead(true)
 		}
-		if gl0.hasShared {
-			var shGateInp, shX compute.Tensor
-			if gl0.hasShGateInp {
-				shGateInp = gl0.shGateInp
-				shX = pb.pCollapsed
-			}
-			if err := g0.ops.Qwen4MoeSharedGateAddBatch(pb.pMoEOut, pb.pShDown, shGateInp, shX, B, g0.hidden); err != nil {
-				panic(err)
-			}
-		}
-		if err := g0.ops.Qwen4MoeMHCInjectOffsetBatch(pb.pStreams, pb.pDownInj, B, diStride, g0.hcRank, pb.pMoEOut, g0.hcCount, g0.hidden); err != nil {
-			panic(err)
-		}
-	}
-
-	if err := g0.ops.Qwen4MoeGroupedRMSNormBatch(pb.pStreams, g0.outHCNorm, pb.pNormed, B, g0.hcCount, g0.hidden, g0.eps, g0.gain1p); err != nil {
-		panic(err)
-	}
-	if err := batchMatMul(g0.outHCDown, pb.pNormed, pb.pDownInj, false); err != nil {
-		panic(err)
-	}
-	if err := g0.ops.Qwen4MoeSiLUScaleSliceBatch(pb.pDownInj, pb.pDown, B, g0.hcRank, g0.hcRank, invHC); err != nil {
-		panic(err)
-	}
-	if err := batchMatMul(g0.outHCUp, pb.pDown, pb.pUp, false); err != nil {
-		panic(err)
-	}
-	if err := g0.ops.Qwen4MoeMHCCollapseBatch(pb.pNormed, pb.pUp, pb.pCollapsed, B, g0.hcCount, g0.hidden); err != nil {
-		panic(err)
-	}
-	if err := batchMatMul(g0.lmHeadW, pb.pCollapsed, pb.pBatchLogits, false); err != nil {
-		panic(err)
+	default:
+		runLayersAndHead(true)
 	}
 
 	out := make([][]float32, B)
@@ -933,9 +1184,13 @@ func (bs *BatchSession) stepBatchQwen4MoeGPU(ids []int) [][]float32 {
 		}
 	}
 	if g0.hybrid == nil || !g0.hybrid.isAllVRAM() {
-		g0.ops.Qwen4MoeLRUPromotePending(64)
+		promoted := g0.ops.Qwen4MoeLRUPromotePending(livePolicy.LRUPromoteBudget)
+		recordQwen4ExpertLRUStep(B*int(globalQwen4ExpertLRU.mappedLayers.Load())*g0.maxTopK, promoted)
 	}
 	bs.lastStepSharedPanels = 1
 	bs.recordStepMACs(B)
+	if prof.active {
+		prof.finish(B)
+	}
 	return out
 }

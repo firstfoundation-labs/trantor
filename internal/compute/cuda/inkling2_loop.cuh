@@ -1316,13 +1316,176 @@ __global__ void k_ink2_relu2(float *x, int n) {
   }
 }
 
+// Tie-breaking comparator for MoE routing: higher score wins, ties break to lower expert index.
+static __device__ __forceinline__ bool ink2_route_better(float av, int ai, float bv, int bi) {
+  return av > bv || (av == bv && ai < bi);
+}
+
+static __device__ __forceinline__ void ink2_route_cswap_desc(float &v0, int &i0, float &p0, float &v1, int &i1,
+                                                             float &p1) {
+  if (ink2_route_better(v1, i1, v0, i0)) {
+    const float tv = v0;
+    v0 = v1;
+    v1 = tv;
+    const int ti = i0;
+    i0 = i1;
+    i1 = ti;
+    const float tp = p0;
+    p0 = p1;
+    p1 = tp;
+  }
+}
+
+// 5-comparator descending sort-4 network in registers.
+static __device__ __forceinline__ void ink2_route_sort4_desc(float v[4], int id[4], float p[4]) {
+  ink2_route_cswap_desc(v[0], id[0], p[0], v[1], id[1], p[1]);
+  ink2_route_cswap_desc(v[2], id[2], p[2], v[3], id[3], p[3]);
+  ink2_route_cswap_desc(v[0], id[0], p[0], v[2], id[2], p[2]);
+  ink2_route_cswap_desc(v[1], id[1], p[1], v[3], id[3], p[3]);
+  ink2_route_cswap_desc(v[1], id[1], p[1], v[2], id[2], p[2]);
+}
+
+// 4-element descending bitonic merge in registers.
+static __device__ __forceinline__ void ink2_route_bitonic_merge4_desc(float v[4], int id[4], float p[4]) {
+  ink2_route_cswap_desc(v[0], id[0], p[0], v[2], id[2], p[2]);
+  ink2_route_cswap_desc(v[1], id[1], p[1], v[3], id[3], p[3]);
+  ink2_route_cswap_desc(v[0], id[0], p[0], v[1], id[1], p[1]);
+  ink2_route_cswap_desc(v[2], id[2], p[2], v[3], id[3], p[3]);
+}
+
 // MoE routing: sigmoid probabilities, top-k of probs+bias (ties to the lower index),
 // weights renormalized over the selected probabilities and scaled. One warp.
+// Fast path (nexp <= 128, k <= 8): O(log 32) 32-way warp-merge top-8 (per-lane local
+// sort-4 + 5-stage register warp bitonic merge) with deferred output update.
+// General fallback handles nexp > 128 or k > 8 up to INK2_MAX_EXPERTS / INK2_MAX_TOPK.
 __global__ void k_ink2_route(const float *logits, const float *bias, int *ids, float *wts, int nexp, int k,
                              float wscale) {
   ink2_pdl_enter();
-  __shared__ float probs[INK2_MAX_EXPERTS], sel[INK2_MAX_EXPERTS];
   const int lane = threadIdx.x;
+  if (k <= 0) return;
+
+  if (nexp <= 128 && k <= 8) {
+    float v[4], p[4];
+    int id[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e = lane + j * 32;
+      if (e < nexp) {
+        const float pr = ink2_sigmoid(logits[e]);
+        p[j] = pr;
+        v[j] = bias ? __fadd_rn(pr, bias[e]) : pr;
+        id[j] = e;
+      } else {
+        p[j] = 0.f;
+        v[j] = -INFINITY;
+        id[j] = 0x7fffffff;
+      }
+    }
+
+    ink2_route_sort4_desc(v, id, p);
+
+    // Stage 1: merge lane pairs (2m, 2m+1) into sorted 8-element sequences across the pair.
+    {
+      float pv[4], pp[4];
+      int pi[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        pv[j] = __shfl_xor_sync(0xffffffffU, v[3 - j], 1);
+        pi[j] = __shfl_xor_sync(0xffffffffU, id[3 - j], 1);
+        pp[j] = __shfl_xor_sync(0xffffffffU, p[3 - j], 1);
+      }
+      const bool keepHigh = (lane & 1) == 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const bool takePartner = keepHigh ? ink2_route_better(pv[j], pi[j], v[j], id[j])
+                                          : ink2_route_better(v[j], id[j], pv[j], pi[j]);
+        if (takePartner) {
+          v[j] = pv[j];
+          id[j] = pi[j];
+          p[j] = pp[j];
+        }
+      }
+      ink2_route_bitonic_merge4_desc(v, id, p);
+    }
+
+    // Stages 2..5: O(log 32) warp bitonic top-8 merge across steps 2, 4, 8, 16.
+#pragma unroll
+    for (int step = 2; step <= 16; step <<= 1) {
+      const int xorMask = step | 1;
+      float pv[4], pp[4];
+      int pi[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        pv[j] = __shfl_xor_sync(0xffffffffU, v[3 - j], xorMask);
+        pi[j] = __shfl_xor_sync(0xffffffffU, id[3 - j], xorMask);
+        pp[j] = __shfl_xor_sync(0xffffffffU, p[3 - j], xorMask);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (ink2_route_better(pv[j], pi[j], v[j], id[j])) {
+          v[j] = pv[j];
+          id[j] = pi[j];
+          p[j] = pp[j];
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        pv[j] = __shfl_xor_sync(0xffffffffU, v[j], 1);
+        pi[j] = __shfl_xor_sync(0xffffffffU, id[j], 1);
+        pp[j] = __shfl_xor_sync(0xffffffffU, p[j], 1);
+      }
+      const bool keepHigh = (lane & 1) == 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const bool takePartner = keepHigh ? ink2_route_better(pv[j], pi[j], v[j], id[j])
+                                          : ink2_route_better(v[j], id[j], pv[j], pi[j]);
+        if (takePartner) {
+          v[j] = pv[j];
+          id[j] = pi[j];
+          p[j] = pp[j];
+        }
+      }
+      ink2_route_bitonic_merge4_desc(v, id, p);
+    }
+
+    // Deferred expert output update: lane 0 holds ranks 0..3, lane 1 holds ranks 4..7.
+    float topP[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      topP[j] = p[j];
+      topP[4 + j] = __shfl_sync(0xffffffffU, p[j], 1);
+    }
+    float denom = 1e-20f;
+    if (lane == 0) {
+      float sum = 0.f;
+      for (int t = 0; t < k; ++t) sum = __fadd_rn(sum, topP[t]);
+      denom = __fadd_rn(sum, 1e-20f);
+    }
+    denom = __shfl_sync(0xffffffffU, denom, 0);
+
+    const int srcLane = (lane >> 2) & 1;
+    const int elemIdx = lane & 3;
+    int outId = 0;
+    float outP = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int candId = __shfl_sync(0xffffffffU, id[j], srcLane);
+      const float candP = __shfl_sync(0xffffffffU, p[j], srcLane);
+      if (elemIdx == j) {
+        outId = candId;
+        outP = candP;
+      }
+    }
+    if (lane < k) {
+      ids[lane] = outId;
+      float wv = __fdiv_rn(outP, denom);
+      if (wscale != 0.f) wv = __fmul_rn(wv, wscale);
+      wts[lane] = wv;
+    }
+    return;
+  }
+
+  __shared__ float probs[INK2_MAX_EXPERTS], sel[INK2_MAX_EXPERTS];
   for (int i = lane; i < nexp; i += 32) {
     probs[i] = ink2_sigmoid(logits[i]);
     sel[i] = bias ? __fadd_rn(probs[i], bias[i]) : probs[i];
@@ -1334,14 +1497,14 @@ __global__ void k_ink2_route(const float *logits, const float *bias, int *ids, f
     float bv = -INFINITY;
     int bi = 0x7fffffff;
     for (int i = lane; i < nexp; i += 32)
-      if (sel[i] > bv || (sel[i] == bv && i < bi)) {
+      if (ink2_route_better(sel[i], i, bv, bi)) {
         bv = sel[i];
         bi = i;
       }
     for (int d = 16; d > 0; d >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffff, bv, d);
       const int oi = __shfl_xor_sync(0xffffffff, bi, d);
-      if (ov > bv || (ov == bv && oi < bi)) {
+      if (ink2_route_better(ov, oi, bv, bi)) {
         bv = ov;
         bi = oi;
       }
@@ -1469,7 +1632,8 @@ static __device__ __forceinline__ float ink2_stage(const float *x, int i, int si
 // llama.cpp (MIT) super-blocks exactly as k_iq2xxs_gemv / k_iq1m_gemv in iq_gemv.cuh;
 // 10 (Q2_0) and 11 (IQ1_S) are reserved for their own kernels.
 enum { INK2_NVFP4 = 0, INK2_IQ2XS, INK2_IQ2S, INK2_IQ3XXS, INK2_IQ3S, INK2_IQ4NL, INK2_Q3K, INK2_IQ4XS,
-       INK2_IQ2XXS, INK2_IQ1M, INK2_Q20, INK2_IQ1S, INK2_Q4K, INK2_Q5K, INK2_Q6K, INK2_Q2K, INK2_Q8_0 };
+       INK2_IQ2XXS, INK2_IQ1M, INK2_Q20, INK2_IQ1S, INK2_Q4K, INK2_Q5K, INK2_Q6K, INK2_Q2K, INK2_Q8_0,
+       INK2_FP6_MXFP8 };
 
 template <int FMT> struct Ink2ExpertSB {
   static constexpr int SB = FMT == INK2_IQ2XS ? 74 : FMT == INK2_IQ2S ? 82 : FMT == INK2_IQ3XXS ? 98
@@ -1863,6 +2027,152 @@ __global__ void k_ink2_expert_nvfp4(const uint8_t *Packed, const uint8_t *Scales
   }
 }
 
+// Native OCP MXFP6 (E2M3, 6-bit packed weights + UE8M0 block-32 scale) x MXFP8
+// (E4M3 activations + UE8M0 block-32 scale) MoE kernel for Inkling-2 last-4 layers
+// (layers 20-23). On Blackwell sm_120a/sm_120f/sm_121a (feature/family-specific
+// arch guard matching nvfp4_w4a4_gemm.cuh) emits
+// mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m3.e4m3.f32.ue8m0
+// (lowers to QMMA.SF.16832.F32.E2M3.E4M3.E8); other arches run exact-math fallback.
+// Weight layout: 32 E2M3 values packed into 24 bytes (4 x 6-bit per 3 bytes, LSB-first)
+// with one UE8M0 scale byte per 32-element block.
+#if defined(__CUDA_ARCH__) &&                                                      \
+    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
+     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1200))
+#define INK2_FP6_QMMA_NATIVE 1
+#else
+#define INK2_FP6_QMMA_NATIVE 0
+#endif
+static __device__ __forceinline__ float ink2_fp6_ue8m0_decode(uint8_t e) {
+  if (e == 0u) return __uint_as_float(0x00400000u);
+  if (e == 255u) return __uint_as_float(0x7fc00000u);
+  return __uint_as_float((uint32_t)e << 23);
+}
+
+static __device__ __forceinline__ float ink2_fp6_e2m3_decode(uint32_t code) {
+  const uint32_t s = (code >> 5) & 1u;
+  const uint32_t e = (code >> 3) & 3u;
+  const uint32_t m = code & 7u;
+  const float mag = (e == 0u) ? ((float)m * 0.125f) : ((1.0f + (float)m * 0.125f) * (float)(1u << (e - 1u)));
+  return s ? -mag : mag;
+}
+
+static __device__ __forceinline__ uint32_t ink2_fp6_unpack4_to_b32(const uint8_t *p) {
+  const uint32_t w24 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+  const uint32_t c0 = w24 & 0x3Fu;
+  const uint32_t c1 = (w24 >> 6) & 0x3Fu;
+  const uint32_t c2 = (w24 >> 12) & 0x3Fu;
+  const uint32_t c3 = (w24 >> 18) & 0x3Fu;
+  return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+}
+
+static __device__ __forceinline__ uint32_t ink2_fp6_unpack1(const uint8_t *blk24, int idx) {
+  const uint8_t *p = blk24 + (idx >> 2) * 3;
+  const uint32_t w24 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+  return (w24 >> ((idx & 3) * 6)) & 0x3Fu;
+}
+
+#if INK2_FP6_QMMA_NATIVE
+static __device__ __forceinline__ void ink2_mma_m16n8k32_e2m3_e4m3(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m3.e4m3.f32.ue8m0 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+#endif
+
+__global__ void __launch_bounds__(128) k_ink2_expert_fp6_mxfp8(
+    const uint8_t *__restrict__ Packed, const uint8_t *__restrict__ Scales, const int *__restrict__ ids,
+    const float *__restrict__ X, int xStride, float *__restrict__ Y, int rows, int in,
+    const float *__restrict__ escale, int situW, double beta, double lb) {
+  ink2_pdl_enter();
+  extern __shared__ uint8_t smem_fp6[];
+  const int nblk = in >> 5;
+  uint8_t *x_e4m3 = smem_fp6;
+  uint8_t *x_ue8m0 = smem_fp6 + in;
+
+  const int slot = blockIdx.y;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const float *xg = X + (size_t)slot * xStride;
+
+  for (int b = warp; b < nblk; b += 4) {
+    const int idx = (b << 5) + lane;
+    const float v = ink2_stage(xg, idx, situW, beta, lb);
+    const float amax = ink2_warp_max(fabsf(v));
+    const uint8_t xs = ink2_ue8m0_ceil_encode(__fdiv_rn(amax, kInk2FP8Max));
+    const float inv = xs ? __frcp_rn(ink2_fp6_ue8m0_decode(xs)) : 0.0f;
+    x_e4m3[idx] = xs ? ink2_e4m3fn_encode(__fmul_rn(v, inv)) : 0u;
+    if (lane == 0) x_ue8m0[b] = xs;
+  }
+  __syncthreads();
+
+  const int eid = ids[slot];
+  const size_t row_bytes = (size_t)nblk * 24u;
+  const size_t ebase = (size_t)eid * (size_t)rows;
+  const int r0 = (blockIdx.x * 4 + warp) * 16;
+
+#if INK2_FP6_QMMA_NATIVE
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int rowLo = r0 + g;
+  const int rowHi = r0 + g + 8;
+  const int sfRow = r0 + g + 8 * (t & 1);
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int b = 0; b < nblk; ++b) {
+    const size_t blkOff = (size_t)b * 24u;
+    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+    if (rowLo < rows) {
+      const uint8_t *wlo = Packed + (ebase + (size_t)rowLo) * row_bytes + blkOff;
+      a0 = ink2_fp6_unpack4_to_b32(wlo + t * 3);
+      a2 = ink2_fp6_unpack4_to_b32(wlo + (t + 4) * 3);
+    }
+    if (rowHi < rows) {
+      const uint8_t *whi = Packed + (ebase + (size_t)rowHi) * row_bytes + blkOff;
+      a1 = ink2_fp6_unpack4_to_b32(whi + t * 3);
+      a3 = ink2_fp6_unpack4_to_b32(whi + (t + 4) * 3);
+    }
+    const uint32_t sfa = (sfRow < rows) ? (uint32_t)Scales[(ebase + (size_t)sfRow) * (size_t)nblk + b] : 0u;
+    uint32_t b0 = 0u, b1 = 0u, sfb = 0u;
+    if (g == 0) {
+      const uint8_t *xb = x_e4m3 + (size_t)b * 32u;
+      b0 = *reinterpret_cast<const uint32_t *>(xb + t * 4);
+      b1 = *reinterpret_cast<const uint32_t *>(xb + 16 + t * 4);
+      sfb = (uint32_t)x_ue8m0[b];
+    }
+    ink2_mma_m16n8k32_e2m3_e4m3(acc, a0, a1, a2, a3, b0, b1, sfa, sfb);
+  }
+
+  if (t == 0) {
+    const float es = escale ? escale[eid] : 1.0f;
+    if (rowLo < rows) Y[(size_t)slot * rows + rowLo] = escale ? __fmul_rn(acc[0], es) : acc[0];
+    if (rowHi < rows) Y[(size_t)slot * rows + rowHi] = escale ? __fmul_rn(acc[2], es) : acc[2];
+  }
+#else
+  for (int rr = 0; rr < 16; ++rr) {
+    const int o = r0 + rr;
+    if (o >= rows) break;
+    const uint8_t *wrow = Packed + (ebase + (size_t)o) * row_bytes;
+    const uint8_t *wsc = Scales + (ebase + (size_t)o) * (size_t)nblk;
+    float sum = 0.0f;
+    for (int b = 0; b < nblk; ++b) {
+      const uint8_t xs = x_ue8m0[b];
+      if (xs == 0u) continue;
+      const float wv = ink2_fp6_e2m3_decode(ink2_fp6_unpack1(wrow + (size_t)b * 24u, lane));
+      const float xv = ink2_e4m3fn_decode(x_e4m3[(size_t)b * 32u + lane]);
+      const float sc = __fmul_rn(ink2_fp6_ue8m0_decode(wsc[b]), ink2_fp6_ue8m0_decode(xs));
+      sum = fmaf(__fmul_rn(wv, xv), sc, sum);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (lane == 0) Y[(size_t)slot * rows + o] = escale ? __fmul_rn(sum, escale[eid]) : sum;
+  }
+#endif
+}
+
 #include "inkling2_expert_gemv.cuh"
 
 static inline int ink2_last_error(void) { return (int)cudaGetLastError(); }
@@ -1928,21 +2238,24 @@ extern "C" int fcuda_ink2_mix(const float *const *states, int ns, const float *q
   for (int i = 0; i < INK2_MAX_STATES; ++i) st.p[i] = i < ns ? states[i] : nullptr;
   Ink2Norms nw;
   for (int q = 0; q < INK2_MAX_QUERIES; ++q) nw.w[q] = norms && q < nq ? norms[q] : nullptr;
+  const int hr_rms_armed =
+      norms && __builtin_expect((fcuda_hotreload_active_mask() & (1u << FCUDA_HR_RMSNORM)) != 0, 0);
   const int threads = ((n + INK2_MIX_CTAS - 1) / INK2_MIX_CTAS + 31) & ~31;
   // the cluster body reduces one (state, query) sum per thread
   if (threads <= 1024 && threads >= ns * (1 + nq) && ink2_cluster_ok()) {
     cudaError_t e = cudaSuccess;
-    const int norm = norms ? 1 : 0;
+    const int norm = (norms && !hr_rms_armed) ? 1 : 0;
     switch (nq) {
     case 1: FCUDA_TS("k_ink2_mixc", INK2_MIX_CTAS, e = ink2_mixc_launch<1>(st, ns, queries, nw, norm, eps, out, n, threads)); break;
     case 2: FCUDA_TS("k_ink2_mixc", INK2_MIX_CTAS, e = ink2_mixc_launch<2>(st, ns, queries, nw, norm, eps, out, n, threads)); break;
     case 3: FCUDA_TS("k_ink2_mixc", INK2_MIX_CTAS, e = ink2_mixc_launch<3>(st, ns, queries, nw, norm, eps, out, n, threads)); break;
     default: FCUDA_TS("k_ink2_mixc", INK2_MIX_CTAS, e = ink2_mixc_launch<4>(st, ns, queries, nw, norm, eps, out, n, threads)); break;
     }
-    return (int)e;
+    if (e != cudaSuccess || !hr_rms_armed) return (int)e;
+  } else {
+    const int rc = fcuda_ink2_mix_plain(st, queries, nq, out, n);
+    if (rc != 0 || !norms) return rc;
   }
-  const int rc = fcuda_ink2_mix_plain(st, queries, nq, out, n);
-  if (rc != 0 || !norms) return rc;
   for (int q = 0; q < nq; ++q) {
     float *row = out + (size_t)q * n;
     if (!norms[q] || !fcuda_hotreload_try_rmsnorm(row, norms[q], row, 1, n, eps)) {
@@ -2100,9 +2413,18 @@ extern "C" int fcuda_ink2_control(const float *const *ptrs, int nj, float *g, fl
   const dim3 ag((n + INK2_CTRL_APPLY_WARPS * 32 - 1) / (INK2_CTRL_APPLY_WARPS * 32), nj);
   FCUDA_TS("k_ink2_ctrl_apply64", ag, k_ink2_ctrl_apply64<<<ag, INK2_CTRL_APPLY_WARPS * 32, 0, g_stream>>>(cs, g, out, n));
   if (norms) {
-    Ink2Norms nw;
-    for (int q = 0; q < INK2_MAX_QUERIES; ++q) nw.w[q] = q < nj ? norms[q] : nullptr;
-    FCUDA_TS("k_ink2_rms_multi", nj, k_ink2_rms_multi<<<nj, 1024, 0, g_stream>>>(out, nw, out, n, eps));
+    if (__builtin_expect((fcuda_hotreload_active_mask() & (1u << FCUDA_HR_RMSNORM)) != 0, 0)) {
+      for (int q = 0; q < nj; ++q) {
+        float *row = out + (size_t)q * n;
+        if (!norms[q] || !fcuda_hotreload_try_rmsnorm(row, norms[q], row, 1, n, eps)) {
+          FCUDA_TS("k_ink2_rms_rows", 1, k_ink2_rms_rows<<<1, 1024, 0, g_stream>>>(row, norms[q], row, n, eps));
+        }
+      }
+    } else {
+      Ink2Norms nw;
+      for (int q = 0; q < INK2_MAX_QUERIES; ++q) nw.w[q] = q < nj ? norms[q] : nullptr;
+      FCUDA_TS("k_ink2_rms_multi", nj, k_ink2_rms_multi<<<nj, 1024, 0, g_stream>>>(out, nw, out, n, eps));
+    }
   }
   return ink2_last_error();
 }
@@ -2572,6 +2894,7 @@ extern "C" int fcuda_ink2_moe_combine(const float *down, const float *wts, float
 extern "C" int fcuda_ink2_add(const float *a, const float *b, float *out, int n) {
   if (out == a && fcuda_hotreload_try_add(out, b, n)) return ink2_last_error();
   if (out == b && fcuda_hotreload_try_add(out, a, n)) return ink2_last_error();
+  if (fcuda_hotreload_try_add3(a, b, out, n)) return ink2_last_error();
   FCUDA_TS("k_ink2_add", (n + 255) / 256, k_ink2_add<<<(n + 255) / 256, 256, 0, g_stream>>>(a, b, out, n));
   return ink2_last_error();
 }
@@ -2678,6 +3001,17 @@ extern "C" int fcuda_ink2_expert_gemv_ptrs(int fmt, const uint8_t *W, const uint
     if (Wptrs || !scales || (in & 31) != 0) return (int)cudaErrorInvalidValue;
     FCUDA_TS("k_ink2_expert_q8", iqgrid, k_ink2_expert_q8<<<iqgrid, 256, in * sizeof(float), g_stream>>>(
         (const signed char *)W, (const float *)scales, ids, X, xStride, Y, rows, in, escale, situW, beta, lb));
+    break;
+  case INK2_FP6_MXFP8:
+    if (Wptrs || !W || !scales || (in & 31) != 0 || in <= 0 || rows <= 0 || k <= 0)
+      return (int)cudaErrorInvalidValue;
+    {
+      const dim3 fp6grid((rows + 63) / 64, k);
+      const size_t fp6smem = (size_t)in + (size_t)(in >> 5);
+      FCUDA_TS("k_ink2_expert_fp6_mxfp8", fp6grid,
+               k_ink2_expert_fp6_mxfp8<<<fp6grid, 128, fp6smem, g_stream>>>(
+                   W, scales, ids, X, xStride, Y, rows, in, escale, situW, beta, lb));
+    }
     break;
   default:
     return (int)cudaErrorInvalidValue;
@@ -2845,3 +3179,52 @@ struct fcuda_ink2_graph_reset_reg {
   fcuda_ink2_graph_reset_reg() { fcuda_hr_register_graph_reset(fcuda_ink2_graph_reset); }
 };
 static fcuda_ink2_graph_reset_reg g_ink2_graph_reset_reg;
+
+// Lossless 5-bit offset + base-bit NVFP4 scale-factor unpacker (3x8B -> 2B + side table).
+static constexpr int INK2_NVFP4_SCALE_GROUP_TRIPLES = 64;
+static constexpr uint16_t INK2_NVFP4_SCALE_ESCAPE = 0x1Fu;
+
+struct Ink2NVFP4ScaleSideEntry {
+  uint32_t index;
+  uint8_t value;
+  uint8_t pad[3];
+};
+
+static __device__ __forceinline__ uint8_t ink2_nvfp4_scale_side_lookup(
+    const Ink2NVFP4ScaleSideEntry *side, int side_len, uint32_t idx) {
+  int lo = 0, hi = side_len;
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if (side[mid].index < idx) lo = mid + 1;
+    else hi = mid;
+  }
+  return (lo < side_len && side[lo].index == idx) ? side[lo].value : 0u;
+}
+
+static __device__ __forceinline__ uint8_t ink2_nvfp4_unpack_scale_at(
+    const uint16_t *words, const uint8_t *group_bases,
+    const Ink2NVFP4ScaleSideEntry *side, int side_len, uint32_t idx) {
+  const uint32_t t = idx / 3u;
+  const uint32_t lane = idx - t * 3u;
+  const uint16_t word = words[t];
+  const uint16_t off = (word >> (lane * 5u)) & 0x1Fu;
+  if (off == INK2_NVFP4_SCALE_ESCAPE) {
+    return ink2_nvfp4_scale_side_lookup(side, side_len, idx);
+  }
+  const uint32_t grp = t / (uint32_t)INK2_NVFP4_SCALE_GROUP_TRIPLES;
+  const uint8_t base = group_bases[(grp << 1) + ((word >> 15) & 1u)];
+  return (uint8_t)(base + (uint8_t)off);
+}
+
+static __device__ __forceinline__ void ink2_nvfp4_unpack_scale_triple(
+    uint16_t word, uint8_t base0, uint8_t base1, uint32_t base_idx,
+    const Ink2NVFP4ScaleSideEntry *side, int side_len,
+    uint8_t &s0, uint8_t &s1, uint8_t &s2) {
+  const uint8_t base = (word & 0x8000u) ? base1 : base0;
+  const uint16_t o0 = word & 0x1Fu;
+  const uint16_t o1 = (word >> 5) & 0x1Fu;
+  const uint16_t o2 = (word >> 10) & 0x1Fu;
+  s0 = (o0 == INK2_NVFP4_SCALE_ESCAPE) ? ink2_nvfp4_scale_side_lookup(side, side_len, base_idx + 0u) : (uint8_t)(base + o0);
+  s1 = (o1 == INK2_NVFP4_SCALE_ESCAPE) ? ink2_nvfp4_scale_side_lookup(side, side_len, base_idx + 1u) : (uint8_t)(base + o1);
+  s2 = (o2 == INK2_NVFP4_SCALE_ESCAPE) ? ink2_nvfp4_scale_side_lookup(side, side_len, base_idx + 2u) : (uint8_t)(base + o2);
+}

@@ -41,9 +41,9 @@ func containsPrivateBoundary(c Candidate) bool {
 	return false
 }
 
-var companionIssueReferenceRE = regexp.MustCompile(`^(?:trantor-companion#|anthony-chaudhary/trantor-companion#|https://github\.com/anthony-chaudhary/trantor-companion/issues/)[1-9][0-9]*$`)
-var companionIssueLinkRE = regexp.MustCompile(`\[([^\[\]\r\n]*)\]\(\s*https://github\.com/anthony-chaudhary/trantor-companion/issues/[1-9][0-9]*\s*\)`)
-var companionIssueDefinitionRE = regexp.MustCompile(`(?m)^[ \t]{0,3}\[([^\[\]\r\n]*)\]:[ \t]*https://github\.com/anthony-chaudhary/trantor-companion/issues/[1-9][0-9]*[ \t]*\r?$`)
+var companionIssueReferenceRE = regexp.MustCompile(`^(?:trantor-companion#|firstfoundation-labs/trantor-companion#|https://github\.com/firstfoundation-labs/trantor-companion/issues/)[1-9][0-9]*$`)
+var companionIssueLinkRE = regexp.MustCompile(`\[([^\[\]\r\n]*)\]\(\s*https://github\.com/firstfoundation-labs/trantor-companion/issues/[1-9][0-9]*\s*\)`)
+var companionIssueDefinitionRE = regexp.MustCompile(`(?m)^[ \t]{0,3}\[([^\[\]\r\n]*)\]:[ \t]*https://github\.com/firstfoundation-labs/trantor-companion/issues/[1-9][0-9]*[ \t]*\r?$`)
 var companionDestinationSyntaxRE = regexp.MustCompile(`\]\s*[(:]`)
 var companionHTMLAttributeRE = regexp.MustCompile(`(?s)<\s*[a-z][^>]*=`)
 

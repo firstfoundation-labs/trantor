@@ -59,3 +59,22 @@ func compilePTXViaNVRTC(src []byte, arch string) ([]byte, error) {
 	}
 	return C.GoBytes(unsafe.Pointer(outPTX), C.int(outLen)), nil
 }
+
+func compileHeaderlessCubinViaNVRTC(src []byte, arch string, flags []string) ([]byte, []byte, string, error) {
+	if err := ValidateHeaderlessCUDA(src); err != nil {
+		return nil, nil, "", err
+	}
+	ptx, err := compilePTXViaNVRTC(src, arch)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	hook := currentNVJitLinkHook()
+	if hook == nil {
+		return ptx, nil, "", ErrNVJitLinkNotRegistered
+	}
+	cubin, infoLog, err := hook(ptx, arch, flags)
+	if err != nil {
+		return ptx, nil, infoLog, err
+	}
+	return ptx, cubin, infoLog, nil
+}

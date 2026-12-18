@@ -96,7 +96,8 @@ type TieredExpertController struct {
 	engramCache    *EngramNVMeCache
 	shardFiles     []*os.File
 	directActive   bool
-	asyncL1Promote bool
+	asyncL1Promote atomic.Bool
+	tuningGen      atomic.Uint64
 	splitPlanPool  sync.Pool
 
 	ioJobs    chan directIOJob
@@ -138,9 +139,6 @@ func NewTieredExpertController(cfg TieredExpertControllerConfig) (*TieredExpertC
 	l1Max := cfg.L1MaxBudgetBytes
 	if l1Max <= 0 {
 		l1Max = DefaultAegisL1MaxBytes
-	}
-	if l1Max > DefaultAegisL1MaxBytes {
-		return nil, fmt.Errorf("%w: L1 max budget %d > hard cap %d", ErrL1BudgetExceeded, l1Max, DefaultAegisL1MaxBytes)
 	}
 
 	l1 := cfg.L1
@@ -261,16 +259,16 @@ func NewTieredExpertController(cfg TieredExpertControllerConfig) (*TieredExpertC
 	splitCfg.RunPromotedOnCPU = false
 
 	rc := &TieredExpertController{
-		catalog:        cfg.Catalog,
-		l1:             l1,
-		l2:             l2,
-		planner:        NewSplitPlanner(l1, l2, splitCfg),
-		engramCache:    engramCache,
-		shardFiles:     files,
-		directActive:   allDirect,
-		asyncL1Promote: cfg.AsyncL1Promote,
-		ioJobs:         make(chan directIOJob, qd*4),
+		catalog:      cfg.Catalog,
+		l1:           l1,
+		l2:           l2,
+		planner:      NewSplitPlanner(l1, l2, splitCfg),
+		engramCache:  engramCache,
+		shardFiles:   files,
+		directActive: allDirect,
+		ioJobs:       make(chan directIOJob, qd*4),
 	}
+	rc.asyncL1Promote.Store(cfg.AsyncL1Promote)
 	rc.splitPlanPool.New = func() any {
 		return NewSplitPlan(16)
 	}
@@ -856,7 +854,7 @@ func (rc *TieredExpertController) executeL3Misses(
 					recordErr(err)
 					continue
 				}
-				if rc.asyncL1Promote && rc.l1 != nil && callbacks.UploadL2ToL1 != nil {
+				if rc.asyncL1Promote.Load() && rc.l1 != nil && callbacks.UploadL2ToL1 != nil {
 					if l1Slot, devOff, _, _, alreadyHit, aerr := rc.l1.Allocate(item.key, true); aerr == nil {
 						addL1Pin(l1Slot)
 						rc.observeL1Peak()
@@ -1090,6 +1088,77 @@ func (rc *TieredExpertController) L2() *L2Cache {
 
 func (rc *TieredExpertController) EngramCache() *EngramNVMeCache {
 	return rc.engramCache
+}
+
+type OffloadTuning struct {
+	PromoteThreshold    uint32 `json:"promote_threshold"`
+	MaxPromotesPerLayer int    `json:"max_promotes_per_layer"`
+	AsyncL1Promote      bool   `json:"async_l1_promote"`
+}
+
+type OffloadTuningPatch struct {
+	PromoteThreshold    *uint32 `json:"promote_threshold,omitempty"`
+	MaxPromotesPerLayer *int    `json:"max_promotes_per_layer,omitempty"`
+	AsyncL1Promote      *bool   `json:"async_l1_promote,omitempty"`
+}
+
+func (rc *TieredExpertController) Tuning() OffloadTuning {
+	if rc == nil {
+		return OffloadTuning{}
+	}
+	thresh, maxPer := rc.planner.PromotePolicy()
+	return OffloadTuning{
+		PromoteThreshold:    thresh,
+		MaxPromotesPerLayer: maxPer,
+		AsyncL1Promote:      rc.asyncL1Promote.Load(),
+	}
+}
+
+func (rc *TieredExpertController) UpdateTuning(patch OffloadTuningPatch) (OffloadTuning, OffloadTuning, uint64) {
+	if rc == nil {
+		return OffloadTuning{}, OffloadTuning{}, 0
+	}
+	prev := rc.Tuning()
+	next := prev
+	if patch.PromoteThreshold != nil {
+		next.PromoteThreshold = *patch.PromoteThreshold
+	}
+	if patch.MaxPromotesPerLayer != nil {
+		next.MaxPromotesPerLayer = *patch.MaxPromotesPerLayer
+	}
+	if patch.AsyncL1Promote != nil {
+		next.AsyncL1Promote = *patch.AsyncL1Promote
+	}
+	rc.planner.SetPromotePolicy(next.PromoteThreshold, next.MaxPromotesPerLayer)
+	rc.asyncL1Promote.Store(next.AsyncL1Promote)
+	gen := rc.tuningGen.Add(1)
+	return prev, next, gen
+}
+
+var (
+	activeCtrlMu sync.RWMutex
+	activeCtrl   *TieredExpertController
+)
+
+func RegisterActiveController(rc *TieredExpertController) {
+	activeCtrlMu.Lock()
+	activeCtrl = rc
+	activeCtrlMu.Unlock()
+}
+
+func UnregisterActiveController(rc *TieredExpertController) {
+	activeCtrlMu.Lock()
+	if activeCtrl == rc {
+		activeCtrl = nil
+	}
+	activeCtrlMu.Unlock()
+}
+
+func ActiveController() *TieredExpertController {
+	activeCtrlMu.RLock()
+	ctrl := activeCtrl
+	activeCtrlMu.RUnlock()
+	return ctrl
 }
 
 func (rc *TieredExpertController) Close() error {

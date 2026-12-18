@@ -54,7 +54,7 @@ func (s *Server) toolsListViewWithAblation(ablate bool) ([]map[string]any, MCPTo
 	if !ablate {
 		hasRecovery := false
 		for _, td := range full {
-			if td["name"] == "trantor_tools_search" {
+			if td["name"] == "trantor_tools_search" || td["name"] == "trantor_tools_search" {
 				hasRecovery = true
 				break
 			}
@@ -198,7 +198,7 @@ func (s *Server) bootstrapToolDescriptors() []map[string]any {
 	full := s.exposedToolDescriptors()
 	out := make([]map[string]any, 0, len(bootstrapToolNames))
 	for _, td := range full {
-		if n, _ := td["name"].(string); bootstrapToolNames[n] {
+		if n, _ := td["name"].(string); bootstrapToolNames[n] || bootstrapToolNames[gatewayDispatchToolName(n)] {
 			out = append(out, td)
 		}
 	}
@@ -218,17 +218,23 @@ func (s *Server) curatedCeilingToolDescriptors(full []map[string]any, ceiling in
 	}
 	seen := make(map[string]bool, ceiling)
 	for _, name := range curatedPriorityToolNames {
-		if td, ok := byName[name]; ok && !seen[name] {
-			out = append(out, td)
-			seen[name] = true
-			if len(out) == ceiling {
-				return out
+		candidates := []string{name}
+		if alias, ok := fakToTrantorTool[name]; ok {
+			candidates = append(candidates, alias)
+		}
+		for _, cand := range candidates {
+			if td, ok := byName[cand]; ok && !seen[cand] {
+				out = append(out, td)
+				seen[cand] = true
+				if len(out) == ceiling {
+					return out
+				}
 			}
 		}
 	}
 	for _, td := range full {
 		n, _ := td["name"].(string)
-		if bootstrapToolNames[n] && !seen[n] {
+		if (bootstrapToolNames[n] || bootstrapToolNames[gatewayDispatchToolName(n)]) && !seen[n] {
 			out = append(out, td)
 			seen[n] = true
 			if len(out) == ceiling {

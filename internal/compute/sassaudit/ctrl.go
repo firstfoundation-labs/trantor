@@ -40,7 +40,7 @@ type ControlWord struct {
 func ParseCtrl(hi uint64) ControlWord {
 	return ControlWord{
 		Stall:        uint8((hi >> ctrlStallShift) & ctrlStallMask),
-		Yield:        ((hi >> ctrlYieldShift) & ctrlYieldMask) != 0,
+		Yield:        ((hi >> ctrlYieldShift) & ctrlYieldMask) == 0,
 		WriteBarrier: uint8((hi >> ctrlWriteBarShift) & ctrlBarMask),
 		ReadBarrier:  uint8((hi >> ctrlReadBarShift) & ctrlBarMask),
 		WaitMask:     uint8((hi >> ctrlWaitMaskShift) & ctrlWaitMask),
@@ -73,9 +73,9 @@ func (c ControlWord) Delay() uint8 {
 
 func (c ControlWord) B109() uint8 {
 	if c.Yield {
-		return 1
+		return 0
 	}
-	return 0
+	return 1
 }
 
 func (c ControlWord) HasWriteBarrier() bool {
@@ -89,7 +89,7 @@ func (c ControlWord) HasReadBarrier() bool {
 func (c ControlWord) EncodeUpper() uint64 {
 	var hi uint64
 	hi |= (uint64(c.Stall) & ctrlStallMask) << ctrlStallShift
-	if c.Yield {
+	if !c.Yield {
 		hi |= uint64(1) << ctrlYieldShift
 	}
 	hi |= (uint64(c.WriteBarrier) & ctrlBarMask) << ctrlWriteBarShift

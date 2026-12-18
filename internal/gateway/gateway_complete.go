@@ -34,7 +34,7 @@ func (s *Server) maybePlanMessages(ctx context.Context, trace string, messages [
 
 func hasStructuredToolContinuation(messages []agent.Message) bool {
 	for _, m := range messages {
-		if len(m.ToolCalls) > 0 || m.FunctionCall != nil || m.ToolCallID != "" {
+		if len(m.ToolCalls) > 0 || m.FunctionCall != nil || m.ToolCallID != "" || len(m.ResponsesRawInput) > 0 {
 			return true
 		}
 	}

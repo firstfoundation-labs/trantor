@@ -94,6 +94,8 @@ static int block_bytes(int fmt) {
 		return 66;
 	case HOSTIQ_IQ2XS:
 		return 74;
+	case HOSTIQ_Q2K:
+		return 84;
 	default:
 		return 56;
 	}
@@ -183,6 +185,34 @@ static void dequant_iq1m(const uint8_t *b, float *out) {
 	}
 }
 
+static void dequant_q2k(const uint8_t *b, float *out) {
+	const uint8_t *scales = b;
+	const uint8_t *q = b + 16;
+	float d = f16_to_f32(u16le(b + 80));
+	float dmin = f16_to_f32(u16le(b + 82));
+	int qi = 0;
+	int is = 0;
+	for (int n = 0; n < 256; n += 128) {
+		int shift = 0;
+		for (int j = 0; j < 4; j++) {
+			uint8_t sc = scales[is++];
+			float dl = d * (float)(sc & 0x0fu);
+			float ml = dmin * (float)(sc >> 4);
+			for (int l = 0; l < 16; l++) {
+				out[n + j * 32 + l] = dl * (float)((q[qi + l] >> shift) & 3u) - ml;
+			}
+			sc = scales[is++];
+			dl = d * (float)(sc & 0x0fu);
+			ml = dmin * (float)(sc >> 4);
+			for (int l = 0; l < 16; l++) {
+				out[n + j * 32 + 16 + l] = dl * (float)((q[qi + 16 + l] >> shift) & 3u) - ml;
+			}
+			shift += 2;
+		}
+		qi += 32;
+	}
+}
+
 static void dequant_block(int fmt, const uint8_t *b, float *out) {
 	switch (fmt) {
 	case HOSTIQ_IQ2XXS:
@@ -190,6 +220,9 @@ static void dequant_block(int fmt, const uint8_t *b, float *out) {
 		break;
 	case HOSTIQ_IQ2XS:
 		dequant_iq2xs(b, out);
+		break;
+	case HOSTIQ_Q2K:
+		dequant_q2k(b, out);
 		break;
 	default:
 		dequant_iq1m(b, out);
@@ -357,6 +390,34 @@ static float q8k_row(int fmt, int avx2, const uint8_t *row, int64_t nblk, const 
 				}
 			}
 			acc += dw * a->d * 0.125f * (float)isum;
+		} else if (fmt == HOSTIQ_Q2K) {
+			const uint8_t *scales = b;
+			const uint8_t *qs = b + 16;
+			float dw = f16_to_f32(u16le(b + 80));
+			float dm = f16_to_f32(u16le(b + 82));
+			int32_t isum_q = 0, isum_m = 0;
+			for (int h = 0; h < 2; h++) {
+				for (int j = 0; j < 4; j++) {
+					int sh = 2 * j;
+					for (int sub = 0; sub < 2; sub++) {
+						uint8_t sc = scales[8 * h + 2 * j + sub];
+						int32_t scq = (int32_t)(sc & 0x0fu);
+						int32_t scm = (int32_t)(sc >> 4);
+						const uint8_t *qp = qs + 32 * h + 16 * sub;
+						const int8_t *qq = qa + 128 * h + 32 * j + 16 * sub;
+						int32_t qs_acc = 0, qa_acc = 0;
+						for (int l = 0; l < 16; l++) {
+							int32_t qv = (int32_t)((qp[l] >> sh) & 3u);
+							int32_t av = (int32_t)qq[l];
+							qs_acc += qv * av;
+							qa_acc += av;
+						}
+						isum_q += scq * qs_acc;
+						isum_m += scm * qa_acc;
+					}
+				}
+			}
+			acc += (dw * a->d) * (float)isum_q - (dm * a->d) * (float)isum_m;
 		} else {
 			/* IQ1_M: the super-block scale is spread over the scale nibbles. */
 			const uint8_t *qs = b;
@@ -1153,6 +1214,12 @@ int hostiq_have_avx512vnni(void) { return 0; }
 
 void hostiq_q8k_rows_isa(int fmt, int isa, const uint8_t *raw, int64_t row_bytes, int64_t nblk,
                          const hostiq_q8k *q, int64_t lo, int64_t hi, float *y) {
+	if (fmt == HOSTIQ_Q2K) {
+		for (int64_t o = lo; o < hi; o++) {
+			y[o - lo] = q8k_row(fmt, 0, raw + o * row_bytes, nblk, q);
+		}
+		return;
+	}
 	int64_t o = lo;
 #if HOSTIQ_X86
 	for (; o + 4 <= hi; o += 4) {
@@ -1369,7 +1436,7 @@ void hostiq_q8k_rows_batch_isa(int fmt, int isa, const uint8_t *raw, int64_t row
 	}
 	if (nq > HOSTIQ_MAX_BATCH) nq = HOSTIQ_MAX_BATCH;
 #if HOSTIQ_X86
-	if (isa == HOSTIQ_ISA_VNNI) {
+	if (isa == HOSTIQ_ISA_VNNI && fmt != HOSTIQ_Q2K) {
 		if (fmt == HOSTIQ_IQ1M) {
 			for (int64_t o = lo; o < hi; o++) {
 				q8k_row_iq1m_vnni_batch(raw + o * row_bytes, nblk, nq, qs, ys, o - lo);

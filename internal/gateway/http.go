@@ -18,6 +18,7 @@ import (
 	"firstfoundation.si/trantor/internal/cacheobs"
 	"firstfoundation.si/trantor/internal/compute"
 	"firstfoundation.si/trantor/pkg/deploykit/probe"
+	"firstfoundation.si/trantor/pkg/enginekit"
 	"firstfoundation.si/trantor/pkg/gatewayauth"
 )
 
@@ -102,6 +103,8 @@ func (s *Server) routeTable() []gatewayRoute {
 		{"/v1/trantor/control/events", s.handleControlEvents},
 		{"/v1/control/telemetry", s.handleControlTelemetry},
 		{"/v1/trantor/control/telemetry", s.handleControlTelemetry},
+		{"/v1/control/keyset", s.handleControlKeyset},
+		{"/v1/trantor/control/keyset", s.handleControlKeyset},
 		{"/v1/trantor/control/directives", s.handleControlDirectives},
 		{"/v1/trantor/control/directives/", s.handleControlDirectives},
 		{"/v1/trantor/policy", s.handleFakPolicyObserve},
@@ -111,8 +114,8 @@ func (s *Server) routeTable() []gatewayRoute {
 		{"/v1/trantor/route/reload", s.handleFakRouteReload},
 		{"/v1/trantor/kv/reload", s.handleFakKVReload},
 		{"/v1/trantor/components", s.handleFakComponents},
-		{"/v1/trantor/components/reload", s.handleFakComponentsReload},
-		{"/v1/trantor/components/rollback", s.handleFakComponentsRollback},
+		{"/v1/trantor/components/reload", s.requireLiveComputeHotSwap(s.handleFakComponentsReload)},
+		{"/v1/trantor/components/rollback", s.requireLiveComputeHotSwap(s.handleFakComponentsRollback)},
 		{"/v1/trantor/trace/reset", s.handleFakTraceReset},
 		{"/v1/trantor/trace/", s.handleFakTraceObserve},
 		{"/v1/trantor/discovery/", s.handleFakSessionDiscovery},
@@ -156,7 +159,7 @@ func isControlDirectivePath(path string) bool {
 }
 
 func (s *Server) handleControlDirectives(w http.ResponseWriter, r *http.Request) {
-	if s.controlIngress == nil || (s.requireKey == "" && s.keyset == nil) {
+	if s.controlIngress == nil || (s.requireKey == "" && s.activeKeyset() == nil) {
 		writeControlReceipt(w, http.StatusServiceUnavailable,
 			rejectedControlReceipt(ControlDirective{}, "unavailable", "journal_unavailable"))
 		return
@@ -173,6 +176,35 @@ func (s *Server) handleHealthWithAuthProof(w http.ResponseWriter, r *http.Reques
 	s.handleHealth(w, r)
 }
 
+func isV41ComputeMutatingPath(path string) bool {
+	switch path {
+	case "/v1/trantor/v41/components/reload",
+		"/v1/trantor/v41/components/reload-batch",
+		"/v1/trantor/v41/components/rollback":
+		return true
+	default:
+		return false
+	}
+}
+
+func writeProdLockedComputeHotSwapError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": enginekit.ErrProdLockedComputeHotSwap.Error(),
+	})
+}
+
+func (s *Server) requireLiveComputeHotSwap(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !enginekit.CurrentRuntimeStage().AllowsLiveComputeHotSwap() {
+			writeProdLockedComputeHotSwapError(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, rt := range s.routeTable() {
@@ -186,7 +218,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/trantor/arms/lease", s.handleFakArmsLease)
 	mux.HandleFunc("/v1/trantor/arms/limits", s.handleFakArmsLimits)
 	mux.HandleFunc("/a2a/v1/director/digest", s.handleA2AGetDirectorDigest)
-	compute.RegisterV41HotReloadRoutes(mux)
+	mux.HandleFunc("/v1/control/capabilities", s.handleControlCapabilities)
+	mux.HandleFunc("/v1/trantor/control/capabilities", s.handleControlCapabilities)
+	mux.HandleFunc("/v1/control/grammar", s.handleControlGrammar)
+	mux.HandleFunc("/v1/trantor/control/grammar", s.handleControlGrammar)
+	mux.HandleFunc("/v1/control/grammar/rollback", s.handleControlGrammarRollback)
+	mux.HandleFunc("/v1/trantor/control/grammar/rollback", s.handleControlGrammarRollback)
+	mux.HandleFunc("/v1/control/checkpoint/export", s.handleControlCheckpointExport)
+	mux.HandleFunc("/v1/trantor/control/checkpoint/export", s.handleControlCheckpointExport)
+	mux.HandleFunc("/v1/control/checkpoint/import", s.handleControlCheckpointImport)
+	mux.HandleFunc("/v1/trantor/control/checkpoint/import", s.handleControlCheckpointImport)
+	v41Mux := http.NewServeMux()
+	compute.RegisterV41HotReloadRoutes(v41Mux)
+	mux.Handle("/v1/trantor/v41/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !enginekit.CurrentRuntimeStage().AllowsLiveComputeHotSwap() && isV41ComputeMutatingPath(r.URL.Path) {
+			writeProdLockedComputeHotSwapError(w)
+			return
+		}
+		v41Mux.ServeHTTP(w, r)
+	}))
 	if s.richDashboards != nil && s.richDashboards.proxyGrafana && s.richDashboards.proxy != nil {
 		prefix := s.richDashboards.proxyPrefix
 		if prefix == "" {

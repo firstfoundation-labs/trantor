@@ -61,10 +61,10 @@
       "path": "2026/08/27/codex-conformance.jsonl",
       "features": ["empty_content", "future_unknown_types", "malformed_rows", "mirrors", "nested_malformed", "out_of_order_tools", "unicode", "unknown_message_blocks"],
       "coverage": {
-        "row_subtypes": ["event_msg", "response_item", "session_meta", "turn_context"],
+        "row_subtypes": ["event_msg", "response_item", "session_meta", "thread_settings_applied", "token_usage_record", "turn_context"],
         "content_subtypes": ["custom_tool_call", "custom_tool_call_output", "function_call", "function_call_output", "message", "reasoning", "web_search_call"],
         "message_block_subtypes": ["input_text", "output_text"],
-        "event_subtypes": ["agent_message", "item_completed", "item_started", "task_started", "token_count", "user_message"]
+        "event_subtypes": ["agent_message", "item_completed", "item_started", "task_started", "thread_settings_applied", "token_count", "user_message"]
       },
       "expected_normalized_events": [
         {"line": 1, "ordinal": 0, "subtype": "session_meta", "category": "", "content_bytes": 0, "visible": false, "visibility": "explicit_storage_only", "visibility_reason": "known_row_envelope", "decision": "retained_storage"},
@@ -89,24 +89,30 @@
         {"line": 20, "ordinal": 0, "subtype": "future_row_v99", "category": "", "content_bytes": 0, "visible": false, "visibility": "unresolved", "visibility_reason": "unknown_row_subtype", "decision": "retained_unknown"},
         {"line": 21, "ordinal": 0, "subtype": "response_item/message/empty", "category": "assistant_message", "content_bytes": 0, "visible": true, "visibility": "inferred_model_visible", "visibility_reason": "empty_message_content", "decision": "retained_content_empty"},
         {"line": 22, "ordinal": 0, "subtype": "response_item/malformed", "category": "visible_unknown", "content_bytes": 0, "visible": true, "visibility": "unresolved", "visibility_reason": "malformed_response_item", "decision": "retained_unknown"},
-        {"line": 23, "ordinal": 0, "subtype": "response_item/message/future_message_block_v99", "category": "visible_unknown", "content_bytes": 61, "visible": true, "visibility": "unresolved", "visibility_reason": "unknown_message_block_subtype", "decision": "retained_unknown"}
+        {"line": 23, "ordinal": 0, "subtype": "response_item/message/future_message_block_v99", "category": "visible_unknown", "content_bytes": 61, "visible": true, "visibility": "unresolved", "visibility_reason": "unknown_message_block_subtype", "decision": "retained_unknown"},
+        {"line": 24, "ordinal": 0, "subtype": "event_msg/thread_settings_applied", "category": "", "content_bytes": 0, "visible": false, "visibility": "explicit_storage_only", "visibility_reason": "known_event_envelope", "decision": "retained_storage"},
+        {"line": 25, "ordinal": 0, "subtype": "thread_settings_applied", "category": "", "content_bytes": 0, "visible": false, "visibility": "explicit_storage_only", "visibility_reason": "known_row_envelope", "decision": "retained_storage"},
+        {"line": 26, "ordinal": 0, "subtype": "token_usage_record", "category": "", "content_bytes": 0, "visible": false, "visibility": "explicit_storage_only", "visibility_reason": "known_row_envelope", "decision": "retained_storage"}
       ],
       "expected_storage_rows": [
         {"subtype": "event_msg/discriminator#8dde2a3a3ed8", "bytes": 75, "records": 1},
         {"subtype": "event_msg/item_completed/CommandExecution", "bytes": 129, "records": 1},
         {"subtype": "event_msg/item_started/CommandExecution", "bytes": 106, "records": 1},
         {"subtype": "event_msg/task_started", "bytes": 103, "records": 1},
+        {"subtype": "event_msg/thread_settings_applied", "bytes": 138, "records": 1},
         {"subtype": "event_msg/token_count", "bytes": 191, "records": 1},
         {"subtype": "record/discriminator#9e88b29883a2", "bytes": 54, "records": 1},
         {"subtype": "session_meta", "bytes": 110, "records": 1},
+        {"subtype": "thread_settings_applied", "bytes": 119, "records": 1},
+        {"subtype": "token_usage_record", "bytes": 195, "records": 1},
         {"subtype": "turn_context", "bytes": 59, "records": 1}
       ],
       "expected_totals": {
-        "records": 24,
-        "usage_seen": 1,
+        "records": 27,
+        "usage_seen": 2,
         "usage_exact": 1,
         "usage_applied": 1,
-        "duplicate_usage": 0,
+        "duplicate_usage": 1,
         "refused_records": 1,
         "tool_calls": 2,
         "tool_errors": 0,
@@ -114,7 +120,7 @@
         "distribution_bytes": {"assistant_message": 4, "reasoning": 41, "tool_call": 51, "tool_result": 46, "user_message": 10, "visible_unknown": 110},
         "tool_bytes": {"edit_file": 53, "exec_command": 39, "web_search_call": 5},
         "tool_calls_by_name": {"edit_file": 1, "exec_command": 2, "web_search_call": 1},
-        "storage_bytes": 827
+        "storage_bytes": 1279
       },
       "expected_duplicate_decisions": [
         {"line": 8, "kind": "tool_call", "identity": "call-late", "decision": "suppressed_same_call_id_for_tool_count"},

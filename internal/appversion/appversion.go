@@ -16,7 +16,7 @@ const (
 
 // BuildVersion may be set by release builds with:
 //
-//	-ldflags "-X github.com/anthony-chaudhary/trantor/internal/appversion.BuildVersion=0.8.0"
+//	-ldflags "-X github.com/firstfoundation-labs/trantor/internal/appversion.BuildVersion=0.8.0"
 //
 // BuildVersion wins over VERSION when present so a release binary reports the version it
 // was built with instead of inheriting a parent checkout's marker.

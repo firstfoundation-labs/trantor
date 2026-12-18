@@ -9,17 +9,18 @@ import (
 
 // Effort tier constants defining model reasoning capacity allocations.
 const (
-	EffortTierNone      = "none"
-	EffortTierLow       = "low"
-	EffortTierFast      = "fast"
-	EffortTierMedium    = "medium"
-	EffortTierBalanced  = "balanced"
-	EffortTierAdaptive  = "adaptive"
-	EffortTierStandard  = "standard"
-	EffortTierHigh      = "high"
-	EffortTierRigor     = "rigor"
-	EffortTierUltra     = "ultra"
-	EffortTierUltracode = "ultracode"
+	EffortTierNone       = "none"
+	EffortTierLow        = "low"
+	EffortTierFast       = "fast"
+	EffortTierMedium     = "medium"
+	EffortTierBalanced   = "balanced"
+	EffortTierAdaptive   = "adaptive"
+	EffortTierStandard   = "standard"
+	EffortTierHigh       = "high"
+	EffortTierRigor      = "rigor"
+	EffortTierUltra      = "ultra"
+	EffortTierUltracode  = "ultracode"
+	EffortTierPersistent = "persistent"
 
 	BudgetTierNone            = 0
 	BudgetTierLow             = 256
@@ -157,6 +158,8 @@ func ResolveReasoningProfile(profile string) (effort string, budget int) {
 		return EffortTierHigh, BudgetTierHigh
 	case EffortTierUltra, EffortTierUltracode:
 		return EffortTierUltra, BudgetTierUltra
+	case EffortTierPersistent:
+		return EffortTierPersistent, BudgetTierUltra
 	case EffortTierHigh, EffortTierRigor:
 		return EffortTierHigh, BudgetTierHigh
 	case EffortTierMedium, "med", EffortTierBalanced, EffortTierAdaptive, EffortTierStandard:
@@ -217,7 +220,7 @@ func ResolveLoopDepth(profile string, maxLoops int, turnContext ...TurnAssessmen
 		step = 1
 	case EffortTierHigh:
 		step = 3
-	case EffortTierUltra:
+	case EffortTierUltra, EffortTierPersistent:
 		step = 4
 	}
 	for _, ta := range turnContext {
@@ -317,7 +320,7 @@ func ResolveEffortBudget(effort string, explicitBudget *int, turnContext ...Turn
 		return BudgetTierMedium
 	case EffortTierHigh, EffortTierRigor, ReasoningProfileDeepReason:
 		return BudgetTierHigh
-	case EffortTierUltra, EffortTierUltracode:
+	case EffortTierUltra, EffortTierUltracode, EffortTierPersistent:
 		return BudgetTierUltra
 	case EffortTierBalanced, EffortTierAdaptive:
 		// Error recovery takes precedence over routine inspection.
@@ -380,6 +383,14 @@ func ResolveSubagentEffortProfile(effort string) SubagentEffortProfile {
 			DefaultFanout:    4,
 			PipelineCohorts:  true,
 			RequireLeases:    true,
+		}
+	case EffortTierPersistent:
+		return SubagentEffortProfile{
+			Tier:             EffortTierPersistent,
+			SubagentsEnabled: true,
+			MaxActiveTasks:   1,
+			MaxBacklogTasks:  2,
+			DefaultFanout:    1,
 		}
 	case EffortTierUltra, EffortTierUltracode:
 		return SubagentEffortProfile{

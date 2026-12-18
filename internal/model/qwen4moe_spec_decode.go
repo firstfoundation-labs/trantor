@@ -62,6 +62,7 @@ type Qwen4MoeSpecConfig struct {
 	MinNgram      int
 	MaxNgram      int
 	AdaptiveDepth bool
+	MinAcceptRate float64
 	EOSTokenID    int
 	StopTokens    []int
 }
@@ -74,8 +75,8 @@ func DefaultQwen4MoeSpecConfig(hasMTPLayer0 bool) Qwen4MoeSpecConfig {
 	return Qwen4MoeSpecConfig{
 		Mode:          mode,
 		DraftK:        4,
-		MinDraftK:     1,
-		MaxDraftK:     6,
+		MinDraftK:     4,
+		MaxDraftK:     12,
 		MinNgram:      2,
 		MaxNgram:      4,
 		AdaptiveDepth: true,
@@ -107,15 +108,16 @@ type Qwen4MoeSpecVerifyResult struct {
 }
 
 type Qwen4MoeSpecDecoder struct {
-	cpu       *Qwen4MoeSession
-	gpu       *qwen4MoeGPUSession
-	head      *Qwen4MoeMTPHead
-	ngram     *Qwen4MoeNGramIndex
-	cfg       Qwen4MoeSpecConfig
-	stopSet   map[int]struct{}
-	vocabSize int
-	stats     Qwen4MoeSpecStats
-	devSnap   *qwen4GPUSpecDevSnap
+	cpu          *Qwen4MoeSession
+	gpu          *qwen4MoeGPUSession
+	head         *Qwen4MoeMTPHead
+	ngram        *Qwen4MoeNGramIndex
+	cfg          Qwen4MoeSpecConfig
+	stopSet      map[int]struct{}
+	vocabSize    int
+	stats        Qwen4MoeSpecStats
+	devSnap      *qwen4GPUSpecDevSnap
+	specGDNCache *qwen4GPUSpecGDNCache
 }
 
 func (d *Qwen4MoeSpecDecoder) Close() {
@@ -125,6 +127,10 @@ func (d *Qwen4MoeSpecDecoder) Close() {
 	if d.devSnap != nil {
 		d.devSnap.free()
 		d.devSnap = nil
+	}
+	if d.specGDNCache != nil {
+		d.specGDNCache.free()
+		d.specGDNCache = nil
 	}
 }
 
@@ -141,6 +147,9 @@ func normalizeSpecConfig(cfg Qwen4MoeSpecConfig, hasMTP bool) Qwen4MoeSpecConfig
 	}
 	if cfg.MinDraftK <= 0 {
 		cfg.MinDraftK = 1
+	}
+	if cfg.MinDraftK > cfg.DraftK {
+		cfg.MinDraftK = cfg.DraftK
 	}
 	if cfg.MaxDraftK < cfg.DraftK {
 		cfg.MaxDraftK = cfg.DraftK
@@ -199,6 +208,25 @@ func NewQwen4MoeGPUSpecDecoder(gpu *qwen4MoeGPUSession, head *Qwen4MoeMTPHead, c
 	vocab := 0
 	if gpu != nil && gpu.params != nil {
 		vocab = gpu.params.VocabSize
+		if head != nil {
+			if head.EmbedLookup == nil {
+				head.EmbedLookup = func(tok int) []float32 {
+					if gpu.params.EmbedLookup != nil {
+						return gpu.params.EmbedLookup(tok)
+					}
+					if tok >= 0 && (tok+1)*gpu.hidden <= len(gpu.params.Embed) {
+						return gpu.params.Embed[tok*gpu.hidden : (tok+1)*gpu.hidden]
+					}
+					return nil
+				}
+			}
+			if head.LMHead == nil {
+				head.LMHead = gpu.projectLMHeadHost
+			}
+			if head.LMHeadArgmax == nil {
+				head.LMHeadArgmax = gpu.projectLMHeadArgmax
+			}
+		}
 	}
 	nc := normalizeSpecConfig(cfg, head != nil)
 	return &Qwen4MoeSpecDecoder{
@@ -215,27 +243,13 @@ func NewQwen4MoeGPUSpecDecoder(gpu *qwen4MoeGPUSession, head *Qwen4MoeMTPHead, c
 	}
 }
 
-func Qwen4MoeSpecConfigFromEnv(hasMTPLayer0 bool) (Qwen4MoeSpecConfig, bool) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_SPEC_DECODE")))
-	switch raw {
-	case "", "0", "off", "false", "no":
-		return Qwen4MoeSpecConfig{}, false
-	}
-	hasMTP := hasMTPLayer0 || strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_MTP_SIDECAR")) != ""
-	cfg := DefaultQwen4MoeSpecConfig(hasMTP)
-	switch raw {
-	case "1", "on", "true", "yes", "auto", "hybrid", "hybrid_or_lookup":
-		cfg.Mode = qwen4exp.DraftStrategyHybridOrLookup
-	case "mtp", "hybrid_mtp":
-		cfg.Mode = qwen4exp.DraftStrategyHybridMTP
-	case "lookup", "suffix", "prompt_lookup":
-		cfg.Mode = qwen4exp.DraftStrategyPromptLookup
-	case "ngram":
-		cfg.Mode = qwen4exp.DraftStrategyNGram
-	default:
-		return Qwen4MoeSpecConfig{}, false
-	}
-	if rawK := strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_SPEC_DRAFT_K")); rawK != "" {
+func applyQwen4SpecDraftK(cfg *Qwen4MoeSpecConfig, pol Qwen4LivePolicy) {
+	if pol.SpecDraftK > 0 {
+		cfg.DraftK = pol.SpecDraftK
+		if cfg.MaxDraftK < pol.SpecDraftK {
+			cfg.MaxDraftK = pol.SpecDraftK
+		}
+	} else if rawK := strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_SPEC_DRAFT_K")); rawK != "" {
 		if k, err := strconv.Atoi(rawK); err == nil && k >= 1 && k <= 16 {
 			cfg.DraftK = k
 			if cfg.MaxDraftK < k {
@@ -243,7 +257,122 @@ func Qwen4MoeSpecConfigFromEnv(hasMTPLayer0 bool) (Qwen4MoeSpecConfig, bool) {
 			}
 		}
 	}
+}
+
+func Qwen4MoeSpecConfigForSelector(selector string, hasMTP bool) (Qwen4MoeSpecConfig, bool) {
+	pol := LiveQwen4Policy()
+	if pol.SpecDecodeMode != "" || strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_SPEC_DECODE")) != "" {
+		return Qwen4MoeSpecConfigFromEnv(hasMTP)
+	}
+	hasMTPEffective := hasMTP || strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_MTP_SIDECAR")) != ""
+	switch strings.ToLower(strings.TrimSpace(selector)) {
+	case "mtp":
+		if !hasMTPEffective {
+			return Qwen4MoeSpecConfig{}, false
+		}
+		cfg := DefaultQwen4MoeSpecConfig(true)
+		cfg.Mode = qwen4exp.DraftStrategyHybridMTP
+		cfg.MinAcceptRate = pol.SpecMinAcceptRate
+		applyQwen4SpecDraftK(&cfg, pol)
+		return cfg, true
+	case "ngram":
+		cfg := DefaultQwen4MoeSpecConfig(false)
+		cfg.Mode = qwen4exp.DraftStrategyNGram
+		cfg.MinAcceptRate = pol.SpecMinAcceptRate
+		applyQwen4SpecDraftK(&cfg, pol)
+		return cfg, true
+	default:
+		return Qwen4MoeSpecConfig{}, false
+	}
+}
+
+func Qwen4MoeSpecConfigFromEnv(hasMTPLayer0 bool) (Qwen4MoeSpecConfig, bool) {
+	pol := LiveQwen4Policy()
+	hasMTP := hasMTPLayer0 || strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_MTP_SIDECAR")) != ""
+	cfg := DefaultQwen4MoeSpecConfig(hasMTP)
+	cfg.MinAcceptRate = pol.SpecMinAcceptRate
+
+	if pol.SpecDecodeMode != "" {
+		switch pol.SpecDecodeMode {
+		case "off":
+			return Qwen4MoeSpecConfig{}, false
+		case "lookup":
+			cfg.Mode = qwen4exp.DraftStrategyPromptLookup
+			cfg.MinNgram = 4
+		case "adaptive_lookup":
+			cfg.Mode = qwen4exp.DraftStrategyPromptLookup
+			cfg.AdaptiveDepth = true
+			cfg.MinNgram = 4
+		case "mtp":
+			cfg.Mode = qwen4exp.DraftStrategyHybridMTP
+		case "hybrid":
+			cfg.Mode = qwen4exp.DraftStrategyHybridOrLookup
+		default:
+			return Qwen4MoeSpecConfig{}, false
+		}
+	} else {
+		raw := strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_SPEC_DECODE")))
+		switch raw {
+		case "", "0", "off", "false", "no":
+			return Qwen4MoeSpecConfig{}, false
+		case "1", "on", "true", "yes", "auto", "hybrid", "hybrid_or_lookup":
+			cfg.Mode = qwen4exp.DraftStrategyHybridOrLookup
+		case "mtp", "hybrid_mtp":
+			cfg.Mode = qwen4exp.DraftStrategyHybridMTP
+		case "lookup", "suffix", "prompt_lookup", "adaptive_lookup":
+			cfg.Mode = qwen4exp.DraftStrategyPromptLookup
+		case "ngram":
+			cfg.Mode = qwen4exp.DraftStrategyNGram
+		default:
+			return Qwen4MoeSpecConfig{}, false
+		}
+	}
+
+	applyQwen4SpecDraftK(&cfg, pol)
 	return cfg, true
+}
+
+const (
+	qwen4SpecCircuitBreakerMinRounds      = 4
+	qwen4SpecCircuitBreakerMaxConsecZeros = 1
+)
+
+func ShouldThrottleQwen4SpecDraft(stats Qwen4MoeSpecStats, minAcceptRate float64, minRounds int) bool {
+	if minAcceptRate <= 0 {
+		return false
+	}
+	if stats.ConsecutiveZeroAccept >= qwen4SpecCircuitBreakerMaxConsecZeros {
+		return true
+	}
+	if minRounds <= 0 {
+		minRounds = qwen4SpecCircuitBreakerMinRounds
+	}
+	draftedRounds := stats.DraftedRounds
+	if draftedRounds <= 0 {
+		draftedRounds = stats.Rounds
+	}
+	if draftedRounds < minRounds || stats.TotalDrafted <= 0 {
+		return false
+	}
+	rate := stats.AcceptanceEMA
+	if rate <= 0 {
+		rate = stats.AcceptanceRate()
+	}
+	return rate < minAcceptRate
+}
+
+func (d *Qwen4MoeSpecDecoder) ShouldThrottleDraft() bool {
+	if d == nil {
+		return false
+	}
+	threshold := d.cfg.MinAcceptRate
+	if threshold <= 0 {
+		threshold = LiveQwen4Policy().SpecMinAcceptRate
+	}
+	if threshold <= 0 {
+		return false
+	}
+	return ShouldThrottleQwen4SpecDraft(d.stats, threshold, qwen4SpecCircuitBreakerMinRounds)
 }
 
 func (h *Qwen4MoeMTPHead) cloneForSession(embedLookup func(int) []float32, lmHead func([]float32) []float32) *Qwen4MoeMTPHead {
@@ -259,6 +388,13 @@ func (h *Qwen4MoeMTPHead) cloneForSession(embedLookup func(int) []float32, lmHea
 		cp.LMHead = lmHead
 	}
 	return &cp
+}
+
+func (m *Model) HasQwen4MTPHead() bool {
+	if m == nil {
+		return false
+	}
+	return HasQwen4MoeMTPLayer0(m) || m.resolveQwen4MTPSidecarPath() != ""
 }
 
 func (m *Model) resolveQwen4MTPSidecarPath() string {
@@ -426,6 +562,10 @@ func (d *Qwen4MoeSpecDecoder) DraftSpeculative(history []int, maxK int) Qwen4Moe
 	if d == nil || maxK <= 0 || len(history) == 0 {
 		return Qwen4MoeSpecDraft{DraftTimeNS: uint64(time.Since(start).Nanoseconds())}
 	}
+	if d.ShouldThrottleDraft() {
+		d.stats.CurrentDraftK = 0
+		return Qwen4MoeSpecDraft{DraftTimeNS: uint64(time.Since(start).Nanoseconds())}
+	}
 	var draft []int
 	var source string
 	var matchN int
@@ -439,7 +579,9 @@ func (d *Qwen4MoeSpecDecoder) DraftSpeculative(history []int, maxK int) Qwen4Moe
 			return
 		}
 		toks, err := d.head.DraftTokens(prevState, history[len(history)-1], pos, maxK, d.stopSet)
-		if err == nil && len(toks) > 0 {
+		if err != nil {
+			log.Printf("qwen4_mtp_draft: error=%v", err)
+		} else if len(toks) > 0 {
 			draft = d.filterValidTokens(toks)
 			source = qwen4exp.DraftStrategyHybridMTP
 		}

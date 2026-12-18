@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 type L2CacheConfig struct {
@@ -554,17 +555,37 @@ type SplitPlannerConfig struct {
 }
 
 type SplitPlanner struct {
-	l1  *L1LRU
-	l2  *L2Cache
-	cfg SplitPlannerConfig
+	l1                  *L1LRU
+	l2                  *L2Cache
+	cfg                 SplitPlannerConfig
+	promoteThreshold    atomic.Uint32
+	maxPromotesPerLayer atomic.Int32
 }
 
 func NewSplitPlanner(l1 *L1LRU, l2 *L2Cache, cfg SplitPlannerConfig) *SplitPlanner {
-	return &SplitPlanner{
+	sp := &SplitPlanner{
 		l1:  l1,
 		l2:  l2,
 		cfg: cfg,
 	}
+	sp.promoteThreshold.Store(cfg.PromoteThreshold)
+	sp.maxPromotesPerLayer.Store(int32(cfg.MaxPromotesPerLayer))
+	return sp
+}
+
+func (sp *SplitPlanner) SetPromotePolicy(threshold uint32, maxPerLayer int) {
+	if sp == nil {
+		return
+	}
+	sp.promoteThreshold.Store(threshold)
+	sp.maxPromotesPerLayer.Store(int32(maxPerLayer))
+}
+
+func (sp *SplitPlanner) PromotePolicy() (uint32, int) {
+	if sp == nil {
+		return 0, 0
+	}
+	return sp.promoteThreshold.Load(), int(sp.maxPromotesPerLayer.Load())
 }
 
 func (sp *SplitPlanner) PlanInto(plan *SplitPlan, layer int32, expertIDs []int32) {
@@ -607,9 +628,11 @@ func (sp *SplitPlanner) PlanInto(plan *SplitPlan, layer int32, expertIDs []int32
 					SlotID:   slotID,
 					HitCount: hitCount,
 				}
-				shouldPromote := sp.cfg.PromoteThreshold > 0 &&
-					hitCount >= sp.cfg.PromoteThreshold &&
-					(sp.cfg.MaxPromotesPerLayer <= 0 || len(plan.L2Promotes) < sp.cfg.MaxPromotesPerLayer)
+				thresh := sp.promoteThreshold.Load()
+				maxPromotes := int(sp.maxPromotesPerLayer.Load())
+				shouldPromote := thresh > 0 &&
+					hitCount >= thresh &&
+					(maxPromotes <= 0 || len(plan.L2Promotes) < maxPromotes)
 				if shouldPromote {
 					plan.L2Promotes = append(plan.L2Promotes, ref)
 					if sp.cfg.RunPromotedOnCPU {

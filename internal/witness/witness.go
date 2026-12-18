@@ -221,10 +221,10 @@ func commandRunnerEnv(overlay map[string]string) CommandRunner {
 			if cmd.Env == nil {
 				cmd.Env = isolatedGitEnv()
 			}
-			cmd.Env = witnessGoBuildEnv(cmd.Env)
+			cmd.Env = StripForeignGoWork(dir, witnessGoBuildEnv(cmd.Env))
 			if pinned, releasePinned := PinnedGoWork(dir, cmd.Env); pinned != "" {
 				defer releasePinned()
-				cmd.Env = computebuild.MergeEnviron(cmd.Env, map[string]string{"GOWORK": pinned})
+				cmd.Env = SetEnvOverride(cmd.Env, "GOWORK", pinned)
 			}
 		}
 		if buildlease.IsGoBuild(argv[0], argv[1:]) {

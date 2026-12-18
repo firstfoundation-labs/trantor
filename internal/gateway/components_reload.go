@@ -163,6 +163,9 @@ func (s *Server) ensureBuiltinComponentReloaders() {
 			prevByGen: make(map[int]*modelroute.Manifest),
 		})
 	}
+	if !s.components.Has("qwen4-policy") {
+		s.components.Register(NewQwen4PolicyComponentReloader())
+	}
 }
 
 type policyComponentAdapter struct {

@@ -2,7 +2,7 @@
 // record whose phases split an agent turn's wall time across the serving seams —
 // admission, prefill, decode, stream emit, upstream proxy hop, and ledger I/O.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/turncost) on
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/turncost) on
 // purpose: the private serving repo may import trantor/pkg/* only and never
 // trantor/internal/* (Core Import Invariant), yet a per-turn record must span BOTH
 // repos — the public gateway plans and decodes, the private proxy makes the

@@ -27,14 +27,16 @@ static __device__ __forceinline__ void ink2p_nv2_cp16w(void *s, const void *g) {
     ink2p_nv2_cp16(s, g);
 }
 static __device__ __forceinline__ void ink2p_nv2_cp8(void *s, const void *g) {
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" : : "r"((unsigned)__cvta_generic_to_shared(s)), "l"(g) : "memory");
 }
 static __device__ __forceinline__ void ink2p_nv2_cp4(void *s, const void *g) {
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" : : "r"((unsigned)__cvta_generic_to_shared(s)), "l"(g) : "memory");
 }
 static __device__ __forceinline__ void ink2p_nv2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N>
-static __device__ __forceinline__ void ink2p_nv2_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+static __device__ __forceinline__ void ink2p_nv2_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
 
 // Four E2M1 codes (one per nibble, element i in nibble i) to four int8 values 2*e2m1.
 static __device__ __forceinline__ uint32_t ink2p_nv2_dec4(uint32_t codes) {

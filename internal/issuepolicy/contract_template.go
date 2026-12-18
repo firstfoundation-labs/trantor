@@ -83,7 +83,7 @@ func proposedGenerationHeader(d IssueDraft, c Candidate, stream string) string {
 func proposedManagedContextHeader(d IssueDraft, c Candidate) string {
 	key := issueDraftMarkerKey(d.Body)
 	track := strmatch.FirstTrimmed(managedContextTrackFromKey(key), cleanIssueHeaderValue(issueHeaderField(d.Body, "Track")), "needs-track")
-	parent := strmatch.FirstTrimmed(cleanIssueHeaderValue(issueHeaderField(d.Body, "Parent")), c.ParentRef, "https://github.com/anthony-chaudhary/trantor/issues/1570")
+	parent := strmatch.FirstTrimmed(cleanIssueHeaderValue(issueHeaderField(d.Body, "Parent")), c.ParentRef, "https://github.com/firstfoundation-labs/trantor/issues/1570")
 	lines := []string{}
 	if key != "" {
 		lines = append(lines, "<!-- trantor-managed-context-key: "+key+" -->")

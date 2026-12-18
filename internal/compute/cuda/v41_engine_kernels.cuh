@@ -1210,13 +1210,15 @@ __global__ void k_v41e_sparse_mla_attn(
     const float *__restrict__ win_bank = nullptr,
     int start_pos = 0,
     int win_cap = 0,
-    const int *d_pos = nullptr) {
+    const int *d_pos = nullptr,
+    int win_buf_cap = 0) {
   int h = blockIdx.x;
   int t = blockIdx.y;
   if (t >= num_tokens || h >= num_heads) return;
   int cnt = counts ? counts[t] : max_k;
   int eff_start = d_pos ? *d_pos : start_pos;
   int pos = eff_start + t;
+  int win_stride = win_buf_cap > 0 ? win_buf_cap : win_cap;
   int win_start = (win_bank && win_cap > 0 && pos + 1 > win_cap) ? (pos + 1 - win_cap) : 0;
   int win_cnt = (win_bank && win_cap > 0) ? (pos + 1 - win_start) : 0;
   const float *qh = q + ((long long)t * num_heads + h) * head_dim;
@@ -1261,7 +1263,7 @@ __global__ void k_v41e_sparse_mla_attn(
     }
   }
   for (int w = warp_id; w < win_cnt; w += num_warps) {
-    int slot = (win_start + w) % win_cap;
+    int slot = (win_start + w) % win_stride;
     const float *kvr = win_bank + (long long)slot * head_dim;
     float dot = 0.0f;
     if (vec4_ok && ((((uintptr_t)win_bank) & 15) == 0)) {
@@ -1351,7 +1353,7 @@ __global__ void k_v41e_sparse_mla_attn(
     }
     for (int w = warp_id; w < win_cnt; w += 4) {
       float wt = s_win[w] * inv_den;
-      int slot = (win_start + w) % win_cap;
+      int slot = (win_start + w) % win_stride;
       const float *kvr = win_bank + (long long)slot * head_dim;
       #pragma unroll
       for (int i = 0; i < 16; ++i) {
@@ -1377,7 +1379,7 @@ __global__ void k_v41e_sparse_mla_attn(
         acc += (s_scores[r] * inv_den) * kv_bank[(long long)br * head_dim + d];
       }
       for (int w = 0; w < win_cnt; ++w) {
-        int slot = (win_start + w) % win_cap;
+        int slot = (win_start + w) % win_stride;
         acc += (s_win[w] * inv_den) * win_bank[(long long)slot * head_dim + d];
       }
       oh[d] = acc;
@@ -1911,7 +1913,8 @@ static int v41e_attn_layer_impl(
     k_v41e_kv_cache_store<<<store_blocks, 256, 0, st>>>(d_kv, kv_bank, num_tokens, start_pos, hd, d_pos, 1);
   }
   int win_cap = (cfg.layer_window[layer_idx] > 0 && cfg.layer_window[layer_idx] <= 128) ? cfg.layer_window[layer_idx] : 128;
-  if (lw.wkv.data && eng->kv.d_win_kv[layer_idx]) {
+  bool defer_win_store = (!d_pos && start_pos == 0 && num_tokens > win_cap && is_compressed && lw.wkv.data && eng->kv.d_win_kv[layer_idx]);
+  if (!defer_win_store && lw.wkv.data && eng->kv.d_win_kv[layer_idx]) {
     int store_blocks = (num_tokens * hd + 255) / 256;
     k_v41e_kv_win_store<<<store_blocks, 256, 0, st>>>(d_kv, eng->kv.d_win_kv[layer_idx], num_tokens, start_pos, win_cap, hd, d_pos);
   }
@@ -1954,13 +1957,16 @@ static int v41e_attn_layer_impl(
     topk = eff_k;
   }
 
-  const float *win_bank = (lw.wkv.data && eng->kv.d_win_kv[layer_idx] && is_compressed)
-                              ? eng->kv.d_win_kv[layer_idx]
-                              : nullptr;
+  const float *win_bank = defer_win_store
+                              ? d_kv
+                              : ((lw.wkv.data && eng->kv.d_win_kv[layer_idx] && is_compressed)
+                                     ? eng->kv.d_win_kv[layer_idx]
+                                     : nullptr);
+  int win_buf_cap = defer_win_store ? num_tokens : win_cap;
   dim3 attn_grid(nH, num_tokens);
   size_t attn_smem = (size_t)((topk > 0 ? topk : 1) + (win_bank ? win_cap : 0)) * sizeof(float);
   float attn_scale = 1.0f / sqrtf((float)hd);
-  if (!trantor_v41_hr_try_attn || trantor_v41_hr_try_attn(
+  if (defer_win_store || !trantor_v41_hr_try_attn || trantor_v41_hr_try_attn(
           (void *)st, d_q, kv_bank ? kv_bank : d_kv, attn_rowidx, attn_counts,
           (const float *)lw.attn_sink.data, d_attn_heads,
           num_tokens, nH, hd, topk, attn_scale, win_bank, start_pos, win_bank ? win_cap : 0, d_pos,
@@ -1968,7 +1974,13 @@ static int v41e_attn_layer_impl(
     k_v41e_sparse_mla_attn<<<attn_grid, 128, attn_smem, st>>>(
         d_q, kv_bank ? kv_bank : d_kv, attn_rowidx, attn_counts,
         (const float *)lw.attn_sink.data, d_attn_heads,
-        num_tokens, nH, hd, topk, attn_scale, win_bank, start_pos, win_bank ? win_cap : 0, d_pos);
+        num_tokens, nH, hd, topk, attn_scale, win_bank, start_pos, win_bank ? win_cap : 0, d_pos, win_buf_cap);
+  }
+  if (defer_win_store) {
+    int tail_start = num_tokens - win_cap;
+    int store_blocks = (win_cap * hd + 255) / 256;
+    k_v41e_kv_win_store<<<store_blocks, 256, 0, st>>>(
+        d_kv + (long long)tail_start * hd, eng->kv.d_win_kv[layer_idx], win_cap, tail_start, win_cap, hd, nullptr);
   }
   k_v41e_tail_rope<<<dim3(nH, num_tokens), 64, 0, st>>>(
       d_attn_heads, nullptr, num_tokens, start_pos, nH, hd, cfg.rope_dim, layer_theta, 1, 1, d_pos, 1);

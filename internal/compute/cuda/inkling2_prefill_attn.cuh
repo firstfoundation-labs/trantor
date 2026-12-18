@@ -275,7 +275,7 @@ __global__ void __launch_bounds__(32 * G * QW) k_ink2p_attend_v2(const float *__
       }
     }
     if constexpr (PIPE) {
-      asm volatile("cp.async.wait_all;" ::);
+      asm volatile("cp.async.wait_all;" ::: "memory");
       __syncthreads();
       for (int idx = threadIdx.x; idx < KT * kKCPR; idx += 32 * NW) {
         const int row = idx / kKCPR, chunk = idx % kKCPR, c4 = chunk * CW;

@@ -108,7 +108,7 @@ func newObserverStratum(journalPath string, logf func(string, ...any)) *observer
 	}
 }
 
-func observerJournalPath() string { return os.Getenv("TRANTOR_OBSERVER_JOURNAL") }
+func observerJournalPath() string { return gatewayEnvForFak(os.Getenv, "TRANTOR_OBSERVER_JOURNAL") }
 
 func (st *observerStratum) register(obs ResultObserver, budget time.Duration, sampleRate float64) {
 	if st == nil || obs == nil {

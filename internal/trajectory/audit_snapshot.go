@@ -52,6 +52,7 @@ type AuditSnapshotSource struct {
 	RootPresent          bool   `json:"root_present"`
 	FilesDiscovered      int    `json:"files_discovered"`
 	FilesSelected        int    `json:"files_selected"`
+	FilesVanished        int    `json:"files_vanished,omitempty"`
 	FixtureFilesExcluded int    `json:"fixture_files_excluded"`
 }
 
@@ -240,6 +241,10 @@ func captureAuditSnapshotSource(root string, source AuditSource, opts AuditOptio
 	var paths []string
 	err = filepath.WalkDir(source.Root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				meta.FilesVanished++
+				return nil
+			}
 			return walkErr
 		}
 		if !entry.IsDir() && strings.EqualFold(filepath.Ext(entry.Name()), ".jsonl") {
@@ -258,7 +263,14 @@ func captureAuditSnapshotSource(root string, source AuditSource, opts AuditOptio
 	var files []AuditSnapshotFile
 	for _, path := range paths {
 		stat, err := os.Stat(path)
-		if err != nil || !stat.Mode().IsRegular() {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				meta.FilesVanished++
+				continue
+			}
+			return meta, nil, snapshotError("SNAPSHOT_PATH_INVALID", "selected transcript is not a regular file")
+		}
+		if !stat.Mode().IsRegular() {
 			return meta, nil, snapshotError("SNAPSHOT_PATH_INVALID", "selected transcript is not a regular file")
 		}
 		if opts.Since > 0 && stat.ModTime().Before(opts.Now.Add(-opts.Since)) {
@@ -275,6 +287,10 @@ func captureAuditSnapshotSource(root string, source AuditSource, opts AuditOptio
 		if opts.UserContains != "" {
 			matched, err := auditFileUserContains(path, opts.UserContains)
 			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					meta.FilesVanished++
+					continue
+				}
 				return meta, nil, snapshotWrap("SNAPSHOT_IO", "apply topic selection", err)
 			}
 			if !matched {
@@ -287,6 +303,10 @@ func captureAuditSnapshotSource(root string, source AuditSource, opts AuditOptio
 		}
 		payload, err := os.ReadFile(path)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				meta.FilesVanished++
+				continue
+			}
 			return meta, nil, snapshotWrap("SNAPSHOT_IO", "read selected transcript", err)
 		}
 		destination := filepath.Join(destinationRoot, filepath.FromSlash(rel))
@@ -466,6 +486,7 @@ func runAuditSnapshotCorpus(root string, manifest AuditSnapshotManifest) (AuditR
 func applyAuditSnapshotCoverage(result *AuditResult, manifest AuditSnapshotManifest) {
 	result.Summary.FilesDiscovered = 0
 	result.Summary.FilesMatched = 0
+	result.Summary.FilesVanished = 0
 	result.Summary.FixtureFilesExcluded = 0
 	for i := range result.Denominators {
 		for _, source := range manifest.Sources {
@@ -474,12 +495,14 @@ func applyAuditSnapshotCoverage(result *AuditResult, manifest AuditSnapshotManif
 			}
 			result.Denominators[i].RootPresent = source.RootPresent
 			result.Denominators[i].FilesDiscovered = source.FilesDiscovered
+			result.Denominators[i].FilesVanished = source.FilesVanished
 			result.Denominators[i].FixtureFilesExcluded = source.FixtureFilesExcluded
 			if manifest.Selection.UserContainsSet {
 				result.Denominators[i].FilesMatched = source.FilesSelected
 			}
 			result.Summary.FilesDiscovered += source.FilesDiscovered
 			result.Summary.FilesMatched += result.Denominators[i].FilesMatched
+			result.Summary.FilesVanished += source.FilesVanished
 			result.Summary.FixtureFilesExcluded += source.FixtureFilesExcluded
 		}
 	}

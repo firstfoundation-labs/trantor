@@ -31,6 +31,11 @@ type jointLoopState struct {
 	seenDigests     []string
 	failureLessons  []string
 	noImproveStreak int
+	archive         *SteppingStoneArchive
+	refinementOn    bool
+	minSpeedupPct   float64
+	lastCUPTI       *CUPTIStallReport
+	refinementTurns []RefinementTurnTrace
 	report          JointLoopReport
 }
 
@@ -52,14 +57,31 @@ func (d *JointRSIDriver) Run(ctx context.Context, cfg JointLoopConfig) (JointLoo
 	if cfg.Proposer == nil {
 		return JointLoopReport{}, errors.New("Proposer is required")
 	}
+	if cfg.RefinementTurns > DefaultRefinementTurns {
+		cfg.RefinementTurns = DefaultRefinementTurns
+	}
 	if cfg.MaxRounds <= 0 {
-		cfg.MaxRounds = 3
+		if cfg.RefinementTurns > 0 {
+			cfg.MaxRounds = cfg.RefinementTurns
+		} else {
+			cfg.MaxRounds = 3
+		}
 	}
 	if cfg.Objective.Direction == "" {
 		cfg.Objective.Direction = "minimize"
 	}
 	if len(cfg.Probes) == 0 {
 		cfg.Probes = DefaultMixedTrafficProbes()
+	}
+
+	refinementOn := cfg.RefinementTurns > 0 || cfg.CUPTIProfiler != nil || cfg.SteppingStoneArchive != nil
+	minSpeedupPct := cfg.MinSpeedupPct
+	if minSpeedupPct <= 0 {
+		minSpeedupPct = DefaultMinSpeedupPct
+	}
+	archive := cfg.SteppingStoneArchive
+	if archive == nil && refinementOn {
+		archive = NewSteppingStoneArchive(minSpeedupPct)
 	}
 
 	start := time.Now()
@@ -82,6 +104,9 @@ func (d *JointRSIDriver) Run(ctx context.Context, cfg JointLoopConfig) (JointLoo
 		bestPolicy:     activePolicy,
 		prevKernelName: "baseline",
 		seen:           make(map[string]bool),
+		archive:        archive,
+		refinementOn:   refinementOn,
+		minSpeedupPct:  minSpeedupPct,
 		report: JointLoopReport{
 			Schema:             JointReportSchema,
 			EngineID:           spec.ID,
@@ -116,10 +141,11 @@ func (d *JointRSIDriver) Run(ctx context.Context, cfg JointLoopConfig) (JointLoo
 		}
 
 		curEng := cfg.Runner.Engine()
+		curSpec := curEng.Spec()
 		input := JointProposalInput{
 			Round:           round,
 			Objective:       cfg.Objective,
-			Spec:            curEng.Spec(),
+			Spec:            curSpec,
 			SpecDigest:      curEng.SpecDigest(),
 			Generation:      cfg.Runner.Generation(),
 			ControlState:    cfg.Runner.State(),
@@ -131,6 +157,13 @@ func (d *JointRSIDriver) Run(ctx context.Context, cfg JointLoopConfig) (JointLoo
 			FailureLessons:  append([]string(nil), state.failureLessons...),
 			Observation:     state.baseEval.Observation,
 			PriorRounds:     append([]JointRoundReceipt(nil), state.report.Rounds...),
+		}
+		if state.refinementOn {
+			input.RefinementHistory = SummarizeRefinementHistory(state.refinementTurns, DefaultMaxCoTSummaryChar)
+			input.LastCUPTI = state.lastCUPTI
+			if state.archive != nil {
+				input.SteppingStones = state.archive.SampleSteppingStones(curSpec.Hardware.Device, DefaultSteppingStoneK, int64(round))
+			}
 		}
 
 		var proposals []JointProposal
@@ -161,6 +194,18 @@ func (d *JointRSIDriver) Run(ctx context.Context, cfg JointLoopConfig) (JointLoo
 			if cfg.Patience > 0 && state.noImproveStreak >= cfg.Patience {
 				state.report.EarlyStopped = true
 				break
+			}
+		}
+	}
+
+	if state.refinementOn && state.archive != nil {
+		state.report.MAPElitesCount = state.archive.Len()
+		if cfg.WinnerPairSink != nil && state.archive.Len() > 0 {
+			exported, exportErr := state.archive.ExportWinnerPairs(ctx, cfg.WinnerPairSink)
+			state.report.ExportedWinnerPairs = exported
+			if exportErr != nil {
+				state.finalize(start)
+				return state.report, fmt.Errorf("export map-elites winner pairs: %w", exportErr)
 			}
 		}
 	}
@@ -556,17 +601,21 @@ func (s *jointLoopState) runJointBatchRound(ctx context.Context, round int, prop
 		}
 
 		prevScore := s.incumbentScore
+		prevKernel := s.prevKernelName
 		s.incumbentScore = best.eval.Score
 		s.baseEval = best.eval
 		s.activeDigest = s.cfg.Runner.ActivePolicy().PolicyDigest
 		s.report.FinalScore = best.eval.Score
 		s.report.KeptRounds++
-		if s.cfg.WinnerPairSink != nil && best.prop.Kernel != nil {
-			pair := buildJointWinnerPair(round, s.cfg, s.prevKernelName, prevScore, best)
+		if s.cfg.WinnerPairSink != nil && best.prop.Kernel != nil && !s.refinementOn {
+			pair := buildJointWinnerPair(round, s.cfg, prevKernel, prevScore, best)
 			if err := s.cfg.WinnerPairSink.RecordWinnerPair(ctx, pair); err != nil {
 				return false, fmt.Errorf("round %d record winner pair: %w", round, err)
 			}
 			s.prevKernelName = pair.KernelAfter
+		}
+		if s.refinementOn {
+			s.recordRefinementTurn(ctx, round, prevKernel, prevScore, best, "keep", "")
 		}
 		s.report.Rounds = append(s.report.Rounds, JointRoundReceipt{
 			Round:             round,
@@ -657,6 +706,9 @@ func (s *jointLoopState) runJointBatchRound(ctx context.Context, round int, prop
 		reason = "gate failures: " + strings.Join(lastFailed.eval.GateFailures, "; ")
 	}
 	s.report.RevertedRounds++
+	if s.refinementOn {
+		s.recordRefinementTurn(ctx, round, s.prevKernelName, s.incumbentScore, lastFailed, "revert", reason)
+	}
 	s.report.Rounds = append(s.report.Rounds, JointRoundReceipt{
 		Round:             round,
 		Hypothesis:        lastFailed.prop.Hypothesis,
@@ -674,6 +726,124 @@ func (s *jointLoopState) runJointBatchRound(ctx context.Context, round int, prop
 		ActiveDigestAfter: s.activeDigest,
 	})
 	return false, nil
+}
+
+func (s *jointLoopState) recordRefinementTurn(
+	ctx context.Context,
+	round int,
+	prevKernel string,
+	prevScore float64,
+	cand *jointBatchCandidate,
+	decision string,
+	reason string,
+) {
+	if cand == nil {
+		return
+	}
+	var cupti CUPTIStallReport
+	var cuptiPtr *CUPTIStallReport
+	var profErr string
+	if s.cfg.CUPTIProfiler != nil {
+		rep, err := s.cfg.CUPTIProfiler.Profile(ctx, round, cand.prop, cand.eval)
+		if err != nil {
+			profErr = err.Error()
+		} else {
+			cupti = rep
+			cuptiCopy := rep
+			cuptiPtr = &cuptiCopy
+			s.lastCUPTI = &cuptiCopy
+		}
+	}
+
+	baselineUS := prevScore * 1000.0
+	candidateUS := cand.eval.Score * 1000.0
+	if cupti.LatencyUS > 0 && prevScore > 0 && cand.eval.Score > 0 {
+		candidateUS = cupti.LatencyUS
+		baselineUS = cupti.LatencyUS * (prevScore / cand.eval.Score)
+	}
+
+	speedupPct, reward, qualified := AntiOutlierSpeedupReward(baselineUS, candidateUS, s.minSpeedupPct)
+	if decision != "keep" || profErr != "" {
+		qualified = false
+		reward = 0
+	}
+
+	dominantStall := cupti.DominantStallPipe()
+	trace := RefinementTurnTrace{
+		Turn:          round,
+		Hypothesis:    cand.prop.Hypothesis,
+		Rationale:     cand.prop.Rationale,
+		CoTSummary:    cand.prop.Rationale,
+		BaselineUS:    baselineUS,
+		CandidateUS:   candidateUS,
+		SpeedupPct:    speedupPct,
+		Reward:        reward,
+		Qualified:     qualified,
+		DominantStall: dominantStall,
+		CUPTI:         cuptiPtr,
+		Decision:      decision,
+		Error:         profErr,
+	}
+	if trace.CoTSummary == "" {
+		trace.CoTSummary = reason
+	}
+	s.refinementTurns = append(s.refinementTurns, trace)
+	s.report.RefinementTurns = append(s.report.RefinementTurns, trace)
+
+	if qualified && s.archive != nil {
+		hw := s.cfg.Runner.Engine().Spec().Hardware
+		arch := hw.Device
+		opFamily := s.cfg.Objective.Name
+		kernelAfter := cand.prop.Hypothesis
+		sourceRef := ""
+		var afterDisasm []string
+		if cand.prop.Kernel != nil {
+			k := cand.prop.Kernel
+			if a := k.Config["arch"]; a != "" {
+				arch = a
+			}
+			if op := k.Config["op_family"]; op != "" {
+				opFamily = op
+			}
+			if kn := k.Config["kernel_name"]; kn != "" {
+				kernelAfter = kn
+			} else if k.ComponentID != "" {
+				kernelAfter = k.ComponentID
+			}
+			sourceRef = k.SourcePath
+			if dis := strings.TrimSpace(k.Config["disasm"]); dis != "" {
+				for _, line := range strings.Split(dis, "\n") {
+					if trimmed := strings.TrimSpace(line); trimmed != "" {
+						afterDisasm = append(afterDisasm, trimmed)
+					}
+				}
+			}
+		}
+		stone := SteppingStone{
+			ID:              fmt.Sprintf("joint-turn-%d", round),
+			ArchCaps:        arch,
+			OpFamily:        opFamily,
+			KernelBefore:    prevKernel,
+			KernelAfter:     kernelAfter,
+			Backend:         hw.Backend,
+			Hypothesis:      cand.prop.Hypothesis,
+			Rationale:       cand.prop.Rationale,
+			CoTSummary:      cand.prop.Rationale,
+			SourceRef:       sourceRef,
+			CandidateDigest: cand.digest,
+			AfterSASSOrIR:   afterDisasm,
+			BaselineUS:      baselineUS,
+			CandidateUS:     candidateUS,
+			SpeedupPct:      speedupPct,
+			Reward:          reward,
+			BitExactSafe:    !cand.parityChecked || cand.parityPassed,
+			CUPTI:           cupti,
+			InsertedTurn:    round,
+		}
+		if admitted, _ := s.archive.Insert(stone); admitted {
+			s.prevKernelName = kernelAfter
+		}
+	}
 }
 
 func jointProposalKind(prop JointProposal) string {

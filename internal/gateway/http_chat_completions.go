@@ -31,6 +31,10 @@ func (s *Server) prepareChatIngress(w http.ResponseWriter, r *http.Request, turn
 	if !decodeRequestBody(w, r, &req) {
 		return r, req, nil, nil, nil, false
 	}
+	if physical, alias, matched := s.ResolveModelAlias(req.Model); matched {
+		req.Model = physical
+		w.Header().Set(HeaderModelAlias, alias+" -> "+physical)
+	}
 	normalizeChatMaxTokens(&req)
 	applyDefaultReasoningEffort(&req.ReasoningEffort, s.defaultReasoningEffort)
 	req.AffinityKey = extractAffinityKey(r, req.AffinityKey)
@@ -210,6 +214,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	began := time.Now()
 	serviceTier, _ := parseClientServiceTier(req.ServiceTier)
+	effectiveMaxTokens := sessionTurn.maxTokensFor(req.MaxTokens)
 	chatOpts := append(chatWireSampleOpts(req, sessionTurn, loopDepth),
 		agent.WithNativeBeamSearch(chatBeamParams(req)),
 		agent.WithNativeInferenceReceipt(receiptRequested),
@@ -217,6 +222,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		agent.WithNativeDecodeTokenIDs(decodeTokenIDsRequested),
 		agent.WithNativeDecodeTopLogprobs(topLogprobsK),
 	)
+	chatOpts = s.appendThinkingAnswerReserveOpt(chatOpts, effectiveMaxTokens)
 	comp, err := s.completeServed(ctx, sessionTurn, req.Messages, req.Tools, serviceTier.appendSampleOpt(chatOpts)...)
 	if finishOutcome != nil {
 		finishOutcome(comp, err)
@@ -255,6 +261,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	asst := comp.Message
+	if budget, ok := s.thinkingAnswerBudget(effectiveMaxTokens); ok {
+		asst.Content = enforceThinkingAnswerReserveContent(asst.Content, budget)
+	}
 	if chatBeamParams(req) != nil && comp.NativeBeamSearch == nil {
 		writeChatBadGateway(w, stream, "native planner did not produce the requested beam-search result")
 		s.logInferenceTurnAs(reqTrace, "openai_chat_completions", req.Stream, comp.Usage, toolCallLogFinishReason(comp.FinishReason), time.Since(began), false, s.consumeDecodedCtxViewEvent(reqTrace), principalFromContext(ctx))
@@ -408,7 +417,7 @@ func (s *Server) buildChatResponse(comp *agent.Completion, asst agent.Message, f
 		Created: time.Now().Unix(),
 		Model:   respModel,
 		Choices: []ChatChoice{{Index: 0, Message: asst, FinishReason: finish}},
-		Usage:   comp.Usage,
+		Usage:   normalizeOpenAIChatUsage(comp.Usage),
 		Timings: comp.Timings,
 	}
 	redactions := wireRedactionsFrom(comp.PreSendRedactionRecords)
@@ -672,10 +681,14 @@ func streamToolCalls(calls []agent.ToolCall) []ChatDeltaToolCall {
 	}
 	out := make([]ChatDeltaToolCall, 0, len(calls))
 	for i, tc := range calls {
+		typ := tc.Type
+		if typ == "" {
+			typ = "function"
+		}
 		out = append(out, ChatDeltaToolCall{
 			Index:    i,
 			ID:       tc.ID,
-			Type:     tc.Type,
+			Type:     typ,
 			Function: tc.Function,
 		})
 	}

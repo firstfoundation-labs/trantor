@@ -39,3 +39,10 @@ type Qwen4MoeBatchDecodeFastOps interface {
 	Qwen4MoeQSAStepBatchPtrs(qRaw, kIn, vIn, qNormW, kNormW Tensor, kCaches, vCaches []Tensor, curPos, posT, posH, posW []int32, attnOut Tensor, B, nHeads, nKVHeads, headDim, rotaryDim int, theta float64, secH, secW int, eps float32, gain1p, outputGate bool) error
 	Qwen4MoePLEDilatedConvAddBatchPtrs(streams, gv, convIn, convW Tensor, convRings []Tensor, ringLens []int32, B, hcDim, convK, dilation int) error
 }
+
+type Qwen4MoeBatchGraphOps interface {
+	Qwen4MoeBatchGraphReset()
+	Qwen4MoeBatchGraphBeginCapture(B int, curPos, posT, posH, posW []int32) error
+	Qwen4MoeBatchGraphEndCapture() error
+	Qwen4MoeBatchGraphLaunch(B int, curPos, posT, posH, posW []int32) error
+}

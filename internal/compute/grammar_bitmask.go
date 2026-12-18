@@ -133,7 +133,7 @@ func ApplyGrammarBitmask(logits []float32, rows []int32, bitmask []int32, vocabS
 			if col0 >= vocabSize {
 				break
 			}
-			word := bitmask[base+w]
+			word := uint32(bitmask[base+w])
 			for b := 0; b < grammarBitmaskTokensPerWord; b++ {
 				col := col0 + b
 				if col >= vocabSize {

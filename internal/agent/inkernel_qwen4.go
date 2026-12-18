@@ -63,6 +63,13 @@ func (p *InKernelPlanner) ensureQwen4PrefixBridge(be compute.Backend) {
 	p.m.AttachQwen4PrefixBridge(be, qwen4PrefixBridgeAdapter{bridge: ctxmmu.NewQwen4PrefixBridge(nil)})
 }
 
+func (p *InKernelPlanner) qwen4SpecConfig() (model.Qwen4MoeSpecConfig, bool) {
+	if p == nil || p.m == nil || !p.m.Cfg.IsQwen4Family() {
+		return model.Qwen4MoeSpecConfig{}, false
+	}
+	return model.Qwen4MoeSpecConfigForSelector(p.speculativeMode, p.m.HasQwen4MTPHead())
+}
+
 func (p *InKernelPlanner) qwen4SpecDecodeConfig(
 	ctx context.Context,
 	temp float64,
@@ -84,7 +91,7 @@ func (p *InKernelPlanner) qwen4SpecDecodeConfig(
 	if measurement != nil && (!measurement.inferenceDisabled || measurement.topLogprobsK > 0) {
 		return model.Qwen4MoeSpecConfig{}, false
 	}
-	return model.Qwen4MoeSpecConfigFromEnv(model.HasQwen4MoeMTPLayer0(p.m))
+	return p.qwen4SpecConfig()
 }
 
 func (p *InKernelPlanner) runQwen4SpecDecode(

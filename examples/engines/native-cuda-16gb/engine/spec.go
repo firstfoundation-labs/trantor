@@ -28,13 +28,13 @@ func BuildSpec() (enginekit.Engine, error) {
 			ID:         "cuda-fp16-kvmmu",
 			Plane:      enginekit.PlaneKVMMU,
 			PinMode:    enginekit.PinFollowRoot,
-			Provenance: enginekit.Provenance{Source: "github.com/anthony-chaudhary/trantor", Version: "v0.43.1-0.20260814184635-613a82b762e2"},
+			Provenance: enginekit.Provenance{Source: "firstfoundation.si/trantor", Version: "v0.43.1-0.20260814184635-613a82b762e2"},
 		}).
 		WithComponent(enginekit.Component{
 			ID:         "continuous-batch-scheduler",
 			Plane:      enginekit.PlaneScheduler,
 			PinMode:    enginekit.PinFollowRoot,
-			Provenance: enginekit.Provenance{Source: "github.com/anthony-chaudhary/trantor", Version: "v0.43.1-0.20260814184635-613a82b762e2"},
+			Provenance: enginekit.Provenance{Source: "firstfoundation.si/trantor", Version: "v0.43.1-0.20260814184635-613a82b762e2"},
 		}).
 		WithInvariants(
 			enginekit.Invariant{Name: "greedy-parity", Kind: "parity", Params: map[string]any{"min_greedy_parity": 1.0}},

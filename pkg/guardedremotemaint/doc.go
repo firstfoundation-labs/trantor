@@ -14,7 +14,7 @@
 //
 // Wiring status (audited 2026-11-03, ticket debtwave2-pkg-guardedremotemaint):
 // no production code imports this package. The audit ran
-// rg -n "github.com/anthony-chaudhary/trantor/pkg/guardedremotemaint" --glob '*.go'
+// rg -n "github.com/firstfoundation-labs/trantor/pkg/guardedremotemaint" --glob '*.go'
 // across the repo and found zero non-test importers; the sibling pkg/remotemaint
 // is the wired path (internal/adjudicator/remote_maintenance.go and
 // cmd/trantor/guard_remote_maintenance.go). The minimal production connection is one

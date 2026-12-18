@@ -1,10 +1,12 @@
 #ifndef TRANTOR_CUDA_HOTRELOAD_NVRTC_CUH
 #define TRANTOR_CUDA_HOTRELOAD_NVRTC_CUH
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 typedef int trantor_nvrtcResult;
@@ -85,11 +87,52 @@ extern "C" int fcuda_nvrtc_compile(
     return rc;
   }
 
-  const char *opts[2];
+  const char *opts[16];
   int nopts = 0;
+  opts[nopts++] = "-std=c++17";
   if (arch_opt && arch_opt[0] != '\0') {
     opts[nopts++] = arch_opt;
   }
+#if defined(__linux__)
+  char env_inc_buf[2][512];
+  const char *probe_dirs[8];
+  int nprobe = 0;
+  probe_dirs[nprobe++] = "/opt/cuda/include";
+  probe_dirs[nprobe++] = "/opt/cuda/targets/x86_64-linux/include";
+  probe_dirs[nprobe++] = "/usr/local/cuda/include";
+  probe_dirs[nprobe++] = "/usr/local/cuda/targets/x86_64-linux/include";
+  const char *cuda_home = getenv("CUDA_HOME");
+  if (cuda_home && cuda_home[0] != '\0') {
+    snprintf(env_inc_buf[0], sizeof(env_inc_buf[0]), "%s/include", cuda_home);
+    probe_dirs[nprobe++] = env_inc_buf[0];
+  }
+  const char *cuda_path = getenv("CUDA_PATH");
+  if (cuda_path && cuda_path[0] != '\0') {
+    snprintf(env_inc_buf[1], sizeof(env_inc_buf[1]), "%s/include", cuda_path);
+    probe_dirs[nprobe++] = env_inc_buf[1];
+  }
+  char inc_opts[8][520];
+  const char *added_dirs[8];
+  int ninc = 0;
+  for (int i = 0; i < nprobe && ninc < 8 && nopts < 16; i++) {
+    const char *dir = probe_dirs[i];
+    if (!dir || dir[0] == '\0') continue;
+    int dup = 0;
+    for (int j = 0; j < ninc; j++) {
+      if (strcmp(added_dirs[j], dir) == 0) {
+        dup = 1;
+        break;
+      }
+    }
+    if (dup) continue;
+    if (access(dir, R_OK) == 0) {
+      snprintf(inc_opts[ninc], sizeof(inc_opts[ninc]), "-I%s", dir);
+      added_dirs[ninc] = dir;
+      opts[nopts++] = inc_opts[ninc];
+      ninc++;
+    }
+  }
+#endif
 
   rc = p_nvrtcCompileProgram(prog, nopts, nopts > 0 ? opts : nullptr);
   if (rc != 0) {

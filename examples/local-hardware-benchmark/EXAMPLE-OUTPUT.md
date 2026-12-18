@@ -100,7 +100,7 @@ Related: #10421, #10444
 
 ---
 Open this URL to review and explicitly submit (this tool never uploads):
-https://github.com/anthony-chaudhary/trantor/issues/new?body=...&labels=benchmark&title=bench%3A+local+hardware+receipt+darwin%2Farm64+6ca136ddeff0
+https://github.com/firstfoundation-labs/trantor/issues/new?body=...&labels=benchmark&title=bench%3A+local+hardware+receipt+darwin%2Farm64+6ca136ddeff0
 ```
 
 Exit 0. `submit` only prints the Markdown issue body and the prefilled URL; it never

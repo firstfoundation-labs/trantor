@@ -13,6 +13,7 @@ package numfmt
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Itoa renders an unsigned integer in base 10 without going through the fmt
@@ -68,8 +69,17 @@ func ItoaInt(n int) string {
 // Note: internal/secretgate has a sibling that additionally trims surrounding
 // whitespace and parses with fmt.Sscan; that variant has different behavior on
 // padded or trailing-garbage values and is therefore left in place.
+func dualEnvRaw(key string) string {
+	if strings.HasPrefix(key, "TRANTOR_") {
+		if v := os.Getenv("TRANTOR_" + strings.TrimPrefix(key, "TRANTOR_")); v != "" {
+			return v
+		}
+	}
+	return os.Getenv(key)
+}
+
 func EnvPositiveInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
+	if v := dualEnvRaw(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
@@ -81,7 +91,7 @@ func EnvPositiveInt(key string, def int) int {
 // int64, returning def unless the value parses cleanly AND is strictly
 // positive.
 func EnvPositiveInt64(key string, def int64) int64 {
-	if v := os.Getenv(key); v != "" {
+	if v := dualEnvRaw(key); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			return n
 		}

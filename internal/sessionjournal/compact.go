@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"firstfoundation.si/trantor/internal/pathutil"
 )
 
 const (
@@ -20,7 +22,7 @@ const (
 )
 
 func maxJournalBytes() int64 {
-	if raw := strings.TrimSpace(os.Getenv(EnvMaxBytes)); raw != "" {
+	if raw := pathutil.DualEnv(os.Getenv, "TRANTOR_SESSION_JOURNAL_MAX_BYTES", EnvMaxBytes); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
 			return n
 		}

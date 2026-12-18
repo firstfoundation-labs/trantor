@@ -184,14 +184,20 @@ func CheckGitTree(root, treeish string) (FreshnessResult, error) {
 	if err != nil {
 		return FreshnessResult{}, err
 	}
-	tree, cleanup, err := materializeGitTree(root, resolved)
+	rendered, existing, err := foldGitTreeInMemory(root, resolved, nil)
 	if err != nil {
 		return FreshnessResult{}, err
 	}
-	defer cleanup()
-	res, err := checkFreshProfile(tree.root, tree.profile)
-	res.Regenerate = RegenerateStagedCommandFor(resolved)
-	return res, err
+	res := FreshnessResult{Fresh: true, Regenerate: RegenerateStagedCommandFor(resolved)}
+	for _, art := range generatedArtifacts {
+		actual, ok := existing[art.Tracked]
+		if !ok || !generatedBytesEqual(actual, rendered[art.Tracked]) {
+			res.Fresh = false
+			res.StalePaths = append(res.StalePaths, art.Tracked)
+		}
+	}
+	sort.Strings(res.StalePaths)
+	return res, nil
 }
 
 // resolveTreeish turns the empty treeish into a concrete tree SHA by writing the current

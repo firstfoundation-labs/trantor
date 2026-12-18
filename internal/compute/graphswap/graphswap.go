@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -34,6 +35,9 @@ type PatchOp struct {
 	Enable         bool
 	Image          []byte
 	Entry          string
+	ABI            cubinelf.ABIProfile
+	MaxRegs        uint32
+	MaxSharedBytes uint64
 	Grid           [3]uint32
 	Block          [3]uint32
 	SharedMemBytes uint32
@@ -90,13 +94,29 @@ type retiredEpoch struct {
 	fence FenceHandle
 }
 
-var ErrStaged = errors.New("graphswap")
+type StagePolicy struct {
+	MaxKL                 float64
+	MaxLatencyRatio       float64
+	RequireGreedyExact    bool
+	ExpectedKVEpochDigest string
+}
+
+var (
+	ErrStaged            = errors.New("graphswap")
+	ErrKLExceeded        = fmt.Errorf("%w: shadow parity max KL exceeded", ErrStaged)
+	ErrGreedyMismatch    = fmt.Errorf("%w: shadow parity greedy token mismatch", ErrStaged)
+	ErrLatencyRegression = fmt.Errorf("%w: shadow p50 latency regression", ErrStaged)
+	ErrKVEpochMismatch   = fmt.Errorf("%w: kv epoch digest mismatch", ErrStaged)
+)
 
 type Manager struct {
-	active  atomic.Pointer[Epoch]
-	prev    *Epoch
-	serveMu sync.RWMutex
-	stageMu sync.Mutex
+	ExpectedSM uint32
+
+	active        atomic.Pointer[Epoch]
+	prev          *Epoch
+	serveMu       sync.RWMutex
+	stageMu       sync.Mutex
+	kvEpochDigest string
 
 	driver  Driver
 	regions map[string]uint32
@@ -112,6 +132,18 @@ func New(d Driver, regions map[string]uint32, buckets []int, stream StreamHandle
 }
 
 func (m *Manager) Active() Epoch { return *m.active.Load() }
+
+func (m *Manager) SetKVEpochDigest(digest string) {
+	m.serveMu.Lock()
+	m.kvEpochDigest = digest
+	m.serveMu.Unlock()
+}
+
+func (m *Manager) KVEpochDigest() string {
+	m.serveMu.RLock()
+	defer m.serveMu.RUnlock()
+	return m.kvEpochDigest
+}
 
 func (m *Manager) PrevGeneration() uint64 {
 	m.serveMu.RLock()
@@ -133,13 +165,14 @@ func (m *Manager) Launch(bucket int) (uint64, error) {
 }
 
 type Staged struct {
-	m       *Manager
-	bank    int
-	digest  string
-	modules []ModuleHandle
-	parity  Parity
-	metrics Metrics
-	done    bool
+	m             *Manager
+	bank          int
+	digest        string
+	kvEpochDigest string
+	modules       []ModuleHandle
+	parity        Parity
+	metrics       Metrics
+	done          bool
 }
 
 func (s *Staged) Digest() string   { return s.digest }
@@ -147,6 +180,10 @@ func (s *Staged) Parity() Parity   { return s.parity }
 func (s *Staged) Metrics() Metrics { return s.metrics }
 
 func (m *Manager) Stage(ctx context.Context, ops []PatchOp, probes []string, maxKL float64) (*Staged, error) {
+	return m.StageWithPolicy(ctx, ops, probes, StagePolicy{MaxKL: maxKL})
+}
+
+func (m *Manager) StageWithPolicy(ctx context.Context, ops []PatchOp, probes []string, policy StagePolicy) (*Staged, error) {
 	m.stageMu.Lock()
 	m.reapLocked()
 	cur := m.active.Load()
@@ -157,9 +194,15 @@ func (m *Manager) Stage(ctx context.Context, ops []PatchOp, probes []string, max
 		m.stageMu.Unlock()
 		return nil, err
 	}
+	if curKVEpoch := m.KVEpochDigest(); curKVEpoch != "" && policy.ExpectedKVEpochDigest != curKVEpoch {
+		return fail(fmt.Errorf("%w: staged=%q active=%q", ErrKVEpochMismatch, policy.ExpectedKVEpochDigest, curKVEpoch))
+	}
 	resolved := make([]ResolvedOp, 0, len(ops))
 	h := sha256.New()
 	for _, op := range ops {
+		if op.Layer < -1 {
+			return fail(fmt.Errorf("%w: invalid layer_mask %d for region %q", ErrStaged, op.Layer, op.Region))
+		}
 		id, ok := m.regions[op.Region]
 		if !ok {
 			return fail(fmt.Errorf("%w: unknown region %q", ErrStaged, op.Region))
@@ -175,7 +218,7 @@ func (m *Manager) Stage(ctx context.Context, ops []PatchOp, probes []string, max
 		}
 		h.Write(hdr[:])
 		if op.Enable {
-			if _, err := cubinelf.VerifyImageSlotABI(op.Image, op.Entry); err != nil {
+			if err := m.auditPatchOp(op); err != nil {
 				return fail(err)
 			}
 			threads := op.Block[0] * max1(op.Block[1]) * max1(op.Block[2])
@@ -198,11 +241,56 @@ func (m *Manager) Stage(ctx context.Context, ops []PatchOp, probes []string, max
 			return fail(fmt.Errorf("%w: apply bucket %d: %v", ErrStaged, b, err))
 		}
 	}
-	parity, metrics, err := m.driver.ProbeShadow(ctx, shadow, probes, maxKL)
+	parity, metrics, err := m.driver.ProbeShadow(ctx, shadow, probes, policy.MaxKL)
 	if err != nil {
 		return fail(err)
 	}
-	return &Staged{m: m, bank: shadow, digest: hex.EncodeToString(h.Sum(nil)), modules: loaded, parity: parity, metrics: metrics}, nil
+	if policy.MaxKL > 0 && (math.IsNaN(parity.MaxKL) || parity.MaxKL > policy.MaxKL) {
+		return fail(fmt.Errorf("%w: got %g > max %g", ErrKLExceeded, parity.MaxKL, policy.MaxKL))
+	}
+	if policy.RequireGreedyExact && parity.GreedyTokensTotal > 0 && parity.GreedyTokensMatched < parity.GreedyTokensTotal {
+		return fail(fmt.Errorf("%w: matched %d/%d", ErrGreedyMismatch, parity.GreedyTokensMatched, parity.GreedyTokensTotal))
+	}
+	if policy.MaxLatencyRatio > 0 && cur.Metrics.P50Micros > 0 && (math.IsNaN(metrics.P50Micros) || metrics.P50Micros > cur.Metrics.P50Micros*policy.MaxLatencyRatio) {
+		return fail(fmt.Errorf("%w: shadow p50 %.3fus > baseline %.3fus * %.3f", ErrLatencyRegression, metrics.P50Micros, cur.Metrics.P50Micros, policy.MaxLatencyRatio))
+	}
+	return &Staged{m: m, bank: shadow, digest: hex.EncodeToString(h.Sum(nil)), kvEpochDigest: policy.ExpectedKVEpochDigest, modules: loaded, parity: parity, metrics: metrics}, nil
+}
+
+func isELFImage(img []byte) bool {
+	return len(img) >= 4 && img[0] == 0x7f && img[1] == 'E' && img[2] == 'L' && img[3] == 'F'
+}
+
+func (m *Manager) auditPatchOp(op PatchOp) error {
+	abi := op.ABI
+	if abi == "" {
+		abi = cubinelf.ABIProfileSlot8
+	}
+	if isELFImage(op.Image) || abi != cubinelf.ABIProfileSlot8 {
+		rep, err := cubinelf.AuditCubin7Vector(op.Image, cubinelf.CubinAuditSpec{
+			Entry:          op.Entry,
+			ExpectedSM:     m.ExpectedSM,
+			ABI:            abi,
+			MaxRegs:        op.MaxRegs,
+			MaxSharedBytes: op.MaxSharedBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if !rep.Passed {
+			return fmt.Errorf("%w: cubin 7-vector audit failed", ErrStaged)
+		}
+		return nil
+	}
+	if stub := cubinelf.DetectPTXTrapStub(op.Image); stub != "" {
+		return fmt.Errorf("%w: PTX contains forbidden %q", cubinelf.ErrAuditTrapStubForbidden, stub)
+	}
+	_, err := cubinelf.VerifyImageSlotABIWithPolicy(op.Image, op.Entry, cubinelf.SlotABIPolicy{
+		RequireZeroSpill: true,
+		MaxRegCount:      op.MaxRegs,
+		ExpectedSMArch:   m.ExpectedSM,
+	})
+	return err
 }
 
 func (s *Staged) Activate() (uint64, error) {
@@ -214,6 +302,10 @@ func (s *Staged) Activate() (uint64, error) {
 	defer m.stageMu.Unlock()
 	m.serveMu.Lock()
 	defer m.serveMu.Unlock()
+	if m.kvEpochDigest != "" && s.kvEpochDigest != m.kvEpochDigest {
+		m.unload(s.modules)
+		return 0, fmt.Errorf("%w: commit refused staged=%q active=%q", ErrKVEpochMismatch, s.kvEpochDigest, m.kvEpochDigest)
+	}
 	old := m.active.Load()
 	next := &Epoch{Generation: old.Generation + 1, Bank: s.bank, Digest: s.digest, Metrics: s.metrics,
 		Modules: append(append([]ModuleHandle(nil), old.Modules...), s.modules...)}

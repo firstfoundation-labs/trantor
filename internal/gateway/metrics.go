@@ -228,8 +228,8 @@ type gatewayMetrics struct {
 	scopeRefusalsMu sync.Mutex
 	scopeRefusals   map[scopeRefusalKey]uint64
 
-	toolCallParseMu sync.Mutex
-	toolCallParse   map[toolCallParseKey]uint64
+	toolCallParseStructured atomic.Uint64
+	toolCallParseOther      sync.Map // toolCallParseKey -> *atomic.Uint64
 }
 
 type scopeRefusalKey struct {
@@ -276,24 +276,34 @@ func (m *gatewayMetrics) observeToolCallParse(outcome, dialect, reason string) {
 	if m == nil || outcome == "" {
 		return
 	}
-	m.toolCallParseMu.Lock()
-	defer m.toolCallParseMu.Unlock()
-	if m.toolCallParse == nil {
-		m.toolCallParse = map[toolCallParseKey]uint64{}
+	if outcome == toolCallParseOutcomeStructured && dialect == "" && reason == "" {
+		m.toolCallParseStructured.Add(1)
+		return
 	}
-	m.toolCallParse[toolCallParseKey{outcome: outcome, dialect: dialect, reason: reason}]++
+	key := toolCallParseKey{outcome: outcome, dialect: dialect, reason: reason}
+	if v, ok := m.toolCallParseOther.Load(key); ok {
+		v.(*atomic.Uint64).Add(1)
+		return
+	}
+	c := new(atomic.Uint64)
+	actual, _ := m.toolCallParseOther.LoadOrStore(key, c)
+	actual.(*atomic.Uint64).Add(1)
 }
 
 func (m *gatewayMetrics) toolCallParseSnapshot() map[toolCallParseKey]uint64 {
 	if m == nil {
 		return map[toolCallParseKey]uint64{}
 	}
-	m.toolCallParseMu.Lock()
-	defer m.toolCallParseMu.Unlock()
-	snap := make(map[toolCallParseKey]uint64, len(m.toolCallParse))
-	for k, v := range m.toolCallParse {
-		snap[k] = v
+	snap := map[toolCallParseKey]uint64{}
+	if n := m.toolCallParseStructured.Load(); n > 0 {
+		snap[toolCallParseKey{outcome: toolCallParseOutcomeStructured}] = n
 	}
+	m.toolCallParseOther.Range(func(k, v any) bool {
+		if n := v.(*atomic.Uint64).Load(); n > 0 {
+			snap[k.(toolCallParseKey)] = n
+		}
+		return true
+	})
 	return snap
 }
 

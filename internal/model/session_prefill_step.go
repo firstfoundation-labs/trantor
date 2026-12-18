@@ -47,11 +47,12 @@ func (s *Session) prefillNoLogitsOwnedContext(ctx context.Context, ids []int) {
 		panic(err)
 	}
 	s.validateDeviceOnlyExecution("prefill-no-logits")
-	if s.M.Cfg.IsQwen4Family() {
+	caps := s.StateCapabilities()
+	switch caps.FamilyForward {
+	case FamilyForwardQwen4:
 		s.prefillQwen4MoeNoLogits(ids)
 		return
-	}
-	if s.M.Cfg.IsDeepSeekV41() {
+	case FamilyForwardDeepSeekV41:
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
@@ -79,27 +80,24 @@ func (s *Session) prefillNoLogitsOwnedContext(ctx context.Context, ids []int) {
 		s.retireRequestResources()
 		return
 	}
-	if s.M.Cfg.IsErgo() {
+	switch caps.FamilyForward {
+	case FamilyForwardErgo:
 		s.requireErgoSession()
 		s.tokenLoopHiddenContext(ctx, s.tokenHiddenErgo, ids)
 		return
-	}
-	if s.M.Cfg.usesMLAMoELayout() {
+	case FamilyForwardMLAMoE:
 		s.requireGLMDsaSession()
 		s.tokenLoopHiddenContext(ctx, s.tokenHiddenGLMDsa, ids)
 		return
-	}
-	if s.M.Cfg.isMiniMaxM4() {
+	case FamilyForwardMiniMaxM4:
 		s.requireMiniMaxM4Session()
 		s.tokenLoopHiddenContext(ctx, s.tokenHiddenMiniMaxM4, ids)
 		return
-	}
-	if s.M.Cfg.isMiniMaxSparseAttn() {
+	case FamilyForwardMiniMaxSparseAttn:
 		s.requireMiniMaxSession()
 		s.tokenLoopHiddenContext(ctx, s.tokenHiddenMiniMax, ids)
 		return
-	}
-	if s.M.Cfg.isGemma4() {
+	case FamilyForwardGemma4:
 		s.prefillNoLogitsGemma4Context(ctx, ids)
 		return
 	}
@@ -169,7 +167,7 @@ func (s *Session) prefillNoLogitsOwnedContext(ctx context.Context, ids []int) {
 }
 
 func q8PrefillNeedsTokenLoop(cfg Config) bool {
-	return cfg.IsMoE() || cfg.DenseMLP || cfg.Alibi || cfg.IsQwen35Hybrid() || cfg.AttnOutputGate || cfg.BlockTopology != PreNorm || cfg.hasLayerSpecificRopeTheta()
+	return cfg.StateCapabilities().NeedsQ8TokenLoopPrefill
 }
 
 func prefillNeedsTokenLoop(m *Model) bool {
@@ -189,12 +187,7 @@ func (s *Session) prefillNeedsTokenLoop() bool {
 
 func prefillBatchedMoEOK(m *Model) bool {
 	cfg := m.Cfg
-	if !cfg.IsMoE() || cfg.DenseMLP || cfg.Alibi || cfg.IsQwen35Hybrid() || cfg.AttnOutputGate ||
-		cfg.BlockTopology != PreNorm || cfg.hasLayerSpecificRopeTheta() {
-		return false
-	}
-	if cfg.usesMLAMoELayout() || cfg.isMiniMaxSparseAttn() || cfg.isGemma4() || cfg.isGPTOSS() ||
-		cfg.IsDeepSeekV4() || cfg.IsDeepSeekV41() {
+	if !cfg.StateCapabilities().SupportsBatchedMoEPrefill {
 		return false
 	}
 	for l := 0; l < cfg.NumLayers; l++ {
@@ -263,15 +256,16 @@ func (s *Session) stepOwnedOutput(id int, greedy bool, output func(int, int) ([]
 	}
 	defer s.BeginGPUKeepAlive()()
 	s.validateDeviceOnlyExecution("decode")
-	if s.M.Cfg.IsQwen4Family() {
+	caps := s.StateCapabilities()
+	switch caps.FamilyForward {
+	case FamilyForwardQwen4:
 		if greedy {
 			if next, logits := s.stepQwen4MoeGreedy(id); logits == nil {
 				return nil, next
 			}
 		}
 		return s.stepQwen4Moe(id), 0
-	}
-	if s.M.Cfg.IsDeepSeekV41() {
+	case FamilyForwardDeepSeekV41:
 		completed := false
 		defer s.v41EPGuard(&completed)
 		logits := func() []float32 {
@@ -292,23 +286,20 @@ func (s *Session) stepOwnedOutput(id int, greedy bool, output func(int, int) ([]
 	if rel := s.epAnnounce(epOpStep, []int{id}); rel != nil {
 		defer rel()
 	}
-	if s.M.Cfg.IsErgo() {
+	switch caps.FamilyForward {
+	case FamilyForwardErgo:
 		s.requireErgoSession()
 		return s.ergoHead(s.tokenHiddenErgo(id, s.Cache.Len())), 0
-	}
-	if s.M.Cfg.usesMLAMoELayout() {
+	case FamilyForwardMLAMoE:
 		s.requireGLMDsaSession()
 		return s.glmDsaHead(s.tokenHiddenGLMDsa(id, s.Cache.Len())), 0
-	}
-	if s.M.Cfg.isMiniMaxM4() {
+	case FamilyForwardMiniMaxM4:
 		s.requireMiniMaxM4Session()
 		return s.head(s.tokenHiddenMiniMaxM4(id, s.Cache.Len())), 0
-	}
-	if s.M.Cfg.isMiniMaxSparseAttn() {
+	case FamilyForwardMiniMaxSparseAttn:
 		s.requireMiniMaxSession()
 		return s.head(s.tokenHiddenMiniMax(id, s.Cache.Len())), 0
-	}
-	if s.M.Cfg.isGemma4() {
+	case FamilyForwardGemma4:
 		return s.stepGemma4(id), 0
 	}
 	if s.Backend != nil {

@@ -14,16 +14,34 @@ var (
 )
 
 const (
-	DefaultCUDAModuleLoading = "LAZY"
-	DefaultCUDACacheMaxSize  = "4294967296"
+	DefaultCUDAModuleLoading  = "LAZY"
+	DefaultCUDACacheMaxSize   = "4294967296"
+	DefaultCUDAStackSizeBytes = 1024
 )
 
 type CUDAFastInitConfig struct {
-	ModuleLoading string
-	CachePath     string
-	CacheMaxSize  string
-	CacheDisabled bool
-	NativeSM103   bool
+	ModuleLoading    string
+	CachePath        string
+	CacheMaxSize     string
+	CacheDisabled    bool
+	NativeSM103      bool
+	KeepDefaultStack bool
+}
+
+func parseCUDAFastInitBool(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func EstimateCUDAStackReclaimBytes(smCount, maxThreadsPerSM int) int64 {
+	if smCount <= 0 || maxThreadsPerSM <= 0 {
+		return 0
+	}
+	return int64(smCount) * int64(maxThreadsPerSM) * DefaultCUDAStackSizeBytes
 }
 
 func parseCUDABuildArchToken(tok string) (cudaCC, bool) {
@@ -85,11 +103,12 @@ func ResolveCUDAFastInitConfig(getenv func(string) string, userCacheDir func() (
 		userCacheDir = os.UserCacheDir
 	}
 	cfg := CUDAFastInitConfig{
-		ModuleLoading: getenv("CUDA_MODULE_LOADING"),
-		CachePath:     getenv("CUDA_CACHE_PATH"),
-		CacheMaxSize:  getenv("CUDA_CACHE_MAXSIZE"),
-		CacheDisabled: getenv("CUDA_CACHE_DISABLE") == "1",
-		NativeSM103:   IsNativeSM103Build(ResolveCUDABuildArches(getenv)),
+		ModuleLoading:    getenv("CUDA_MODULE_LOADING"),
+		CachePath:        getenv("CUDA_CACHE_PATH"),
+		CacheMaxSize:     getenv("CUDA_CACHE_MAXSIZE"),
+		CacheDisabled:    getenv("CUDA_CACHE_DISABLE") == "1",
+		NativeSM103:      IsNativeSM103Build(ResolveCUDABuildArches(getenv)),
+		KeepDefaultStack: parseCUDAFastInitBool(getenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK")) || parseCUDAFastInitBool(getenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK")),
 	}
 	if cfg.ModuleLoading == "" {
 		cfg.ModuleLoading = DefaultCUDAModuleLoading
@@ -105,6 +124,9 @@ func ResolveCUDAFastInitConfig(getenv func(string) string, userCacheDir func() (
 		if cfg.CacheMaxSize == "" {
 			cfg.CacheMaxSize = DefaultCUDACacheMaxSize
 		}
+	}
+	if cfg.KeepDefaultStack && os.Getenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK") == "" {
+		_ = os.Setenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK", "1")
 	}
 	return cfg
 }
@@ -124,6 +146,9 @@ func ApplyCUDAFastInitEnv() CUDAFastInitConfig {
 		if os.Getenv("CUDA_CACHE_MAXSIZE") == "" && cfg.CacheMaxSize != "" {
 			_ = os.Setenv("CUDA_CACHE_MAXSIZE", cfg.CacheMaxSize)
 		}
+	}
+	if cfg.KeepDefaultStack && os.Getenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK") == "" {
+		_ = os.Setenv("TRANTOR_CUDA_KEEP_DEFAULT_STACK", "1")
 	}
 	return cfg
 }

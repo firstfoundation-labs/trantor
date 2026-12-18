@@ -204,7 +204,7 @@ func clampStaleness(d time.Duration) time.Duration {
 // OrgPolicyCachePath mirrors OrgEnrollmentPath's resolution order so the anchor
 // and the cache it authorizes live side by side.
 func OrgPolicyCachePath() string {
-	return orgStatePath(OrgPolicyCachePathEnv, "org-policy-lastgood.json")
+	return orgStatePath("TRANTOR_ORG_POLICY_CACHE_PATH", OrgPolicyCachePathEnv, "org-policy-lastgood.json")
 }
 
 // lastGoodSum length-prefixes every field so no re-partitioning of the contents

@@ -46,7 +46,7 @@ views, and quarantines every row in the sample.
 In the shipped kernel, enabling `normgate` is one blank import:
 
 ```go
-_ "github.com/anthony-chaudhary/trantor/internal/normgate"
+_ "firstfoundation.si/trantor/internal/normgate"
 ```
 
 The production defconfig keeps that line in `internal/registrations`; this example imports

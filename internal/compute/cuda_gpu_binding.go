@@ -5,6 +5,8 @@
 package compute
 
 import (
+	"encoding/json"
+
 	"firstfoundation.si/trantor/pkg/gpubinding"
 )
 
@@ -95,7 +97,38 @@ type GPUBindingReport struct {
 	// usb4_host_router names the one its tunnel root port belongs to.
 	USB4HostRouters []GPUUSB4HostRouter `json:"usb4_host_routers,omitempty"`
 	// Package is the coverage of an extracted driver package (--inf-dir).
-	Package *GPUDriverPackage `json:"package,omitempty"`
+	Package                *GPUDriverPackage `json:"package,omitempty"`
+	VMMExportPOSIXFD       bool              `json:"vmm_export_posix_fd,omitempty"`
+	PeerToPeerCapable      bool              `json:"peer_to_peer_capable,omitempty"`
+	ReBARMiB               int64             `json:"rebar_mib,omitempty"`
+	UnprivilegedCUPTI      bool              `json:"unprivileged_cupti,omitempty"`
+	ContextVRAMOverheadMiB int64             `json:"context_vram_overhead_mib,omitempty"`
+}
+
+type CUDADriverCapabilityReport struct {
+	VMMExportPOSIXFD       bool  `json:"vmm_export_posix_fd"`
+	PeerToPeerCapable      bool  `json:"peer_to_peer_capable"`
+	ReBARMiB               int64 `json:"rebar_mib"`
+	UnprivilegedCUPTI      bool  `json:"unprivileged_cupti"`
+	ContextVRAMOverheadMiB int64 `json:"context_vram_overhead_mib"`
+}
+
+func (r GPUBindingReport) CapabilityReport() CUDADriverCapabilityReport {
+	return CUDADriverCapabilityReport{
+		VMMExportPOSIXFD:       r.VMMExportPOSIXFD,
+		PeerToPeerCapable:      r.PeerToPeerCapable,
+		ReBARMiB:               r.ReBARMiB,
+		UnprivilegedCUPTI:      r.UnprivilegedCUPTI,
+		ContextVRAMOverheadMiB: r.ContextVRAMOverheadMiB,
+	}
+}
+
+func (r GPUBindingReport) MarshalCapabilityReportJSON() ([]byte, error) {
+	return json.Marshal(r.CapabilityReport())
+}
+
+func (r GPUBindingReport) MarshalJSONReport() ([]byte, error) {
+	return json.Marshal(r)
 }
 
 // bindingReportFrom maps the seam report onto the compute-shaped one: the

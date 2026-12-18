@@ -626,6 +626,7 @@ static inline int v41m_q8c_fmt(int dtype) {
 		case TRANTOR_V41_DTYPE_IQ2_XXS: return 0;
 		case TRANTOR_V41_DTYPE_IQ2_XS:  return 1;
 		case TRANTOR_V41_DTYPE_IQ1_M:   return 2;
+		case TRANTOR_V41_DTYPE_Q2_K:    return 3;
 		default:                    return 0;
 	}
 }
@@ -999,7 +1000,7 @@ static int v41m_mmid_launch_pt(
 	const float *dX, const int *dIds, const float *dPW, float swiglu_limit,
 	float *dScratchQD, signed char *dScratchQQ, float *dH, float *dHQD, signed char *dHQQ,
 	float *dOut) {
-	if (fg < 0 || fg > V41Q8C_IQ1M || fu < 0 || fu > V41Q8C_IQ1M || fd < 0 || fd > V41Q8C_IQ1M) return 1;
+	if (fg < 0 || fg > V41Q8C_Q2K || fu < 0 || fu > V41Q8C_Q2K || fd < 0 || fd > V41Q8C_Q2K) return 1;
 	if (fg == fu && fu == fd) {
 		return v41f_mmid_launch<true>(
 			fg, nullptr, nullptr, nullptr, dTg, dTu, dTd,
@@ -1022,16 +1023,24 @@ static int v41m_mmid_launch_pt(
 			k_v41f_gate_up<V41Q8C_IQ2XXS, true><<<gu_grid, 256, 0, g_stream>>>(nullptr, nullptr, tg, tu, 0, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH);
 		else if (fg == V41Q8C_IQ2XS)
 			k_v41f_gate_up<V41Q8C_IQ2XS, true><<<gu_grid, 256, 0, g_stream>>>(nullptr, nullptr, tg, tu, 0, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH);
+		else if (fg == V41Q8C_Q2K)
+			k_v41f_gate_up<V41Q8C_Q2K, true><<<gu_grid, 256, 0, g_stream>>>(nullptr, nullptr, tg, tu, 0, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH);
 		else
 			k_v41f_gate_up<V41Q8C_IQ1M, true><<<gu_grid, 256, 0, g_stream>>>(nullptr, nullptr, tg, tu, 0, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH);
 	} else {
 		switch ((fg << 2) | fu) {
 			case (V41Q8C_IQ2XXS << 2) | V41Q8C_IQ2XS: k_v41m_gate_up_split<V41Q8C_IQ2XXS, V41Q8C_IQ2XS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			case (V41Q8C_IQ2XXS << 2) | V41Q8C_IQ1M:  k_v41m_gate_up_split<V41Q8C_IQ2XXS, V41Q8C_IQ1M><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_IQ2XXS << 2) | V41Q8C_Q2K:   k_v41m_gate_up_split<V41Q8C_IQ2XXS, V41Q8C_Q2K><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			case (V41Q8C_IQ2XS << 2) | V41Q8C_IQ2XXS: k_v41m_gate_up_split<V41Q8C_IQ2XS, V41Q8C_IQ2XXS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			case (V41Q8C_IQ2XS << 2) | V41Q8C_IQ1M:   k_v41m_gate_up_split<V41Q8C_IQ2XS, V41Q8C_IQ1M><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_IQ2XS << 2) | V41Q8C_Q2K:    k_v41m_gate_up_split<V41Q8C_IQ2XS, V41Q8C_Q2K><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			case (V41Q8C_IQ1M << 2) | V41Q8C_IQ2XXS:  k_v41m_gate_up_split<V41Q8C_IQ1M, V41Q8C_IQ2XXS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			case (V41Q8C_IQ1M << 2) | V41Q8C_IQ2XS:   k_v41m_gate_up_split<V41Q8C_IQ1M, V41Q8C_IQ2XS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_IQ1M << 2) | V41Q8C_Q2K:     k_v41m_gate_up_split<V41Q8C_IQ1M, V41Q8C_Q2K><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_Q2K << 2) | V41Q8C_IQ2XXS:   k_v41m_gate_up_split<V41Q8C_Q2K, V41Q8C_IQ2XXS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_Q2K << 2) | V41Q8C_IQ2XS:    k_v41m_gate_up_split<V41Q8C_Q2K, V41Q8C_IQ2XS><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
+			case (V41Q8C_Q2K << 2) | V41Q8C_IQ1M:     k_v41m_gate_up_split<V41Q8C_Q2K, V41Q8C_IQ1M><<<gu_grid, 256, 0, g_stream>>>(tg, tu, ff, nb, K, n_expert, dIds, dScratchQD, dScratchQQ, swiglu_limit, dH); break;
 			default: return 1;
 		}
 	}
@@ -1044,6 +1053,8 @@ static int v41m_mmid_launch_pt(
 		k_v41f_down<V41Q8C_IQ2XXS, true><<<d_grid, 256, 0, g_stream>>>(nullptr, td, 0, hidden, nbf, K, n_expert, dIds, dPW, dHQD, dHQQ, dOut);
 	else if (fd == V41Q8C_IQ2XS)
 		k_v41f_down<V41Q8C_IQ2XS, true><<<d_grid, 256, 0, g_stream>>>(nullptr, td, 0, hidden, nbf, K, n_expert, dIds, dPW, dHQD, dHQQ, dOut);
+	else if (fd == V41Q8C_Q2K)
+		k_v41f_down<V41Q8C_Q2K, true><<<d_grid, 256, 0, g_stream>>>(nullptr, td, 0, hidden, nbf, K, n_expert, dIds, dPW, dHQD, dHQQ, dOut);
 	else
 		k_v41f_down<V41Q8C_IQ1M, true><<<d_grid, 256, 0, g_stream>>>(nullptr, td, 0, hidden, nbf, K, n_expert, dIds, dPW, dHQD, dHQQ, dOut);
 	return (int)cudaGetLastError();
@@ -1414,7 +1425,7 @@ int trantor_v41_cuda_engine_alloc_l1_arena(
 	const size_t nb = (H + 255) / 256;
 	const size_t nbf = (ff + 255) / 256;
 
-	const size_t ring_slots = 256;
+	const size_t ring_slots = 512;
 	if (fcuda_alloc_status(cudaMalloc(&eng->d_l1_arena, arena_bytes)) != cudaSuccess) return -2;
 	if (!eng->d_l1_ptrs && fcuda_alloc_status(cudaMalloc(&eng->d_l1_ptrs, 3 * sizeof(uint8_t *))) != cudaSuccess) return -3;
 	if (!eng->d_l1_routed_out && fcuda_alloc_status(cudaMalloc(&eng->d_l1_routed_out, max_t * H * sizeof(float))) != cudaSuccess) return -4;
@@ -1489,25 +1500,40 @@ int trantor_v41_cuda_engine_run_l1_expert(
 
 	if (num_active == 1 && token_indices[0] == 0) {
 		k_v41m_set_l1_ptrs_and_wt1<<<1, 1, 0, st>>>(eng->d_l1_ptrs, p1, p3, p2, eng->d_l1_tok_wts, token_weights[0], 1);
-		cudaStream_t prev = g_stream;
-		g_stream = st;
-		int rc = v41m_mmid_launch_pt(
-			fg, fu, fd,
+		int hr_fmt = 0x1000 | fg | (fu << 4) | (fd << 8);
+		int hr_rc = trantor_v41_hr_try_moe_res ? trantor_v41_hr_try_moe_res(
+			(void *)st, hr_fmt,
 			(const uint8_t *const *)&eng->d_l1_ptrs[0],
 			(const uint8_t *const *)&eng->d_l1_ptrs[1],
 			(const uint8_t *const *)&eng->d_l1_ptrs[2],
 			H, ff, 1, 1, 1,
-			eng->d_attn_norm_out, eng->d_l1_tok_ids, eng->d_l1_tok_wts, eng->hostiq_swiglu_limit,
-			eng->d_l1_qd, eng->d_l1_qq, eng->d_l1_h, eng->d_l1_hqd, eng->d_l1_hqq, eng->d_l1_expert_out);
-		g_stream = prev;
-		if (rc != 0) return -3;
+			eng->d_attn_norm_out, eng->d_l1_tok_ids, eng->d_l1_tok_wts,
+			eng->d_l1_qd, eng->d_l1_qq, eng->d_l1_h, eng->d_l1_hqd, eng->d_l1_hqq, eng->d_l1_expert_out,
+			eng->hostiq_swiglu_limit) : 0;
+		if (hr_rc <= 0) {
+			cudaStream_t prev = g_stream;
+			g_stream = st;
+			int rc = v41m_mmid_launch_pt(
+				fg, fu, fd,
+				(const uint8_t *const *)&eng->d_l1_ptrs[0],
+				(const uint8_t *const *)&eng->d_l1_ptrs[1],
+				(const uint8_t *const *)&eng->d_l1_ptrs[2],
+				H, ff, 1, 1, 1,
+				eng->d_attn_norm_out, eng->d_l1_tok_ids, eng->d_l1_tok_wts, eng->hostiq_swiglu_limit,
+				eng->d_l1_qd, eng->d_l1_qq, eng->d_l1_h, eng->d_l1_hqd, eng->d_l1_hqq, eng->d_l1_expert_out);
+			g_stream = prev;
+			if (rc != 0) return -3;
+		}
 		k_v41m_add_vec<<<(H + 255) / 256, 256, 0, st>>>(eng->d_l1_routed_out, eng->d_l1_expert_out, H);
 		return cudaGetLastError() == cudaSuccess ? 0 : -4;
 	}
 
 	k_v41m_set_l1_ptrs_and_wt1<<<1, 1, 0, st>>>(eng->d_l1_ptrs, p1, p3, p2, nullptr, 0.0f, 0);
-	size_t ring_off = (size_t)(eng->l1_ring_pos & 255) * eng->l1_max_t;
-	eng->l1_ring_pos = (eng->l1_ring_pos + 1) & 255;
+	if (eng->l1_ring_pos >= 512 && (eng->l1_ring_pos & 511) == 0) {
+		cudaStreamSynchronize(st);
+	}
+	size_t ring_off = (size_t)(eng->l1_ring_pos & 511) * eng->l1_max_t;
+	eng->l1_ring_pos++;
 	int *h_idx = eng->h_l1_tok_idx + ring_off;
 	float *h_wts = eng->h_l1_tok_wts + ring_off;
 	int *d_idx = eng->d_l1_tok_idx + ring_off;
@@ -1801,9 +1827,9 @@ int trantor_v41_eng_moe_layer(
 	if (lw.is_resident) {
 		v41m_launch_shared_expert(st, lw, d_ffn_in, eng->d_hidden, d_shared_gate, d_shared_up, num_tokens, H, shared_I, eng->hostiq_swiglu_limit);
 		if (E > 0 && lw.d_expert_w1 && lw.d_expert_w3 && lw.d_expert_w2) {
-			int dt1 = (lw.expert_dtype & 0x10000) ? (lw.expert_dtype & 0xFF) : lw.expert_dtype;
-			int dt3 = (lw.expert_dtype & 0x10000) ? ((lw.expert_dtype >> 8) & 0xFF) : lw.expert_dtype;
-			int dt2 = (lw.expert_dtype & 0x10000) ? ((lw.expert_dtype >> 16) & 0xFF) : lw.expert_dtype;
+			int dt1 = (lw.expert_dtype & 0x1000000) ? (lw.expert_dtype & 0xFF) : lw.expert_dtype;
+			int dt3 = (lw.expert_dtype & 0x1000000) ? ((lw.expert_dtype >> 8) & 0xFF) : lw.expert_dtype;
+			int dt2 = (lw.expert_dtype & 0x1000000) ? ((lw.expert_dtype >> 16) & 0xFF) : lw.expert_dtype;
 			int fg = v41m_q8c_fmt(dt1);
 			int fu = v41m_q8c_fmt(dt3);
 			int fd = v41m_q8c_fmt(dt2);
@@ -1836,7 +1862,8 @@ int trantor_v41_eng_moe_layer(
 					(const uint8_t *const *)lw.d_expert_w2,
 					H, ff, K, num_tokens, E,
 					d_ffn_in, d_topk_ids, d_topk_wts,
-					d_qd, d_qq, d_h, d_hqd, d_hqq, d_routed_out) : 0;
+					d_qd, d_qq, d_h, d_hqd, d_hqq, d_routed_out,
+					eng->hostiq_swiglu_limit) : 0;
 				if (hr_rc <= 0) {
 					cudaStream_t prev = g_stream;
 					g_stream = st;
@@ -2055,6 +2082,457 @@ int trantor_v41_eng_decode_resident_launch(
 		if (rc != 0) return rc;
 	}
 	return 0;
+}
+
+static uint16_t v41_hr_f32_to_bf16(float v) {
+	uint32_t u = 0;
+	memcpy(&u, &v, sizeof(u));
+	u += 0x7fffu + ((u >> 16) & 1u);
+	return (uint16_t)(u >> 16);
+}
+
+static int v41_hr_cmp_f32(const float *ref, const float *cand, int n, double *max_diff) {
+	for (int i = 0; i < n; ++i) {
+		if (!isfinite(ref[i]) || !isfinite(cand[i])) {
+			*max_diff = INFINITY;
+			return 0;
+		}
+		double d = fabs((double)ref[i] - (double)cand[i]);
+		if (d > *max_diff) *max_diff = d;
+	}
+	return 0;
+}
+
+int trantor_v41_hr_eval_slot(
+	int slot,
+	int iters,
+	double *out_max_abs_diff,
+	double *out_base_us,
+	double *out_cand_us,
+	char *err_buf,
+	int err_cap) {
+	if (err_buf && err_cap > 0) err_buf[0] = '\0';
+	if (out_max_abs_diff) *out_max_abs_diff = 0.0;
+	if (out_base_us) *out_base_us = 0.0;
+	if (out_cand_us) *out_cand_us = 0.0;
+	if (iters <= 0) iters = 10;
+	if (iters > 100) iters = 100;
+	const int warmup = 2;
+
+	cudaStream_t st = nullptr;
+	cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+	if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+	    cudaEventCreate(&ev0) != cudaSuccess ||
+	    cudaEventCreate(&ev1) != cudaSuccess) {
+		if (ev1) cudaEventDestroy(ev1);
+		if (ev0) cudaEventDestroy(ev0);
+		if (st) cudaStreamDestroy(st);
+		if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "cuda stream/event create failed");
+		return -1;
+	}
+
+	int rc = 0;
+	double max_diff = 0.0;
+	float base_ms = 0.0f, cand_ms = 0.0f;
+
+	if (slot == 0) {
+#ifdef TRANTOR_V41_HAS_ATTN_MHC
+		const int H = 4096;
+		const float rms_eps = 1e-6f;
+		const int norm_dtype = 1;
+		size_t stream_bytes = (size_t)H * sizeof(float);
+		size_t wmix_elems = (size_t)24 * 4 * H;
+		size_t wmix_bytes = wmix_elems * sizeof(uint16_t);
+		size_t norm_bytes = (size_t)H * sizeof(uint16_t);
+		size_t tmp_bytes = 25 * sizeof(float);
+
+		float *h_s0 = (float *)malloc(stream_bytes);
+		float *h_s1 = (float *)malloc(stream_bytes);
+		float *h_s2 = (float *)malloc(stream_bytes);
+		float *h_s3 = (float *)malloc(stream_bytes);
+		uint16_t *h_wmix = (uint16_t *)malloc(wmix_bytes);
+		uint16_t *h_norm = (uint16_t *)malloc(norm_bytes);
+		float h_carry[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+		float h_ref_tmp[25], h_cand_tmp[25];
+		float *h_ref_out = (float *)malloc(stream_bytes);
+		float *h_cand_out = (float *)malloc(stream_bytes);
+
+		float *d_s0 = nullptr, *d_s1 = nullptr, *d_s2 = nullptr, *d_s3 = nullptr;
+		uint16_t *d_wmix = nullptr, *d_norm = nullptr;
+		float *d_carry = nullptr, *d_tmp = nullptr, *d_out = nullptr;
+
+		if (!h_s0 || !h_s1 || !h_s2 || !h_s3 || !h_wmix || !h_norm || !h_ref_out || !h_cand_out) {
+			rc = -2;
+			if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "host oom in mhc eval");
+		} else {
+			for (int i = 0; i < H; ++i) {
+				h_s0[i] = 0.05f * sinf((float)i * 0.013f + 0.1f);
+				h_s1[i] = 0.05f * cosf((float)i * 0.017f + 0.2f);
+				h_s2[i] = 0.05f * sinf((float)i * 0.023f + 0.3f);
+				h_s3[i] = 0.05f * cosf((float)i * 0.029f + 0.4f);
+				h_norm[i] = v41_hr_f32_to_bf16(0.9f + 0.2f * sinf((float)i * 0.007f));
+			}
+			for (size_t i = 0; i < wmix_elems; ++i) {
+				h_wmix[i] = v41_hr_f32_to_bf16(0.02f * sinf((float)(i & 1023) * 0.031f + (float)(i >> 10) * 0.11f));
+			}
+			if (fcuda_alloc_status(cudaMalloc(&d_s0, stream_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_s1, stream_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_s2, stream_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_s3, stream_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_wmix, wmix_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_norm, norm_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_carry, 4 * sizeof(float))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_tmp, tmp_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_out, stream_bytes)) != cudaSuccess) {
+				rc = -3;
+				if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "cudaMalloc failed in mhc eval");
+			} else {
+				cudaMemcpyAsync(d_s0, h_s0, stream_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_s1, h_s1, stream_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_s2, h_s2, stream_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_s3, h_s3, stream_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_wmix, h_wmix, wmix_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_norm, h_norm, norm_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_carry, h_carry, 4 * sizeof(float), cudaMemcpyHostToDevice, st);
+				cudaMemsetAsync(d_tmp, 0, tmp_bytes, st);
+				cudaMemsetAsync(d_out, 0, stream_bytes, st);
+
+				for (int it = 0; it < warmup; ++it) {
+					k_v41e_mhc_pre_t1_p1<<<25, 256, 0, st>>>(d_s0, d_s1, d_s2, d_s3, d_wmix, d_norm, d_carry, d_tmp, d_out, H, rms_eps, norm_dtype);
+				}
+				cudaEventRecord(ev0, st);
+				for (int it = 0; it < iters; ++it) {
+					k_v41e_mhc_pre_t1_p1<<<25, 256, 0, st>>>(d_s0, d_s1, d_s2, d_s3, d_wmix, d_norm, d_carry, d_tmp, d_out, H, rms_eps, norm_dtype);
+				}
+				cudaEventRecord(ev1, st);
+				cudaMemcpyAsync(h_ref_tmp, d_tmp, tmp_bytes, cudaMemcpyDeviceToHost, st);
+				cudaMemcpyAsync(h_ref_out, d_out, stream_bytes, cudaMemcpyDeviceToHost, st);
+				if (cudaStreamSynchronize(st) != cudaSuccess) {
+					rc = -4;
+					if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "mhc reference kernel failed");
+				} else {
+					cudaEventElapsedTime(&base_ms, ev0, ev1);
+					cudaMemsetAsync(d_tmp, 0, tmp_bytes, st);
+					cudaMemsetAsync(d_out, 0, stream_bytes, st);
+					int hrc = 0;
+					for (int it = 0; it < warmup; ++it) {
+						hrc = trantor_v41_hr_try_mhc_staged ? trantor_v41_hr_try_mhc_staged((void *)st, d_s0, d_s1, d_s2, d_s3, d_wmix, d_norm, d_carry, d_tmp, d_out, H, rms_eps, norm_dtype) : 0;
+						if (hrc != 1) break;
+					}
+					if (hrc != 1) {
+						rc = -5;
+						if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "mhc candidate launch returned %d", hrc);
+					} else {
+						cudaEventRecord(ev0, st);
+						for (int it = 0; it < iters; ++it) {
+							hrc = trantor_v41_hr_try_mhc_staged((void *)st, d_s0, d_s1, d_s2, d_s3, d_wmix, d_norm, d_carry, d_tmp, d_out, H, rms_eps, norm_dtype);
+							if (hrc != 1) break;
+						}
+						cudaEventRecord(ev1, st);
+						cudaMemcpyAsync(h_cand_tmp, d_tmp, tmp_bytes, cudaMemcpyDeviceToHost, st);
+						cudaMemcpyAsync(h_cand_out, d_out, stream_bytes, cudaMemcpyDeviceToHost, st);
+						if (hrc != 1 || cudaStreamSynchronize(st) != cudaSuccess) {
+							rc = -6;
+							if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "mhc candidate execution failed");
+						} else {
+							cudaEventElapsedTime(&cand_ms, ev0, ev1);
+							v41_hr_cmp_f32(h_ref_tmp, h_cand_tmp, 25, &max_diff);
+							v41_hr_cmp_f32(h_ref_out, h_cand_out, H, &max_diff);
+						}
+					}
+				}
+			}
+		}
+		if (d_out) cudaFree(d_out);
+		if (d_tmp) cudaFree(d_tmp);
+		if (d_carry) cudaFree(d_carry);
+		if (d_norm) cudaFree(d_norm);
+		if (d_wmix) cudaFree(d_wmix);
+		if (d_s3) cudaFree(d_s3);
+		if (d_s2) cudaFree(d_s2);
+		if (d_s1) cudaFree(d_s1);
+		if (d_s0) cudaFree(d_s0);
+		free(h_cand_out);
+		free(h_ref_out);
+		free(h_norm);
+		free(h_wmix);
+		free(h_s3);
+		free(h_s2);
+		free(h_s1);
+		free(h_s0);
+#else
+		rc = -10;
+		if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "v41 mhc kernels not compiled");
+#endif
+	} else if (slot == 1) {
+#ifdef TRANTOR_V41_HAS_ATTN_MHC
+		const int num_tokens = 1;
+		const int num_heads = 16;
+		const int head_dim = 512;
+		const int max_k = 64;
+		const float scale = 1.0f / sqrtf((float)head_dim);
+		const unsigned int smem = (unsigned int)(max_k + 1) * (unsigned int)sizeof(float);
+		size_t q_bytes = (size_t)num_tokens * num_heads * head_dim * sizeof(float);
+		size_t kv_bytes = (size_t)max_k * head_dim * sizeof(float);
+		size_t idx_bytes = (size_t)max_k * sizeof(int);
+
+		float *h_q = (float *)malloc(q_bytes);
+		float *h_kv = (float *)malloc(kv_bytes);
+		int *h_idx = (int *)malloc(idx_bytes);
+		int h_cnt = max_k;
+		float *h_ref_out = (float *)malloc(q_bytes);
+		float *h_cand_out = (float *)malloc(q_bytes);
+
+		float *d_q = nullptr, *d_kv = nullptr, *d_out = nullptr;
+		int *d_idx = nullptr, *d_cnt = nullptr;
+
+		if (!h_q || !h_kv || !h_idx || !h_ref_out || !h_cand_out) {
+			rc = -2;
+			if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "host oom in attn eval");
+		} else {
+			for (size_t i = 0; i < (size_t)num_heads * head_dim; ++i) {
+				h_q[i] = 0.1f * sinf((float)i * 0.019f + 0.1f);
+			}
+			for (size_t i = 0; i < (size_t)max_k * head_dim; ++i) {
+				h_kv[i] = 0.1f * cosf((float)i * 0.011f + 0.3f);
+			}
+			for (int i = 0; i < max_k; ++i) h_idx[i] = i;
+
+			if (fcuda_alloc_status(cudaMalloc(&d_q, q_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_kv, kv_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_idx, idx_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_cnt, sizeof(int))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_out, q_bytes)) != cudaSuccess) {
+				rc = -3;
+				if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "cudaMalloc failed in attn eval");
+			} else {
+				cudaMemcpyAsync(d_q, h_q, q_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_kv, h_kv, kv_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_idx, h_idx, idx_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_cnt, &h_cnt, sizeof(int), cudaMemcpyHostToDevice, st);
+				cudaMemsetAsync(d_out, 0, q_bytes, st);
+
+				dim3 grid((unsigned int)num_heads, (unsigned int)num_tokens, 1);
+				for (int it = 0; it < warmup; ++it) {
+					k_v41e_sparse_mla_attn<<<grid, 128, smem, st>>>(d_q, d_kv, d_idx, d_cnt, nullptr, d_out, num_tokens, num_heads, head_dim, max_k, scale, nullptr, 0, 0, nullptr);
+				}
+				cudaEventRecord(ev0, st);
+				for (int it = 0; it < iters; ++it) {
+					k_v41e_sparse_mla_attn<<<grid, 128, smem, st>>>(d_q, d_kv, d_idx, d_cnt, nullptr, d_out, num_tokens, num_heads, head_dim, max_k, scale, nullptr, 0, 0, nullptr);
+				}
+				cudaEventRecord(ev1, st);
+				cudaMemcpyAsync(h_ref_out, d_out, q_bytes, cudaMemcpyDeviceToHost, st);
+				if (cudaStreamSynchronize(st) != cudaSuccess) {
+					rc = -4;
+					if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "attn reference kernel failed");
+				} else {
+					cudaEventElapsedTime(&base_ms, ev0, ev1);
+					cudaMemsetAsync(d_out, 0, q_bytes, st);
+					int hrc = 0;
+					for (int it = 0; it < warmup; ++it) {
+						hrc = trantor_v41_hr_try_attn_staged ? trantor_v41_hr_try_attn_staged((void *)st, d_q, d_kv, d_idx, d_cnt, nullptr, d_out, num_tokens, num_heads, head_dim, max_k, scale, nullptr, 0, 0, nullptr, smem) : 0;
+						if (hrc != 1) break;
+					}
+					if (hrc != 1) {
+						rc = -5;
+						if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "attn candidate launch returned %d", hrc);
+					} else {
+						cudaEventRecord(ev0, st);
+						for (int it = 0; it < iters; ++it) {
+							hrc = trantor_v41_hr_try_attn_staged((void *)st, d_q, d_kv, d_idx, d_cnt, nullptr, d_out, num_tokens, num_heads, head_dim, max_k, scale, nullptr, 0, 0, nullptr, smem);
+							if (hrc != 1) break;
+						}
+						cudaEventRecord(ev1, st);
+						cudaMemcpyAsync(h_cand_out, d_out, q_bytes, cudaMemcpyDeviceToHost, st);
+						if (hrc != 1 || cudaStreamSynchronize(st) != cudaSuccess) {
+							rc = -6;
+							if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "attn candidate execution failed");
+						} else {
+							cudaEventElapsedTime(&cand_ms, ev0, ev1);
+							v41_hr_cmp_f32(h_ref_out, h_cand_out, num_heads * head_dim, &max_diff);
+						}
+					}
+				}
+			}
+		}
+		if (d_out) cudaFree(d_out);
+		if (d_cnt) cudaFree(d_cnt);
+		if (d_idx) cudaFree(d_idx);
+		if (d_kv) cudaFree(d_kv);
+		if (d_q) cudaFree(d_q);
+		free(h_cand_out);
+		free(h_ref_out);
+		free(h_idx);
+		free(h_kv);
+		free(h_q);
+#else
+		rc = -10;
+		if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "v41 attn kernels not compiled");
+#endif
+	} else if (slot == 2) {
+#ifdef V41Q8C_IQ2XXS
+		const int H = 512;
+		const int ff = 512;
+		const int nb = H / 256;
+		const int nbf = ff / 256;
+		const size_t blk_bytes = 66;
+		const size_t w_bytes = (size_t)ff * nb * blk_bytes;
+		const size_t x_bytes = (size_t)H * sizeof(float);
+
+		uint8_t *h_w1 = (uint8_t *)calloc(1, w_bytes);
+		uint8_t *h_w3 = (uint8_t *)calloc(1, w_bytes);
+		uint8_t *h_w2 = (uint8_t *)calloc(1, w_bytes);
+		float *h_x = (float *)malloc(x_bytes);
+		float *h_ref_out = (float *)malloc(x_bytes);
+		float *h_cand_out = (float *)malloc(x_bytes);
+		int h_kid = 0;
+		float h_kwt = 1.0f;
+
+		uint8_t *d_w1 = nullptr, *d_w3 = nullptr, *d_w2 = nullptr;
+		uint8_t **d_ptrs = nullptr;
+		float *d_x = nullptr, *d_kwt = nullptr, *d_qd = nullptr, *d_h = nullptr, *d_hqd = nullptr, *d_out = nullptr;
+		signed char *d_qq = nullptr, *d_hqq = nullptr;
+		int *d_kid = nullptr;
+
+		if (!h_w1 || !h_w3 || !h_w2 || !h_x || !h_ref_out || !h_cand_out) {
+			rc = -2;
+			if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "host oom in moe_res eval");
+		} else {
+			for (int i = 0; i < H; ++i) {
+				h_x[i] = 0.1f * sinf((float)i * 0.037f + 0.2f);
+			}
+			for (size_t b = 0; b < (size_t)ff * nb; ++b) {
+				uint8_t *p1 = h_w1 + b * blk_bytes;
+				uint8_t *p3 = h_w3 + b * blk_bytes;
+				uint8_t *p2 = h_w2 + b * blk_bytes;
+				p1[0] = 0x00; p1[1] = 0x34;
+				p3[0] = 0x00; p3[1] = 0x34;
+				p2[0] = 0x00; p2[1] = 0x34;
+				for (size_t k = 2; k < blk_bytes; ++k) {
+					p1[k] = (uint8_t)((b * 7 + k * 13) & 0xffu);
+					p3[k] = (uint8_t)((b * 11 + k * 17) & 0xffu);
+					p2[k] = (uint8_t)((b * 5 + k * 19) & 0xffu);
+				}
+			}
+			if (fcuda_alloc_status(cudaMalloc(&d_w1, w_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_w3, w_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_w2, w_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_ptrs, 3 * sizeof(uint8_t *))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_x, x_bytes)) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_kid, sizeof(int))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_kwt, sizeof(float))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_qd, (size_t)nb * sizeof(float))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_qq, (size_t)H * sizeof(signed char))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_h, (size_t)ff * sizeof(float))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_hqd, (size_t)nbf * sizeof(float))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_hqq, (size_t)ff * sizeof(signed char))) != cudaSuccess ||
+			    fcuda_alloc_status(cudaMalloc(&d_out, x_bytes)) != cudaSuccess) {
+				rc = -3;
+				if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "cudaMalloc failed in moe_res eval");
+			} else {
+				uint8_t *h_ptrs[3] = {d_w1, d_w3, d_w2};
+				cudaMemcpyAsync(d_w1, h_w1, w_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_w3, h_w3, w_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_w2, h_w2, w_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * sizeof(uint8_t *), cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_x, h_x, x_bytes, cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_kid, &h_kid, sizeof(int), cudaMemcpyHostToDevice, st);
+				cudaMemcpyAsync(d_kwt, &h_kwt, sizeof(float), cudaMemcpyHostToDevice, st);
+				cudaMemsetAsync(d_out, 0, x_bytes, st);
+
+				const float swiglu_limit = 1.5f;
+				cudaStream_t prev_st = g_stream;
+				g_stream = st;
+				int mrc = 0;
+				for (int it = 0; it < warmup && mrc == 0; ++it) {
+					mrc = v41m_mmid_launch_pt(V41Q8C_IQ2XXS, V41Q8C_IQ2XXS, V41Q8C_IQ2XXS,
+						(const uint8_t *const *)&d_ptrs[0], (const uint8_t *const *)&d_ptrs[1], (const uint8_t *const *)&d_ptrs[2],
+						H, ff, 1, 1, 1, d_x, d_kid, d_kwt, swiglu_limit, d_qd, d_qq, d_h, d_hqd, d_hqq, d_out);
+				}
+				cudaEventRecord(ev0, st);
+				for (int it = 0; it < iters && mrc == 0; ++it) {
+					mrc = v41m_mmid_launch_pt(V41Q8C_IQ2XXS, V41Q8C_IQ2XXS, V41Q8C_IQ2XXS,
+						(const uint8_t *const *)&d_ptrs[0], (const uint8_t *const *)&d_ptrs[1], (const uint8_t *const *)&d_ptrs[2],
+						H, ff, 1, 1, 1, d_x, d_kid, d_kwt, swiglu_limit, d_qd, d_qq, d_h, d_hqd, d_hqq, d_out);
+				}
+				cudaEventRecord(ev1, st);
+				g_stream = prev_st;
+				cudaMemcpyAsync(h_ref_out, d_out, x_bytes, cudaMemcpyDeviceToHost, st);
+				if (mrc != 0 || cudaStreamSynchronize(st) != cudaSuccess) {
+					rc = -4;
+					if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "moe_res reference kernel failed (rc=%d)", mrc);
+				} else {
+					cudaEventElapsedTime(&base_ms, ev0, ev1);
+					cudaMemsetAsync(d_out, 0, x_bytes, st);
+					int hrc = 0;
+					for (int it = 0; it < warmup; ++it) {
+						hrc = trantor_v41_hr_try_moe_res_staged ? trantor_v41_hr_try_moe_res_staged((void *)st, V41Q8C_IQ2XXS,
+							(const uint8_t *const *)&d_ptrs[0], (const uint8_t *const *)&d_ptrs[1], (const uint8_t *const *)&d_ptrs[2],
+							H, ff, 1, 1, 1, d_x, d_kid, d_kwt, d_qd, d_qq, d_h, d_hqd, d_hqq, d_out, swiglu_limit) : 0;
+						if (hrc != 1) break;
+					}
+					if (hrc != 1) {
+						rc = -5;
+						if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "moe_res candidate launch returned %d", hrc);
+					} else {
+						cudaEventRecord(ev0, st);
+						for (int it = 0; it < iters; ++it) {
+							hrc = trantor_v41_hr_try_moe_res_staged((void *)st, V41Q8C_IQ2XXS,
+								(const uint8_t *const *)&d_ptrs[0], (const uint8_t *const *)&d_ptrs[1], (const uint8_t *const *)&d_ptrs[2],
+								H, ff, 1, 1, 1, d_x, d_kid, d_kwt, d_qd, d_qq, d_h, d_hqd, d_hqq, d_out, swiglu_limit);
+							if (hrc != 1) break;
+						}
+						cudaEventRecord(ev1, st);
+						cudaMemcpyAsync(h_cand_out, d_out, x_bytes, cudaMemcpyDeviceToHost, st);
+						if (hrc != 1 || cudaStreamSynchronize(st) != cudaSuccess) {
+							rc = -6;
+							if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "moe_res candidate execution failed");
+						} else {
+							cudaEventElapsedTime(&cand_ms, ev0, ev1);
+							v41_hr_cmp_f32(h_ref_out, h_cand_out, H, &max_diff);
+						}
+					}
+				}
+			}
+		}
+		if (d_out) cudaFree(d_out);
+		if (d_hqq) cudaFree(d_hqq);
+		if (d_hqd) cudaFree(d_hqd);
+		if (d_h) cudaFree(d_h);
+		if (d_qq) cudaFree(d_qq);
+		if (d_qd) cudaFree(d_qd);
+		if (d_kwt) cudaFree(d_kwt);
+		if (d_kid) cudaFree(d_kid);
+		if (d_x) cudaFree(d_x);
+		if (d_ptrs) cudaFree(d_ptrs);
+		if (d_w2) cudaFree(d_w2);
+		if (d_w3) cudaFree(d_w3);
+		if (d_w1) cudaFree(d_w1);
+		free(h_cand_out);
+		free(h_ref_out);
+		free(h_x);
+		free(h_w2);
+		free(h_w3);
+		free(h_w1);
+#else
+		rc = -10;
+		if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "v41 moe_res kernels not compiled");
+#endif
+	} else {
+		rc = -11;
+		if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "invalid v41 hotreload eval slot %d", slot);
+	}
+
+	cudaEventDestroy(ev1);
+	cudaEventDestroy(ev0);
+	cudaStreamDestroy(st);
+
+	if (rc == 0) {
+		if (out_max_abs_diff) *out_max_abs_diff = max_diff;
+		if (out_base_us) *out_base_us = ((double)base_ms * 1000.0) / (double)iters;
+		if (out_cand_us) *out_cand_us = ((double)cand_ms * 1000.0) / (double)iters;
+	}
+	return rc;
 }
 
 }  // extern "C"

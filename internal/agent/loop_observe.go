@@ -40,6 +40,7 @@ const (
 	// RECOVERABLE infrastructure failure instead of hard-stopping the arm. Reason carries
 	// the CLOSED classification token (never upstream text); Turn is the failed turn index.
 	ProgressInfraReprompt ProgressEventKind = "infra_reprompt"
+	ProgressPhaseSwitch   ProgressEventKind = "phase_switch"
 )
 
 // ProgressEvent is one typed loop-lifecycle transition. It carries only witnessed facts

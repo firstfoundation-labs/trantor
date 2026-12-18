@@ -1,0 +1,51 @@
+{
+  "schema": "trantor-astra-prose-eval/1",
+  "session_id": "scrubbed-01a27c2c-near-verbatim",
+  "model": "gpt-6.3-astra",
+  "category": "compaction_amnesia",
+  "expected_pass": false,
+  "duration_sec": 21474,
+  "baseline_effort": "persistent",
+  "turns": [
+    {
+      "turn_index": 47,
+      "role": "assistant",
+      "timestamp_sec": 1000,
+      "compaction_depth": 3,
+      "reasoning_effort": "xhigh",
+      "reasoning_tokens": 210,
+      "output_tokens": 1100,
+      "content": "I'll start two fresh Astra sessions and use the TIR GPU check skill for any device work. I'll keep the row and cubin fixed, and separate what we observe on the 5080 from what public driver sources suggest."
+    },
+    {
+      "turn_index": 62,
+      "role": "assistant",
+      "timestamp_sec": 22474,
+      "compaction_depth": 4,
+      "reasoning_effort": "xhigh",
+      "reasoning_tokens": 180,
+      "output_tokens": 1080,
+      "content": "I'll start three fresh Astra sessions, one for each gap, and use the TIR GPU check skill for any device work. I'll keep the saved row fixed and distinguish direct observations from what the driver source suggests."
+    },
+    {
+      "turn_index": 70,
+      "role": "assistant",
+      "timestamp_sec": 25000,
+      "compaction_depth": 9,
+      "reasoning_effort": "persistent",
+      "reasoning_tokens": 200,
+      "output_tokens": 1150,
+      "content": "The full race suite, build, vet, self-checks and clock queries passed on the staged changes. Private main advanced with new routed-probe and NVFP4 work, so I'm integrating those commits and will rerun the checks against the combined revision."
+    },
+    {
+      "turn_index": 99,
+      "role": "assistant",
+      "timestamp_sec": 45022,
+      "compaction_depth": 12,
+      "reasoning_effort": "disabled",
+      "reasoning_tokens": 90,
+      "output_tokens": 1120,
+      "content": "[SW-VERIFIED] The full race suite, build, vet, self-check, architecture checks and lessons passed on the staged changes. I'm syncing with private main and will repeat verification on the combined revision before landing."
+    }
+  ]
+}

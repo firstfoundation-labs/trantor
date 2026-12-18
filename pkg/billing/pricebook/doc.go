@@ -4,7 +4,7 @@
 // an unknown rate distinct from a zero rate, and a deterministic version
 // stamp a usage record can point at.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/billing/pricebook)
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/billing/pricebook)
 // on purpose, beside the neutral usage record in pkg/billing. Placement
 // follows Plan C ("off-the-shelf public spine"), billing-modularization
 // lane, Phase 1 item 5 (companion private repository,

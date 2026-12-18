@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"firstfoundation.si/trantor/internal/compute/cubinelf"
 )
 
 type CUDAHotReloadRequest struct {
@@ -114,6 +116,145 @@ const (
 	cudaHRSlotQwen4MoEPrefill      = 22
 	cudaHRSlotCount                = 23
 )
+
+const (
+	cudaHRArgPackSlotQwen4MoEDecodeGateUp      = 0
+	cudaHRArgPackSlotQwen4MoEDecodeDown        = 1
+	cudaHRArgPackSlotQwen4MoEAllVRAMGateUp     = 2
+	cudaHRArgPackSlotQwen4MoEAllVRAMDown       = 3
+	cudaHRArgPackSlotQwen4MHCInjectRMSNorm     = 4
+	cudaHRArgPackSlotQwen4MHCSiLUUpCollapseQ8  = 5
+	cudaHRArgPackSlotQwen4MoESharedGateUp      = 6
+	cudaHRArgPackSlotQwen4Q6KLMHead            = 7
+	cudaHRArgPackSlotQwen4MoEPrefillPtrsGateUp = 8
+	cudaHRArgPackSlotQwen4MoEPrefillPtrsDown   = 9
+	cudaHRArgPackSlotQwen4PrefillQ8GEMM        = 10
+	cudaHRArgPackSlotQwen4MoEBatchDecodeGateUp = 11
+	cudaHRArgPackSlotQwen4MoEBatchDecodeDown   = 12
+	cudaHRArgPackSlotQwen4QSADecodeAttend      = 13
+	cudaHRArgPackSlotCount                     = 14
+)
+
+var (
+	cudaHRArgPackOpNames = [cudaHRArgPackSlotCount]string{
+		"qwen4_moe_decode_gate_up",
+		"qwen4_moe_decode_down",
+		"qwen4_moe_allvram_gate_up",
+		"qwen4_moe_allvram_down",
+		"qwen4_mhc_inject_rmsnorm",
+		"qwen4_mhc_silu_up_collapse_q8",
+		"qwen4_moe_shared_gate_up",
+		"qwen4_q6k_lm_head",
+		"qwen4_moe_prefill_ptrs_gate_up",
+		"qwen4_moe_prefill_ptrs_down",
+		"qwen4_prefill_q8_gemm",
+		"qwen4_moe_batch_decode_gate_up",
+		"qwen4_moe_batch_decode_down",
+		"qwen4_qsa_decode_attend",
+	}
+	cudaHRArgPackSlots [cudaHRArgPackSlotCount]cudaHRSlotState
+)
+
+func init() {
+	for i := range cudaHRArgPackSlots {
+		cudaHRArgPackSlots[i].history = []cudaHRSlotEntry{{generation: 0, symbol: "builtin"}}
+	}
+}
+
+func parseCUDAHotReloadArgPackSlot(op string) (int, string, bool) {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "qwen4_moe_decode_gate_up":
+		return cudaHRArgPackSlotQwen4MoEDecodeGateUp, "qwen4_moe_decode_gate_up", true
+	case "qwen4_moe_decode_down":
+		return cudaHRArgPackSlotQwen4MoEDecodeDown, "qwen4_moe_decode_down", true
+	case "qwen4_moe_allvram_gate_up", "qwen4_moe_allvram_decode_gate_up":
+		return cudaHRArgPackSlotQwen4MoEAllVRAMGateUp, "qwen4_moe_allvram_gate_up", true
+	case "qwen4_moe_allvram_down", "qwen4_moe_allvram_decode_down":
+		return cudaHRArgPackSlotQwen4MoEAllVRAMDown, "qwen4_moe_allvram_down", true
+	case "qwen4_mhc_inject_rmsnorm":
+		return cudaHRArgPackSlotQwen4MHCInjectRMSNorm, "qwen4_mhc_inject_rmsnorm", true
+	case "qwen4_mhc_silu_up_collapse_q8":
+		return cudaHRArgPackSlotQwen4MHCSiLUUpCollapseQ8, "qwen4_mhc_silu_up_collapse_q8", true
+	case "qwen4_moe_shared_gate_up":
+		return cudaHRArgPackSlotQwen4MoESharedGateUp, "qwen4_moe_shared_gate_up", true
+	case "qwen4_q6k_lm_head":
+		return cudaHRArgPackSlotQwen4Q6KLMHead, "qwen4_q6k_lm_head", true
+	case "qwen4_moe_prefill_ptrs_gate_up":
+		return cudaHRArgPackSlotQwen4MoEPrefillPtrsGateUp, "qwen4_moe_prefill_ptrs_gate_up", true
+	case "qwen4_moe_prefill_ptrs_down":
+		return cudaHRArgPackSlotQwen4MoEPrefillPtrsDown, "qwen4_moe_prefill_ptrs_down", true
+	case "qwen4_prefill_q8_gemm":
+		return cudaHRArgPackSlotQwen4PrefillQ8GEMM, "qwen4_prefill_q8_gemm", true
+	case "qwen4_moe_batch_decode_gate_up":
+		return cudaHRArgPackSlotQwen4MoEBatchDecodeGateUp, "qwen4_moe_batch_decode_gate_up", true
+	case "qwen4_moe_batch_decode_down":
+		return cudaHRArgPackSlotQwen4MoEBatchDecodeDown, "qwen4_moe_batch_decode_down", true
+	case "qwen4_qsa_decode_attend":
+		return cudaHRArgPackSlotQwen4QSADecodeAttend, "qwen4_qsa_decode_attend", true
+	default:
+		return -1, "", false
+	}
+}
+
+func HotReloadCUDAKernelBatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUDAHotReloadBatchReceipt, error) {
+	return HotReloadCUDABatch(ctx, req)
+}
+
+const cudaHRArgPackDefaultMaxRegCount uint32 = 128
+
+func parseCUDAHotReloadSMArch(arch string) uint32 {
+	s := strings.ToLower(strings.TrimSpace(arch))
+	s = strings.TrimPrefix(s, "sm_")
+	s = strings.TrimPrefix(s, "compute_")
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	var out uint32
+	for i := 0; i < end; i++ {
+		out = out*10 + uint32(s[i]-'0')
+	}
+	return out
+}
+
+func defaultArgPackStageBPolicy(targetArch string) cubinelf.SlotABIPolicy {
+	return cubinelf.SlotABIPolicy{
+		RequireZeroSpill: true,
+		MaxRegCount:      cudaHRArgPackDefaultMaxRegCount,
+		ExpectedSMArch:   parseCUDAHotReloadSMArch(targetArch),
+	}
+}
+
+func verifyArgPackSlotImage(image []byte, symbol string, targetArch string) error {
+	if len(image) == 0 {
+		return errors.New("empty kernel image")
+	}
+	policy := defaultArgPackStageBPolicy(targetArch)
+	report, err := cubinelf.VerifyImageSlotABIWithPolicy(image, symbol, policy)
+	if err != nil {
+		return fmt.Errorf("stage-B slot ABI gate rejected: %w", err)
+	}
+	if !report.Passed {
+		if len(report.Violations) > 0 {
+			return fmt.Errorf("stage-B slot ABI gate rejected: %s", strings.Join(report.Violations, "; "))
+		}
+		return errors.New("stage-B slot ABI gate rejected")
+	}
+	return nil
+}
+
+func argPackBlockDimOrDefault(r CUDAHotReloadRequest) int {
+	if r.BlockDim > 0 {
+		return r.BlockDim
+	}
+	if slot, _, ok := parseCUDAHotReloadArgPackSlot(r.Op); ok && slot == cudaHRArgPackSlotQwen4QSADecodeAttend {
+		return 256
+	}
+	return 128
+}
 
 var cudaHRSlotActiveMask atomic.Uint32
 

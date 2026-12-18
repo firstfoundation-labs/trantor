@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build cgo && (trantor_cuda_mock || cuda)
 
 // internal/compute/graphswapc/cuda_abi_probe.c
 #include "cuda_abi_probe.h"
@@ -24,13 +24,13 @@ CUresult trantor_cuda_verify_loaded_abi(
         CUresult rc = cuFuncGetParamInfo(fn, i, &off, &sz);
         if (rc != CUDA_SUCCESS) return rc;
         if (off != kExpectedOffsets[i] || sz != kExpectedSizes[i]) {
-            return CUDA_ERROR_INVALID_KERNEL_IMAGE;
+            return CUDA_ERROR_INVALID_IMAGE;
         }
     }
 
     size_t extra_off = 0, extra_sz = 0;
     if (cuFuncGetParamInfo(fn, 8, &extra_off, &extra_sz) == CUDA_SUCCESS) {
-        return CUDA_ERROR_INVALID_KERNEL_IMAGE;
+        return CUDA_ERROR_INVALID_IMAGE;
     }
 
     int cluster_must_be_set = 0;
@@ -50,7 +50,7 @@ CUresult trantor_cuda_verify_loaded_abi(
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     if ((int32_t)launch_threads > rep.max_threads_per_block) {
-        return CUDA_ERROR_INVALID_BLOCK_SIZE;
+        return CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
     }
     if (rep.static_smem_bytes + (int32_t)dyn_smem_bytes > max_optin_smem) {
         return CUDA_ERROR_SHARED_OBJECT_INIT_FAILED;

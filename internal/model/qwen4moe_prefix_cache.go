@@ -1017,6 +1017,9 @@ func RunQwen4WarmPrefillBenchmark(g *qwen4MoeGPUSession, prefix, fullPrompt []in
 }
 
 func Qwen4PrefixCacheEnabled() bool {
+	if p := LiveQwen4Policy(); p.PrefixCacheEnabled != nil {
+		return *p.PrefixCacheEnabled
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_PREFIX_CACHE"))) {
 	case "1", "true", "on", "yes":
 		return true

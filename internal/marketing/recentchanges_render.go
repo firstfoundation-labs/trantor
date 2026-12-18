@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const repoIssueURL = "https://github.com/anthony-chaudhary/trantor/issues/"
+const repoIssueURL = "https://github.com/firstfoundation-labs/trantor/issues/"
 const claimsURL = repoBlobURL + "CLAIMS.md"
 
 // releaseNotesURL points at the release-note authority. It is an ABSOLUTE url on purpose:

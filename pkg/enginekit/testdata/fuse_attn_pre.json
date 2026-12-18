@@ -2,6 +2,7 @@
   "schema": "trantor.engine.kernel_bundle/v1alpha1",
   "id": "fuse-attn-pre-v1",
   "version": "1.0.0",
+  "receipt_referrer": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "description": "Fuse RMSNorm and QKV projection into attn_pre_fused",
   "verify_ptx_abi": true,
   "max_logit_kl": 0.001,

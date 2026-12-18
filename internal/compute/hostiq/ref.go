@@ -114,6 +114,32 @@ func dequantBlockRef(f Format, raw []byte, out []float32) {
 				}
 			}
 		}
+	case Q2K:
+		scales := raw[:16]
+		q := raw[16:80]
+		d := f16ToF32(binary.LittleEndian.Uint16(raw[80:]))
+		dmin := f16ToF32(binary.LittleEndian.Uint16(raw[82:]))
+		qi := 0
+		is := 0
+		for n := 0; n < BlockWeights; n += 128 {
+			shift := uint(0)
+			for j := 0; j < 4; j++ {
+				sc := scales[is]
+				is++
+				dl, ml := d*float32(sc&0x0f), dmin*float32(sc>>4)
+				for l := 0; l < 16; l++ {
+					out[n+j*32+l] = dl*float32((q[qi+l]>>shift)&3) - ml
+				}
+				sc = scales[is]
+				is++
+				dl, ml = d*float32(sc&0x0f), dmin*float32(sc>>4)
+				for l := 0; l < 16; l++ {
+					out[n+j*32+16+l] = dl*float32((q[qi+16+l]>>shift)&3) - ml
+				}
+				shift += 2
+			}
+			qi += 32
+		}
 	}
 }
 
@@ -235,6 +261,34 @@ func RefQ8KRow(f Format, raw []byte, q []Q8KBlock) float32 {
 				}
 			}
 			acc += float32(float32(dw*a.D) * float32(float32(isum1)+float32(0.125*float32(isum2))))
+		case Q2K:
+			scales := blk[:16]
+			qs := blk[16:80]
+			dw := f16ToF32(binary.LittleEndian.Uint16(blk[80:]))
+			dm := f16ToF32(binary.LittleEndian.Uint16(blk[82:]))
+			var isumQ, isumM int32
+			for h := 0; h < 2; h++ {
+				for j := 0; j < 4; j++ {
+					sh := uint(2 * j)
+					for sub := 0; sub < 2; sub++ {
+						sc := scales[8*h+2*j+sub]
+						scq := int32(sc & 0x0f)
+						scm := int32(sc >> 4)
+						qp := qs[32*h+16*sub:]
+						qq := a.Qs[128*h+32*j+16*sub:]
+						var qsAcc, qaAcc int32
+						for l := 0; l < 16; l++ {
+							qv := int32((qp[l] >> sh) & 3)
+							av := int32(qq[l])
+							qsAcc += qv * av
+							qaAcc += av
+						}
+						isumQ += scq * qsAcc
+						isumM += scm * qaAcc
+					}
+				}
+			}
+			acc += float32((dw*a.D)*float32(isumQ) - (dm*a.D)*float32(isumM))
 		}
 	}
 	return acc

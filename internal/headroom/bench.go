@@ -210,10 +210,10 @@ func corpusColorizedTest() string {
 	pkgs := []string{"adjudicator", "gateway", "headroom", "gitgate", "engine", "vdso", "ctxmmu", "policy"}
 	var b strings.Builder
 	for _, p := range pkgs {
-		fmt.Fprintf(&b, e+"[32mok"+e+"[0m  \tgithub.com/anthony-chaudhary/trantor/internal/%s\t%s\n", p, "0.12s")
+		fmt.Fprintf(&b, e+"[32mok"+e+"[0m  \tgithub.com/firstfoundation-labs/trantor/internal/%s\t%s\n", p, "0.12s")
 	}
 	b.WriteString(e + "[31m--- FAIL: TestSomething (0.03s)" + e + "[0m\n")
-	b.WriteString(e + "[31mFAIL" + e + "[0m\tgithub.com/anthony-chaudhary/trantor/internal/flaky\t0.03s\n")
+	b.WriteString(e + "[31mFAIL" + e + "[0m\tgithub.com/firstfoundation-labs/trantor/internal/flaky\t0.03s\n")
 	return b.String()
 }
 

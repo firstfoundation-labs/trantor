@@ -14,18 +14,7 @@ func (p *InKernelPlanner) structuredSpeculationSupported() bool {
 	if p == nil || p.m == nil || p.backend != nil || p.metal || p.q4k || p.requireDeviceExecution || p.MetalMTPCoordinator() != nil || p.VulkanMTPEnabled() {
 		return false
 	}
-	cfg := p.m.Cfg
-	if cfg.IsQwen35Hybrid() || cfg.IsDeepSeekV41() || cfg.Qwen4Exp != nil || cfg.GLM5Next ||
-		cfg.KVLoraRank != 0 || cfg.QLoraRank != 0 || cfg.LinearConvKernelDim != 0 ||
-		len(cfg.CompressRatios) != 0 || len(cfg.LayerTypes) != 0 {
-		return false
-	}
-	switch cfg.ModelType {
-	case "", "llama", "qwen2", "qwen3":
-		return true
-	default:
-		return false
-	}
+	return p.m.Cfg.StateCapabilities().SupportsHostPrefixRollback
 }
 
 // acceptEmitted validates a target-selected token at the parent's current

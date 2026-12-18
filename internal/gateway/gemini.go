@@ -73,6 +73,10 @@ func (s *Server) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusNotFound, "unknown Gemini method "+method)
 		return
 	}
+	if physical, alias, matched := s.ResolveModelAlias(model); matched {
+		model = physical
+		w.Header().Set(HeaderModelAlias, alias+" -> "+physical)
+	}
 	releaseEPFanout, waitEPFanout, ok := s.prepareChatEPFanout(w, r, epRouteGeminiGenerateContent)
 	if !ok {
 		return

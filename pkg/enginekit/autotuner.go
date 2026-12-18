@@ -331,6 +331,7 @@ func cloneKernelBundle(b KernelBundle) KernelBundle {
 		c.LockedFloors = slices.Clone(b.Cyber.LockedFloors)
 		out.Cyber = &c
 	}
+	out.RequiredDriverCaps = cloneDriverCapabilities(b.RequiredDriverCaps)
 	return out
 }
 

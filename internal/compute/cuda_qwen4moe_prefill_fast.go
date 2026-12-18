@@ -43,6 +43,19 @@ type Qwen4MoePrefillBroadcastOps interface {
 	Qwen4MoeBroadcastStreamsBatch(embed, streams Tensor, P, hcCount, hidden int) error
 }
 
+type Qwen4MoeMappedLRUBatchOps interface {
+	Qwen4MoeMoEQ4KMappedLRUBatch(
+		layer int,
+		gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int,
+		dGateLogits, dX, dMoEOut Tensor,
+		P, numExperts, topK int, normTopK bool, inter, hidden int) error
+}
+
+type Qwen4MoeLayerPrefetchLRUOps interface {
+	Qwen4MoeLayerPrefillPrefetchBeginLRU(bufIdx, layer int, gMapped, uMapped, dMapped unsafe.Pointer) (bool, error)
+	Qwen4MoeLayerPrefillPrefetchPtrs(bufIdx int) (gPtrs, uPtrs, dPtrs unsafe.Pointer, err error)
+}
+
 func Qwen4HotReloadSlotOps() []string {
 	return []string{
 		cudaHROpNames[cudaHRSlotQwen4GDNPrefill],

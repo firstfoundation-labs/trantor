@@ -2057,7 +2057,7 @@ extern "C" int fcuda_argmax_rows_f32(const float *dLogits, int *hOut, int rows, 
       g_argmax_rows_cap = 0;
     }
     const size_t bytes = (size_t)rows * sizeof(int);
-    cudaError_t ae = cudaMalloc(&g_argmax_rows_idx, bytes);
+    cudaError_t ae = fcuda_alloc_status(cudaMalloc(&g_argmax_rows_idx, bytes));
     if (ae != cudaSuccess || !g_argmax_rows_idx) {
       g_argmax_rows_idx = nullptr;
       return -1;

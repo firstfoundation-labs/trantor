@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -873,4 +874,171 @@ func pathWithinScope(root, requested string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+const DefaultMaxPlanHandoffBytes = 8 * 1024
+
+type PlanNode struct {
+	ID             string            `json:"id"`
+	RoleID         string            `json:"role_id"`
+	Goal           string            `json:"goal"`
+	DependsOn      []string          `json:"depends_on,omitempty"`
+	AccessMode     AccessMode        `json:"access_mode,omitempty"`
+	Budget         WorkerBudget      `json:"budget,omitempty"`
+	AllowedPaths   []string          `json:"allowed_paths,omitempty"`
+	WitnessCommand string            `json:"witness_command,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+}
+
+func (n PlanNode) Validate() error {
+	if strings.TrimSpace(n.ID) == "" {
+		return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: errors.New("plan node id is required")}
+	}
+	if strings.TrimSpace(n.RoleID) == "" {
+		return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: fmt.Errorf("plan node %q: role_id is required", n.ID)}
+	}
+	if strings.TrimSpace(n.Goal) == "" {
+		return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: fmt.Errorf("plan node %q: goal is required", n.ID)}
+	}
+	if n.AccessMode != "" && !n.AccessMode.IsValid() {
+		return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: fmt.Errorf("plan node %q: invalid access_mode %q", n.ID, n.AccessMode)}
+	}
+	if err := n.Budget.Validate(); err != nil {
+		return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: fmt.Errorf("plan node %q: %w", n.ID, err)}
+	}
+	for _, dep := range n.DependsOn {
+		if strings.TrimSpace(dep) == "" {
+			return &Error{Code: CodeInvalid, Op: "plan_node.validate", Err: fmt.Errorf("plan node %q: dependency id cannot be empty", n.ID)}
+		}
+	}
+	return nil
+}
+
+type PlanGraph struct {
+	PlanID string     `json:"plan_id"`
+	Nodes  []PlanNode `json:"nodes"`
+}
+
+func (g PlanGraph) Validate() error {
+	_, err := g.TopologicalOrder()
+	return err
+}
+
+func (g PlanGraph) TopologicalOrder() ([]string, error) {
+	if strings.TrimSpace(g.PlanID) == "" {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: errors.New("plan_id is required")}
+	}
+	if len(g.Nodes) == 0 {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: errors.New("plan graph must contain at least one node")}
+	}
+
+	nodeSet := make(map[string]struct{}, len(g.Nodes))
+	for _, node := range g.Nodes {
+		if err := node.Validate(); err != nil {
+			return nil, err
+		}
+		if _, dup := nodeSet[node.ID]; dup {
+			return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: fmt.Errorf("duplicate plan node id %q", node.ID)}
+		}
+		nodeSet[node.ID] = struct{}{}
+	}
+
+	inDegree := make(map[string]int, len(g.Nodes))
+	dependents := make(map[string][]string, len(g.Nodes))
+	for _, node := range g.Nodes {
+		inDegree[node.ID] = 0
+	}
+
+	for _, node := range g.Nodes {
+		seenDeps := make(map[string]struct{}, len(node.DependsOn))
+		for _, dep := range node.DependsOn {
+			if dep == node.ID {
+				return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: fmt.Errorf("plan node %q cannot depend on itself", node.ID)}
+			}
+			if _, ok := nodeSet[dep]; !ok {
+				return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: fmt.Errorf("plan node %q depends on unknown node %q", node.ID, dep)}
+			}
+			if _, dup := seenDeps[dep]; dup {
+				continue
+			}
+			seenDeps[dep] = struct{}{}
+			dependents[dep] = append(dependents[dep], node.ID)
+			inDegree[node.ID]++
+		}
+	}
+
+	ready := make([]string, 0, len(g.Nodes))
+	for id, deg := range inDegree {
+		if deg == 0 {
+			ready = append(ready, id)
+		}
+	}
+	sort.Strings(ready)
+
+	order := make([]string, 0, len(g.Nodes))
+	for len(ready) > 0 {
+		curr := ready[0]
+		ready = ready[1:]
+		order = append(order, curr)
+
+		for _, next := range dependents[curr] {
+			inDegree[next]--
+			if inDegree[next] == 0 {
+				ready = append(ready, next)
+			}
+		}
+		sort.Strings(ready)
+	}
+
+	if len(order) != len(g.Nodes) {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_graph.validate", Err: errors.New("plan graph contains a dependency cycle")}
+	}
+	return order, nil
+}
+
+type PlanPhaseHandoff struct {
+	SchemaVersion   string            `json:"schema_version,omitempty"`
+	HandoffID       string            `json:"handoff_id"`
+	PlannerModel    string            `json:"planner_model,omitempty"`
+	ExecutorModel   string            `json:"executor_model,omitempty"`
+	Graph           PlanGraph         `json:"graph"`
+	StateSummary    string            `json:"state_summary,omitempty"`
+	StatePayload    map[string]string `json:"state_payload,omitempty"`
+	MaxHandoffBytes int               `json:"max_handoff_bytes,omitempty"`
+}
+
+func (h PlanPhaseHandoff) EffectiveMaxBytes() int {
+	if h.MaxHandoffBytes > 0 {
+		return h.MaxHandoffBytes
+	}
+	return DefaultMaxPlanHandoffBytes
+}
+
+func (h PlanPhaseHandoff) Validate() error {
+	_, err := h.MarshalBounded()
+	return err
+}
+
+func (h PlanPhaseHandoff) MarshalBounded() ([]byte, error) {
+	if strings.TrimSpace(h.HandoffID) == "" {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_handoff.validate", Err: errors.New("handoff_id is required")}
+	}
+	if h.SchemaVersion != "" && h.SchemaVersion != CoordinationContractVersion {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_handoff.validate", Err: fmt.Errorf("unsupported schema_version %q (expected %q)", h.SchemaVersion, CoordinationContractVersion)}
+	}
+	if h.MaxHandoffBytes < 0 {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_handoff.validate", Err: fmt.Errorf("max_handoff_bytes cannot be negative: %d", h.MaxHandoffBytes)}
+	}
+	if err := h.Graph.Validate(); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_handoff.validate", Err: fmt.Errorf("marshal handoff: %w", err)}
+	}
+	limit := h.EffectiveMaxBytes()
+	if len(data) > limit {
+		return nil, &Error{Code: CodeInvalid, Op: "plan_handoff.validate", Err: fmt.Errorf("serialized handoff size %d exceeds max_handoff_bytes %d", len(data), limit)}
+	}
+	return data, nil
 }

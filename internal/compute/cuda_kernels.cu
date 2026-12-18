@@ -372,3 +372,4 @@ static int g_qwen35_gdn_test_fault_stage = 0;
 #include "cuda/aux_stream.cuh"
 #include "cuda/qwen4moe_decode_fast.cuh"
 #include "cuda/qwen4moe_qsa_flash.cuh"
+#include "grammar_bitmask.cu"

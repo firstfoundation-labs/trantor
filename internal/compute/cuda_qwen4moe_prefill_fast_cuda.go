@@ -197,6 +197,29 @@ func (c *cudaBackend) Qwen4MoeMoEQ4KPtrsPrefillGrouped(
 	return nil
 }
 
+func (c *cudaBackend) Qwen4MoeMoEQ4KMappedLRUBatch(
+	layer int,
+	gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int,
+	dGateLogits, dX, dMoEOut Tensor,
+	P, numExperts, topK int, normTopK bool, inter, hidden int) error {
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	nt := C.int(0)
+	if normTopK {
+		nt = 1
+	}
+	rc := int(C.fcuda_qwen4moe_moe_q4k_mapped_lru_batch_f32(
+		C.int(layer),
+		(*C.uint8_t)(gateMapped), (*C.uint8_t)(upMapped), (*C.uint8_t)(downMapped),
+		C.size_t(gateStride), C.size_t(upStride), C.size_t(downStride),
+		c.cf(dGateLogits), c.cf(dX), c.cf(dMoEOut),
+		C.int(P), C.int(numExperts), C.int(topK), nt, C.int(inter), C.int(hidden)))
+	if rc != 0 {
+		return fmt.Errorf("cuda qwen4moe moe_q4k_mapped_lru_batch: status %d", rc)
+	}
+	return nil
+}
+
 func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchInit(numExperts, gateStride, upStride, downStride int) error {
 	cudaMu.Lock()
 	defer cudaMu.Unlock()
@@ -223,6 +246,20 @@ func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchBegin(bufIdx int, gMapped, uMa
 		return fmt.Errorf("cuda qwen4moe layer_prefetch_begin: status %d", rc)
 	}
 	return nil
+}
+
+func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchBeginLRU(bufIdx, layer int, gMapped, uMapped, dMapped unsafe.Pointer) (bool, error) {
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	rc := int(C.fcuda_qwen4moe_layer_prefetch_begin_lru(
+		C.int(bufIdx), C.int(layer), (*C.uint8_t)(gMapped), (*C.uint8_t)(uMapped), (*C.uint8_t)(dMapped)))
+	if rc == 1 {
+		return false, nil
+	}
+	if rc != 0 {
+		return false, fmt.Errorf("cuda qwen4moe layer_prefetch_begin_lru: status %d", rc)
+	}
+	return true, nil
 }
 
 func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchWait(bufIdx int) error {
@@ -254,6 +291,17 @@ func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchSlabs(bufIdx int) (unsafe.Poin
 		return nil, nil, nil, fmt.Errorf("cuda qwen4moe layer_prefetch_slabs: status %d", rc)
 	}
 	return unsafe.Pointer(gPtr), unsafe.Pointer(uPtr), unsafe.Pointer(dPtr), nil
+}
+
+func (c *cudaBackend) Qwen4MoeLayerPrefillPrefetchPtrs(bufIdx int) (unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, error) {
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	var gPtr, uPtr, dPtr unsafe.Pointer
+	rc := int(C.fcuda_qwen4moe_layer_prefetch_ptrs(C.int(bufIdx), &gPtr, &uPtr, &dPtr))
+	if rc != 0 {
+		return nil, nil, nil, fmt.Errorf("cuda qwen4moe layer_prefetch_ptrs: status %d", rc)
+	}
+	return gPtr, uPtr, dPtr, nil
 }
 
 func (c *cudaBackend) Qwen4MoeRouteTopKDevBatch(dLogits, dOutIDs, dOutW Tensor, P, numExperts, topK int, normTopK bool) error {
@@ -340,3 +388,5 @@ func (c *cudaBackend) Qwen4MoeBroadcastStreamsBatch(embed, streams Tensor, P, hc
 }
 
 var _ Qwen4MoePrefillBroadcastOps = (*cudaBackend)(nil)
+var _ Qwen4MoeMappedLRUBatchOps = (*cudaBackend)(nil)
+var _ Qwen4MoeLayerPrefetchLRUOps = (*cudaBackend)(nil)

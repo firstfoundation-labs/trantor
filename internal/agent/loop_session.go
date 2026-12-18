@@ -22,12 +22,14 @@ import (
 	"firstfoundation.si/trantor/internal/a2achan"
 	"firstfoundation.si/trantor/internal/abi"
 	"firstfoundation.si/trantor/internal/adjudicator"
+	"firstfoundation.si/trantor/internal/ctxmmu"
 	"firstfoundation.si/trantor/internal/journal"
 	"firstfoundation.si/trantor/internal/modelroute"
 	"firstfoundation.si/trantor/internal/session"
 	"firstfoundation.si/trantor/internal/sessionctl"
 	"firstfoundation.si/trantor/internal/stopgate"
 	"firstfoundation.si/trantor/pkg/harnesskit"
+	"firstfoundation.si/trantor/pkg/stepspan"
 )
 
 const DefaultCircuitBreakerThreshold = 3
@@ -68,6 +70,11 @@ type ModelRequestObserver func(ModelRequestBoundary) error
 // observer is a literal no-op and preserves the historical loop.
 func WithModelRequestObserver(observer ModelRequestObserver) RunOption {
 	return func(c *runConfig) { c.modelRequestObserver = observer }
+}
+
+// WithStepSpanEmitter wires an asynchronous step-span emitter into the agent loop (nil is a no-op).
+func WithStepSpanEmitter(e *stepspan.Emitter) RunOption {
+	return func(c *runConfig) { c.stepSpanEmitter = e }
 }
 
 // InterruptedTurn is the exact assistant prefix delivered before a streamed
@@ -203,6 +210,7 @@ type runConfig struct {
 	trace     string
 	route     *modelroute.Manifest
 	roster    *modelroute.Roster
+	dualPhase *DualPhaseRoutingConfig
 	principal string
 	// spawnPlace is the OPTIONAL per-spawn placement policy (#5420, WithSpawnPlacement
 	// in spawn_place.go). When set, a tool call that creates delegated work gets its own
@@ -214,7 +222,9 @@ type runConfig struct {
 	nextTurnPrime         *NextTurnPrimeRunner
 	contextPlanner        *SessionPlanner
 	contextBaselineOutput int
-	toolTerminalWake      *ToolTerminalWakeQueue
+	toolTerminalWake      *SessionWakeQueue
+	reactiveTaskWake      *reactiveTaskWakeConfig
+	ownsWakeQueue         bool
 	finalGate             func() (bool, string)
 	stopLadder            *stopgate.LadderConfig
 	witnessGate           *stopgate.WitnessGateConfig
@@ -224,6 +234,7 @@ type runConfig struct {
 	thinkingCap           *bool
 	turnTelemetrySink     TurnTelemetrySink
 	turnTelemetryWriter   io.Writer
+	stepSpanEmitter       *stepspan.Emitter
 	// finishProtocol enables the native code-agent finish protocol (finish_protocol.go).
 	// false => the historical loop, byte-for-byte.
 	finishProtocol bool
@@ -240,21 +251,28 @@ type runConfig struct {
 	// conversation / toolCatalog are the WIRE seam (#6657, loop_wire.go): a served
 	// request's ordered transcript and its request-scoped tool declarations. An omitted
 	// catalog keeps the historical ToolCatalog(); an explicit empty catalog closes tools.
-	conversation       []Message
-	toolCatalog        []ToolDef
-	toolCatalogSet     bool
-	todoTools          bool
-	taskTools          bool
-	childTasks         *childTaskRunConfig
-	taskState          *TaskState
-	swarmTools         bool
-	swarmConfig        *SwarmRunConfig
-	swarmRuntime       *SwarmRuntime
-	isolatedPolicy     *adjudicator.Policy
-	contextControl     bool
-	progressiveSurface *ProgressiveToolSurface
-	systemPrompt       string
-	memoryDigest       string
+	conversation         []Message
+	toolCatalog          []ToolDef
+	toolCatalogSet       bool
+	todoTools            bool
+	taskTools            bool
+	childTasks           *childTaskRunConfig
+	taskState            *TaskState
+	subagentSupervisor   *SubagentSupervisor
+	blackboard           *ctxmmu.Blackboard
+	blackboardEpoch      uint64
+	taskBlackboard       *ctxmmu.Blackboard
+	taskCompactThreshold *int
+	swarmTools           bool
+	swarmConfig          *SwarmRunConfig
+	swarmRuntime         *SwarmRuntime
+	isolatedPolicy       *adjudicator.Policy
+	contextControl       bool
+	progressiveSurface   *ProgressiveToolSurface
+	persistentConfig     *PersistentConfig
+	persistent           *persistentController
+	systemPrompt         string
+	memoryDigest         string
 	// modelRequestObserver runs synchronously after directive splicing and the
 	// one context-planning pass, immediately before the Planner call.
 	modelRequestObserver    ModelRequestObserver
@@ -299,6 +317,36 @@ func WithStreamingSpeculation(enabled bool) RunOption {
 func WithStreamingFSMHook(hook func(*StreamingToolFSM)) RunOption {
 	return func(c *runConfig) {
 		c.streamingFSMHook = hook
+	}
+}
+
+// WithPersistentMode enables the native depth-first persistent execution loop.
+func WithPersistentMode(cfg PersistentConfig) RunOption {
+	return func(c *runConfig) {
+		if !cfg.Enabled {
+			c.persistentConfig = nil
+			return
+		}
+		cp := cfg
+		c.persistentConfig = &cp
+	}
+}
+
+func WithBlackboard(bb *ctxmmu.Blackboard) RunOption {
+	return func(c *runConfig) {
+		c.blackboard = bb
+	}
+}
+
+func WithBlackboardEpoch(epoch uint64) RunOption {
+	return func(c *runConfig) {
+		c.blackboardEpoch = epoch
+	}
+}
+
+func WithSubagentSupervisor(sup *SubagentSupervisor) RunOption {
+	return func(c *runConfig) {
+		c.subagentSupervisor = sup
 	}
 }
 
@@ -424,64 +472,313 @@ func (c runConfig) GoalAnchor() *GoalAnchor {
 
 // ToolTerminalWakeKind is the typed reason a background-tool terminal
 // transition re-enters its owning turn loop.
-const ToolTerminalWakeKind = "WAKE_TOOL_TERMINAL"
+const (
+	ToolTerminalWakeKind     = "WAKE_TOOL_TERMINAL"
+	ChildTaskWakeKind        = "WAKE_CHILD_TASK"
+	WakeHeartbeatCheckInKind = "WAKE_HEARTBEAT_CHECKIN"
+)
 
-// ToolTerminalWake carries the folded terminal verdict that caused a loop wake.
-type ToolTerminalWake struct {
-	Kind    string        `json:"kind"`
-	TraceID string        `json:"trace_id"`
-	Session string        `json:"session"`
-	Verdict toolproc.Proc `json:"verdict"`
+type ChildTaskWake struct {
+	TaskID      string    `json:"task_id"`
+	State       string    `json:"state"`
+	Summary     string    `json:"summary,omitempty"`
+	Error       string    `json:"error,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
 }
 
-// ToolTerminalWakeRecord makes enqueue/defer/dispatch decisions inspectable.
-type ToolTerminalWakeRecord struct {
-	Wake   ToolTerminalWake `json:"wake"`
-	Status string           `json:"status"`
+type SessionWake struct {
+	Kind       string          `json:"kind"`
+	TraceID    string          `json:"trace_id"`
+	Session    string          `json:"session"`
+	Verdict    toolproc.Proc   `json:"verdict,omitzero"`
+	Tasks      []ChildTaskWake `json:"tasks,omitempty"`
+	PendingIDs []string        `json:"pending_ids,omitempty"`
 }
 
-// ToolTerminalWakeQueue is an owned, one-session wake mailbox and journal.
-type ToolTerminalWakeQueue struct {
-	trace   string
-	signal  chan struct{}
-	mu      sync.Mutex
-	queued  []ToolTerminalWake
-	records []ToolTerminalWakeRecord
-	pending *ToolTerminalWake
+type SessionWakeRecord struct {
+	Wake   SessionWake `json:"wake"`
+	Status string      `json:"status"`
 }
 
-// NewToolTerminalWakeQueue constructs the mailbox for one live session.
+type SessionWakeOption func(*SessionWakeQueue)
+
+func WithWakeGraceBatcher(grace, heartbeat time.Duration) SessionWakeOption {
+	return func(q *SessionWakeQueue) {
+		q.EnableTaskBatching(grace, heartbeat)
+	}
+}
+
+type reactiveTaskWakeConfig struct {
+	grace     time.Duration
+	heartbeat time.Duration
+}
+
+type SessionWakeQueue struct {
+	trace          string
+	signal         chan struct{}
+	mu             sync.Mutex
+	queued         []SessionWake
+	records        []SessionWakeRecord
+	pending        *SessionWake
+	reactiveTasks  bool
+	batcher        *UnrealGraceBatcher
+	completedTasks map[string]ChildTaskWake
+	batchTimer     *time.Timer
+	timerGen       uint64
+	closed         bool
+}
+
+type ToolTerminalWake = SessionWake
+type ToolTerminalWakeRecord = SessionWakeRecord
+type ToolTerminalWakeQueue = SessionWakeQueue
+
+func NewSessionWakeQueue(trace string, opts ...SessionWakeOption) *SessionWakeQueue {
+	q := &SessionWakeQueue{
+		trace:          trace,
+		signal:         make(chan struct{}, 1),
+		completedTasks: make(map[string]ChildTaskWake),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(q)
+		}
+	}
+	return q
+}
+
 func NewToolTerminalWakeQueue(trace string) *ToolTerminalWakeQueue {
-	return &ToolTerminalWakeQueue{trace: trace, signal: make(chan struct{}, 1)}
+	return NewSessionWakeQueue(trace)
 }
 
-// Enqueue is suitable for toolprocgate.Supervisor.SetTerminalSink. Verdicts
-// owned by another session are ignored rather than waking the wrong loop.
-func (q *ToolTerminalWakeQueue) Enqueue(p toolproc.Proc) {
-	if q == nil || p.Session != q.trace || (p.State != toolproc.StateDone && p.State != toolproc.StateKilled) {
+func (q *SessionWakeQueue) EnableTaskBatching(grace, heartbeat time.Duration) {
+	if q == nil {
 		return
 	}
-	w := ToolTerminalWake{Kind: ToolTerminalWakeKind, TraceID: p.CallID, Session: p.Session, Verdict: p}
 	q.mu.Lock()
-	q.queued = append(q.queued, w)
-	q.records = append(q.records, ToolTerminalWakeRecord{Wake: w, Status: "ENQUEUED"})
+	defer q.mu.Unlock()
+	q.reactiveTasks = true
+	q.batcher = NewUnrealGraceBatcher(grace, heartbeat)
+	if q.completedTasks == nil {
+		q.completedTasks = make(map[string]ChildTaskWake)
+	}
+}
+
+func (q *SessionWakeQueue) RegisterTaskSpawn(taskID string) {
+	if q == nil || taskID == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.batcher == nil {
+		return
+	}
+	now := time.Now()
+	q.batcher.AddCalls(now, []string{taskID})
+	q.armTimerLocked(now)
+}
+
+func (q *SessionWakeQueue) EnqueueTaskCompletion(w ChildTaskWake) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	if q.batcher == nil {
+		wake := SessionWake{
+			Kind:    ChildTaskWakeKind,
+			TraceID: w.TaskID,
+			Session: q.trace,
+			Tasks:   []ChildTaskWake{w},
+		}
+		q.queued = append(q.queued, wake)
+		q.records = append(q.records, SessionWakeRecord{Wake: wake, Status: "ENQUEUED"})
+		q.mu.Unlock()
+		q.signalWake()
+		return
+	}
+	now := time.Now()
+	if q.completedTasks == nil {
+		q.completedTasks = make(map[string]ChildTaskWake)
+	}
+	q.completedTasks[w.TaskID] = w
+	q.batcher.RecordCompletion(now, w.TaskID)
+	action := q.batcher.DecideAction(now)
+	shouldSignal := false
+	if action == "flush" {
+		shouldSignal = q.flushBatchLocked(now)
+		if q.batcher.HasPending() {
+			q.armTimerLocked(now)
+		} else {
+			q.stopTimerLocked()
+		}
+	} else {
+		q.armTimerLocked(now)
+	}
 	q.mu.Unlock()
+	if shouldSignal {
+		q.signalWake()
+	}
+}
+
+func (q *SessionWakeQueue) flushBatchLocked(now time.Time) bool {
+	ids := q.batcher.FlushCompleted(now)
+	if len(ids) == 0 {
+		return false
+	}
+	batch := make([]ChildTaskWake, 0, len(ids))
+	for _, id := range ids {
+		if w, ok := q.completedTasks[id]; ok {
+			batch = append(batch, w)
+			delete(q.completedTasks, id)
+		} else {
+			batch = append(batch, ChildTaskWake{TaskID: id})
+		}
+	}
+	traceID := ids[0]
+	if len(ids) > 1 {
+		traceID = strings.Join(ids, ",")
+	}
+	wake := SessionWake{
+		Kind:    ChildTaskWakeKind,
+		TraceID: traceID,
+		Session: q.trace,
+		Tasks:   batch,
+	}
+	q.queued = append(q.queued, wake)
+	q.records = append(q.records, SessionWakeRecord{Wake: wake, Status: "ENQUEUED"})
+	return true
+}
+
+func (q *SessionWakeQueue) onBatchTimer(gen uint64) {
+	q.mu.Lock()
+	if q.closed || q.batcher == nil || gen != q.timerGen {
+		q.mu.Unlock()
+		return
+	}
+	q.batchTimer = nil
+	now := time.Now()
+	action := q.batcher.DecideAction(now)
+	shouldSignal := false
+	switch action {
+	case "flush":
+		shouldSignal = q.flushBatchLocked(now)
+		if q.batcher.HasPending() {
+			q.armTimerLocked(now)
+		}
+	case "checkin":
+		wake := SessionWake{
+			Kind:       WakeHeartbeatCheckInKind,
+			TraceID:    "heartbeat",
+			Session:    q.trace,
+			PendingIDs: q.batcher.PendingIDs(),
+		}
+		q.queued = append(q.queued, wake)
+		q.records = append(q.records, SessionWakeRecord{Wake: wake, Status: "ENQUEUED"})
+		shouldSignal = true
+		if q.batcher.HasPending() {
+			q.armTimerLocked(now)
+		}
+	default:
+		q.armTimerLocked(now)
+	}
+	q.mu.Unlock()
+	if shouldSignal {
+		q.signalWake()
+	}
+}
+
+func (q *SessionWakeQueue) armTimerLocked(now time.Time) {
+	q.stopTimerLocked()
+	if q.closed || q.batcher == nil {
+		return
+	}
+	delay, ok := q.batcher.NextWakeDelay(now)
+	if !ok {
+		return
+	}
+	q.timerGen++
+	gen := q.timerGen
+	q.batchTimer = time.AfterFunc(delay, func() {
+		q.onBatchTimer(gen)
+	})
+}
+
+func (q *SessionWakeQueue) stopTimerLocked() {
+	if q.batchTimer != nil {
+		q.batchTimer.Stop()
+		q.batchTimer = nil
+	}
+}
+
+func (q *SessionWakeQueue) signalWake() {
 	select {
 	case q.signal <- struct{}{}:
 	default:
 	}
 }
 
-// Journal returns a stable copy of the wake decision journal.
-func (q *ToolTerminalWakeQueue) Journal() []ToolTerminalWakeRecord {
+func (q *SessionWakeQueue) hasQueued() bool {
+	if q == nil {
+		return false
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	out := make([]ToolTerminalWakeRecord, len(q.records))
+	return len(q.queued) > 0
+}
+
+func (q *SessionWakeQueue) hasPendingWork() bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.queued) > 0 || len(q.completedTasks) > 0 {
+		return true
+	}
+	return q.batcher != nil && q.batcher.HasPending()
+}
+
+func (q *SessionWakeQueue) StopTimers() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.stopTimerLocked()
+}
+
+func (q *SessionWakeQueue) Close() {
+	q.StopTimers()
+}
+
+// Enqueue is suitable for toolprocgate.Supervisor.SetTerminalSink. Verdicts
+// owned by another session are ignored rather than waking the wrong loop.
+func (q *SessionWakeQueue) Enqueue(p toolproc.Proc) {
+	if q == nil || p.Session != q.trace || (p.State != toolproc.StateDone && p.State != toolproc.StateKilled) {
+		return
+	}
+	w := SessionWake{Kind: ToolTerminalWakeKind, TraceID: p.CallID, Session: p.Session, Verdict: p}
+	q.mu.Lock()
+	q.queued = append(q.queued, w)
+	q.records = append(q.records, SessionWakeRecord{Wake: w, Status: "ENQUEUED"})
+	q.mu.Unlock()
+	q.signalWake()
+}
+
+// Journal returns a stable copy of the wake decision journal.
+func (q *SessionWakeQueue) Journal() []SessionWakeRecord {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]SessionWakeRecord, len(q.records))
 	copy(out, q.records)
 	return out
 }
 
-func (q *ToolTerminalWakeQueue) next() ToolTerminalWake {
+func (q *SessionWakeQueue) next() SessionWake {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	w := q.queued[0]
@@ -490,33 +787,27 @@ func (q *ToolTerminalWakeQueue) next() ToolTerminalWake {
 }
 
 // release returns an unadmitted claim to the queue and re-arms its wake signal.
-func (q *ToolTerminalWakeQueue) release() {
+func (q *SessionWakeQueue) release() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pending = nil
 	if len(q.queued) > 0 {
-		select {
-		case q.signal <- struct{}{}:
-		default:
-		}
+		q.signalWake()
 	}
 }
 
-func (q *ToolTerminalWakeQueue) mark(status string) {
+func (q *SessionWakeQueue) mark(status string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.pending == nil {
 		return
 	}
-	q.records = append(q.records, ToolTerminalWakeRecord{Wake: *q.pending, Status: status})
+	q.records = append(q.records, SessionWakeRecord{Wake: *q.pending, Status: status})
 	if status == "DISPATCHED" {
 		q.queued = q.queued[1:]
 		q.pending = nil
 		if len(q.queued) > 0 {
-			select {
-			case q.signal <- struct{}{}:
-			default:
-			}
+			q.signalWake()
 		}
 	}
 }
@@ -587,7 +878,20 @@ func WithSessionTable(table *session.Table, trace string) RunOption {
 
 // WithToolTerminalWake wires the owned background-tool terminal mailbox.
 func WithToolTerminalWake(q *ToolTerminalWakeQueue) RunOption {
+	return WithSessionWake(q)
+}
+
+func WithSessionWake(q *SessionWakeQueue) RunOption {
 	return func(c *runConfig) { c.toolTerminalWake = q }
+}
+
+func WithReactiveTaskWake(grace, heartbeat time.Duration) RunOption {
+	return func(c *runConfig) {
+		c.reactiveTaskWake = &reactiveTaskWakeConfig{
+			grace:     grace,
+			heartbeat: heartbeat,
+		}
+	}
 }
 
 // WithSessionGate wires a FUNCTION-shaped session gate (and the trace id this run is

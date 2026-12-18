@@ -117,20 +117,23 @@ type JointBatchProposer interface {
 }
 
 type JointProposalInput struct {
-	Round           int                          `json:"round"`
-	Objective       Objective                    `json:"objective"`
-	Spec            enginekit.EngineSpec         `json:"spec"`
-	SpecDigest      string                       `json:"spec_digest"`
-	Generation      int                          `json:"generation"`
-	ControlState    enginekit.ControlState       `json:"control_state"`
-	ActivePolicy    enginekit.ExternalPolicy     `json:"active_policy"`
-	BestScore       float64                      `json:"best_score,omitempty"`
-	BestPolicy      enginekit.ExternalPolicy     `json:"best_policy,omitempty"`
-	SeenDigests     []string                     `json:"seen_digests,omitempty"`
-	BottleneckHints []string                     `json:"bottleneck_hints,omitempty"`
-	FailureLessons  []string                     `json:"failure_lessons,omitempty"`
-	Observation     enginekit.TrafficObservation `json:"observation"`
-	PriorRounds     []JointRoundReceipt          `json:"prior_rounds,omitempty"`
+	Round             int                          `json:"round"`
+	Objective         Objective                    `json:"objective"`
+	Spec              enginekit.EngineSpec         `json:"spec"`
+	SpecDigest        string                       `json:"spec_digest"`
+	Generation        int                          `json:"generation"`
+	ControlState      enginekit.ControlState       `json:"control_state"`
+	ActivePolicy      enginekit.ExternalPolicy     `json:"active_policy"`
+	BestScore         float64                      `json:"best_score,omitempty"`
+	BestPolicy        enginekit.ExternalPolicy     `json:"best_policy,omitempty"`
+	SeenDigests       []string                     `json:"seen_digests,omitempty"`
+	BottleneckHints   []string                     `json:"bottleneck_hints,omitempty"`
+	FailureLessons    []string                     `json:"failure_lessons,omitempty"`
+	Observation       enginekit.TrafficObservation `json:"observation"`
+	PriorRounds       []JointRoundReceipt          `json:"prior_rounds,omitempty"`
+	RefinementHistory string                       `json:"refinement_history,omitempty"`
+	LastCUPTI         *CUPTIStallReport            `json:"last_cupti,omitempty"`
+	SteppingStones    []SteppingStone              `json:"stepping_stones,omitempty"`
 }
 
 type JointProposal struct {
@@ -158,45 +161,52 @@ type JointRoundReceipt struct {
 }
 
 type JointLoopConfig struct {
-	Runner         *enginekit.Runner
-	Objective      Objective
-	MaxRounds      int
-	BatchSize      int
-	MaxConcurrency int
-	Patience       int
-	DisableDedup   bool
-	RequireParity  bool
-	Probes         []WorkloadProbe
-	Proposer       JointProposer
-	ScoreFunc      func(obj Objective, obs enginekit.TrafficObservation, interactiveTTFT []float64) float64
-	StaticGate     climb.StaticGate
-	WinnerPairSink climb.WinnerPairSink
+	Runner               *enginekit.Runner
+	Objective            Objective
+	MaxRounds            int
+	BatchSize            int
+	MaxConcurrency       int
+	Patience             int
+	DisableDedup         bool
+	RequireParity        bool
+	Probes               []WorkloadProbe
+	Proposer             JointProposer
+	ScoreFunc            func(obj Objective, obs enginekit.TrafficObservation, interactiveTTFT []float64) float64
+	StaticGate           climb.StaticGate
+	WinnerPairSink       climb.WinnerPairSink
+	RefinementTurns      int
+	MinSpeedupPct        float64
+	CUPTIProfiler        CUPTIProfiler
+	SteppingStoneArchive *SteppingStoneArchive
 }
 
 type JointLoopReport struct {
-	Schema              string              `json:"schema"`
-	EngineID            string              `json:"engine_id"`
-	BaselineSpecDigest  string              `json:"baseline_spec_digest"`
-	FinalSpecDigest     string              `json:"final_spec_digest"`
-	BaselineGeneration  int                 `json:"baseline_generation"`
-	FinalGeneration     int                 `json:"final_generation"`
-	Objective           Objective           `json:"objective"`
-	ProposerName        string              `json:"proposer_name"`
-	BaselineScore       float64             `json:"baseline_score"`
-	FinalScore          float64             `json:"final_score"`
-	ImprovementPct      float64             `json:"improvement_pct"`
-	KeptRounds          int                 `json:"kept_rounds"`
-	RevertedRounds      int                 `json:"reverted_rounds"`
-	RejectedRounds      int                 `json:"rejected_rounds"`
-	EvaluatedCandidates int                 `json:"evaluated_candidates,omitempty"`
-	SkippedDuplicates   int                 `json:"skipped_duplicates,omitempty"`
-	DurationMs          float64             `json:"duration_ms,omitempty"`
-	CandidatesPerSec    float64             `json:"candidates_per_sec,omitempty"`
-	UsefulProgressRate  float64             `json:"useful_progress_rate,omitempty"`
-	EarlyStopped        bool                `json:"early_stopped,omitempty"`
-	FinalPolicyDigest   string              `json:"final_policy_digest,omitempty"`
-	Passed              bool                `json:"passed"`
-	Rounds              []JointRoundReceipt `json:"rounds"`
+	Schema              string                `json:"schema"`
+	EngineID            string                `json:"engine_id"`
+	BaselineSpecDigest  string                `json:"baseline_spec_digest"`
+	FinalSpecDigest     string                `json:"final_spec_digest"`
+	BaselineGeneration  int                   `json:"baseline_generation"`
+	FinalGeneration     int                   `json:"final_generation"`
+	Objective           Objective             `json:"objective"`
+	ProposerName        string                `json:"proposer_name"`
+	BaselineScore       float64               `json:"baseline_score"`
+	FinalScore          float64               `json:"final_score"`
+	ImprovementPct      float64               `json:"improvement_pct"`
+	KeptRounds          int                   `json:"kept_rounds"`
+	RevertedRounds      int                   `json:"reverted_rounds"`
+	RejectedRounds      int                   `json:"rejected_rounds"`
+	EvaluatedCandidates int                   `json:"evaluated_candidates,omitempty"`
+	SkippedDuplicates   int                   `json:"skipped_duplicates,omitempty"`
+	DurationMs          float64               `json:"duration_ms,omitempty"`
+	CandidatesPerSec    float64               `json:"candidates_per_sec,omitempty"`
+	UsefulProgressRate  float64               `json:"useful_progress_rate,omitempty"`
+	EarlyStopped        bool                  `json:"early_stopped,omitempty"`
+	FinalPolicyDigest   string                `json:"final_policy_digest,omitempty"`
+	Passed              bool                  `json:"passed"`
+	Rounds              []JointRoundReceipt   `json:"rounds"`
+	RefinementTurns     []RefinementTurnTrace `json:"refinement_turns,omitempty"`
+	MAPElitesCount      int                   `json:"map_elites_count,omitempty"`
+	ExportedWinnerPairs int                   `json:"exported_winner_pairs,omitempty"`
 }
 
 type TraceEvaluator interface {

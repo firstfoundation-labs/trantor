@@ -333,3 +333,14 @@ func ComposeReusePlan(promptLen int, prefixLen int, candidates []ReuseCandidate,
 		SavingsRatio:  savingsRatio,
 	}, nil
 }
+
+func (p *ReusePlan) ResolveHeterogeneousBoundary(savedOutputAtTarget bool, states []StateRecoverabilityDesc) (BoundaryResolution, error) {
+	if p == nil {
+		return BoundaryResolution{Mode: BoundaryFullPrefill}, nil
+	}
+	r, err := ComputeJointRecoverability(states)
+	if err != nil {
+		return BoundaryResolution{}, err
+	}
+	return ResolvePrefixBoundary(p.PromptLen, savedOutputAtTarget, r), nil
+}

@@ -13,6 +13,10 @@ func renameReplacing(oldPath, newPath string) error {
 	return renameReplacingWith(oldPath, newPath, os.Rename, time.Sleep)
 }
 
+func renameReplacingRoot(root *os.Root, oldRel, newRel string) error {
+	return renameReplacingWith(oldRel, newRel, root.Rename, time.Sleep)
+}
+
 func renameReplacingWith(oldPath, newPath string, rename func(string, string) error, sleep func(time.Duration)) error {
 	backoffs := [...]time.Duration{0, time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 8 * time.Millisecond, 16 * time.Millisecond}
 	var err error

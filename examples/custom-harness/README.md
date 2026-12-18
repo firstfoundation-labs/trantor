@@ -5,9 +5,9 @@ on the public `pkg/harnesskit` seam:
 
 | Parent pattern | Start here | Issue |
 |---|---|---|
-| Terminal/TUI | [`tui/`](tui/) | [#10561](https://github.com/anthony-chaudhary/trantor/issues/10561) |
-| Web UI | [`web/`](web/) | [#10562](https://github.com/anthony-chaudhary/trantor/issues/10562) |
-| Embedded agent | [`embedded/`](embedded/) | [#10563](https://github.com/anthony-chaudhary/trantor/issues/10563) |
+| Terminal/TUI | [`tui/`](tui/) | [#10561](https://github.com/firstfoundation-labs/trantor/issues/10561) |
+| Web UI | [`web/`](web/) | [#10562](https://github.com/firstfoundation-labs/trantor/issues/10562) |
+| Embedded agent | [`embedded/`](embedded/) | [#10563](https://github.com/firstfoundation-labs/trantor/issues/10563) |
 
 All three run deterministically without an API key, network, model, or GPU.
 Generate the shared, compatibility-pinned base for your own product first:

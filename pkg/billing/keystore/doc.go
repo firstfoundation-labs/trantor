@@ -2,7 +2,7 @@
 // metering: a versioned, file-backed registry that binds an opaque
 // credential to a tenant and tracks its lifecycle (active / revoked).
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/billing/keystore)
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/billing/keystore)
 // on purpose, beside the neutral usage record in pkg/billing and the ledger
 // mechanics in pkg/billing/ledger. Placement follows Plan C ("off-the-shelf
 // public spine"), billing-modularization lane, Phase 3 item 11 (companion

@@ -14,7 +14,7 @@ package end-to-end. Read-only import scan from the repo root:
 
 | Question | Answer | Re-check command (repo root) |
 |---|---|---|
-| Who imports `internal/beam`? | Exactly two production edges: `internal/agent/inkernel_beam.go:10`, `internal/gateway/native_beam.go:9` | `rg -n "github.com/anthony-chaudhary/trantor/internal/beam" --glob '*.go' -g '!*_test.go'` |
+| Who imports `internal/beam`? | Exactly two production edges: `internal/agent/inkernel_beam.go:10`, `internal/gateway/native_beam.go:9` | `rg -n "github.com/firstfoundation-labs/trantor/internal/beam" --glob '*.go' -g '!*_test.go'` |
 | Is there a cmd/ entry point to it? | Yes. Critical-path read: `cmd/trantor up -> agent -> beam`, distance 2, `on_critical_path=true` | `go run ./cmd/trantor debt-lanes --workspace . --target-repo trantor --lane beam --json` → `critical_path` |
 | Does the reader agree? | `evidence.integrated=true`, `related.dependents=[agent,gateway]` | same witness command → `lanes[beam]` |
 

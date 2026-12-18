@@ -122,7 +122,7 @@ func (s *inkling2Resident) attachDFlash2(dm *Inkling2DFlash2Model) (*ink2DFlash2
 	d.g, d.u = s.alloc(B*c.Intermediate), s.alloc(B*c.Intermediate)
 	d.proj = s.alloc(B * c.DFlash.Rank)
 	d.logits = s.alloc((B - 1) * s.output.rows)
-	d.scratch = s.alloc(metalgemm.DraftSelectScratch(B-1, c.DFlash.TopK))
+	d.scratch = s.alloc(inkling2DFSelectScratchWords(dd, B, c.DFlash.TopK))
 	d.path = s.alloc(B)
 	// x rows, pos and anchor share one buffer so a proposal stages them in one write
 	stage := s.alloc(B*H + 8)
@@ -141,6 +141,16 @@ func (s *inkling2Resident) attachDFlash2(dm *Inkling2DFlash2Model) (*ink2DFlash2
 	}
 	s.draft = d
 	return d, nil
+}
+
+// inkling2DFSelectScratchWords uses the selector's workspace geometry. Metal
+// uses the original layout and does not expose a sizing method.
+func inkling2DFSelectScratchWords(device compute.Inkling2DFlash2Device, block, k int) int {
+	rows := block - 1 // the anchor has no selector row
+	if sizer, ok := device.(interface{ Ink2DFSelectScratchWords(int, int) int }); ok {
+		return sizer.Ink2DFSelectScratchWords(rows, k)
+	}
+	return metalgemm.DraftSelectScratch(rows, k)
 }
 
 // bf16 is the device tensor of a BF16 payload: a view of the mapping, or an

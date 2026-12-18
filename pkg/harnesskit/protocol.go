@@ -75,6 +75,7 @@ type Envelope struct {
 	CorrelationID string          `json:"correlation_id,omitempty"`
 	CausationID   string          `json:"causation_id,omitempty"`
 	Type          EventType       `json:"type"`
+	Turn          int             `json:"turn,omitempty"`
 	Sensitivity   Sensitivity     `json:"sensitivity,omitempty"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
 }
@@ -156,9 +157,10 @@ type ErrorPayload struct {
 	Retryable bool   `json:"retryable"`
 }
 type UsagePayload struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	CostMicros   int64 `json:"cost_micros,omitempty"`
+	InputTokens     int64 `json:"input_tokens"`
+	OutputTokens    int64 `json:"output_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens,omitempty"`
+	CostMicros      int64 `json:"cost_micros,omitempty"`
 }
 type CheckpointPayload struct {
 	Cursor Cursor `json:"cursor"`

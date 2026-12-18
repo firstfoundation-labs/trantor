@@ -265,7 +265,11 @@ func (p *InKernelPlanner) applyPromptShrinkResolved(ctx context.Context, message
 // compute tier). The F32 default maps to compute.KVPrecisionF32, so a planner that
 // never set a tier estimates byte-identically to before.
 func (p *InKernelPlanner) effectiveKVConfig() compute.ContextSizeConfig {
-	return p.m.Cfg.ContextSizeConfigWithPrecision(computeKVPrecisionFor(p.kvPrecision))
+	prec := computeKVPrecisionFor(p.kvPrecision)
+	if p.m.Cfg.IsQwen4Family() && (p.kvPrecision == "" || p.kvPrecision == model.KVPrecisionFP32) {
+		prec = model.ResolveQwen4EffectiveKVPrecision(p.backend)
+	}
+	return p.m.Cfg.ContextSizeConfigWithPrecision(prec)
 }
 
 // computeKVPrecisionFor maps a model.KVPrecision tier to the compute.KVPrecision the
@@ -319,6 +323,11 @@ func (p *InKernelPlanner) KVMemoryStats() KVMemoryStats {
 	}
 	kvCfg := p.effectiveKVConfig()
 	bytesPerToken := kvCfg.KVBytesPerToken()
+	if p.m.Cfg.IsQwen4Family() && (p.kvPrecision == "" || p.kvPrecision == model.KVPrecisionFP32) {
+		if bpt := model.Qwen4EffectiveKVBytesPerToken(p.m.Cfg, p.backend); bpt > 0 {
+			bytesPerToken = bpt
+		}
+	}
 	stats := KVMemoryStats{
 		Enabled:             p.tree != nil,
 		Backend:             "radixkv",

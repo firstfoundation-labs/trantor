@@ -159,6 +159,11 @@ func initServerRuntime(cfg Config, vc *validatedServerConfig, startup *startupPr
 	if modelName == "" {
 		modelName = vc.engineID
 	}
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" {
+		serverName = DefaultMCPServerName
+	}
+	mcpToolNames := resolveMCPToolNamesMode(cfg.MCPToolNames, os.Getenv)
 	version := cfg.Version
 	if version == "" {
 		version = "dev"
@@ -259,6 +264,8 @@ func initServerRuntime(cfg Config, vc *validatedServerConfig, startup *startupPr
 		})
 	}
 	s := buildServerBase(cfg, vc, startup, logf)
+	s.serverName = serverName
+	s.mcpToolNames = mcpToolNames
 	s.version = version
 	s.embeddingsUpstream = embeddingsUp
 	s.k = k
@@ -292,6 +299,7 @@ func buildServerBase(cfg Config, vc *validatedServerConfig, startup *startupProf
 	return &Server{
 		causalEmbeddings:             vc.causalEmbeddings,
 		defaultReasoningEffort:       strings.ToLower(strings.TrimSpace(cfg.DefaultReasoningEffort)),
+		thinkingAnswerReserve:        max(0, cfg.ThinkingAnswerReserve),
 		embeddingsHashOptIn:          vc.embeddingsBackend == "hash",
 		workspaceAdmissionPermissive: cfg.WorkspaceAdmissionPermissive,
 		workspaceAdmissionMode:       ResolveWorkspaceAdmissionMode(cfg),
@@ -392,6 +400,9 @@ func buildServerBase(cfg Config, vc *validatedServerConfig, startup *startupProf
 		pinUpstreamCredential:        cfg.PinUpstreamCredential,
 		anthropicModelTiers:          cloneAnthropicModelTiers(cfg.AnthropicModelTiers),
 		strictAnthropicModelMap:      cfg.StrictAnthropicModelMap,
+		modelAliases:                 NewModelAliasTable(cfg.ModelAliases),
+		keyringHeadroomFn:            cfg.KeyringHeadroom,
+		modelKeyringHeadroomFn:       cfg.ModelKeyringHeadroom,
 	}
 }
 
@@ -399,6 +410,10 @@ func wireServerHooks(s *Server, cfg Config) {
 	s.installRichDashboardManager(cfg.RichDashboards)
 	if s.roster != nil {
 		s.rosterLive.Store(s.roster)
+	}
+	if s.keyset != nil {
+		s.liveKeyset.cur.Store(s.keyset)
+		s.liveKeyset.epoch.Store(1)
 	}
 	if router := replicaDispatchOf(s.planner); router != nil {
 		s.fleetRouter = router
@@ -642,7 +657,7 @@ func newGatewayPairRouter(fleet *ReplicaDispatch) *PairRouter {
 }
 
 func envEnabled(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	switch strings.ToLower(gatewayEnvForFak(os.Getenv, name)) {
 	case "1", "true", "yes", "on":
 		return true
 	default:

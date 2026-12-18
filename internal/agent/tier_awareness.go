@@ -15,7 +15,58 @@ const (
 	RoleMaster AgentRole = "master"
 	RoleWorker AgentRole = "worker"
 	RoleMicro  AgentRole = "micro"
+
+	MaxReminderBandBuffer = 32000
 )
+
+type ReminderBand struct {
+	ContextWindow int
+	ReserveTokens int
+	Usable        int
+	RolloverAt    int
+	Buffer        int
+	Start         int
+}
+
+func (b ReminderBand) Valid() bool {
+	return b.Usable > 0 && b.Buffer > 0 && b.Start < b.RolloverAt
+}
+
+func (b ReminderBand) Contains(tokens int) bool {
+	return b.Valid() && tokens >= b.Start && tokens < b.RolloverAt
+}
+
+func ComputeReminderBand(contextWindow, reserveTokens int) ReminderBand {
+	if reserveTokens < 0 {
+		reserveTokens = 0
+	}
+	if contextWindow <= 0 {
+		return ReminderBand{
+			ContextWindow: contextWindow,
+			ReserveTokens: reserveTokens,
+		}
+	}
+	usable := contextWindow - reserveTokens
+	if usable <= 0 {
+		return ReminderBand{
+			ContextWindow: contextWindow,
+			ReserveTokens: reserveTokens,
+		}
+	}
+	rolloverAt := usable + 1
+	buffer := usable / 10
+	if buffer > MaxReminderBandBuffer {
+		buffer = MaxReminderBandBuffer
+	}
+	return ReminderBand{
+		ContextWindow: contextWindow,
+		ReserveTokens: reserveTokens,
+		Usable:        usable,
+		RolloverAt:    rolloverAt,
+		Buffer:        buffer,
+		Start:         rolloverAt - buffer,
+	}
+}
 
 // TierBudgetPlan describes the active context ceiling, compaction watermark,
 // and safe parallel fan-out budget for an agent given a live capacity snapshot.
@@ -24,12 +75,17 @@ type TierBudgetPlan struct {
 	AssignedTier        string
 	ContextCap          int
 	CompactionWatermark int // 80% of ContextCap
+	ReminderBand        ReminderBand
 	MaxParallelWorkers  int
 	WorkerMaxCtx        int
 	MaxParallelMicros   int
 	MicroMaxCtx         int
 	Degraded            bool
 	Advice              string
+}
+
+func (p TierBudgetPlan) ReminderBandForReserve(reserveTokens int) ReminderBand {
+	return ComputeReminderBand(p.ContextCap, reserveTokens)
 }
 
 func normalizeAgentRole(role AgentRole) AgentRole {
@@ -98,12 +154,14 @@ func PlanAgentTopology(snap fakclient.CapacityTiersSnapshot, role AgentRole) Tie
 	}
 
 	watermark := (contextCap * 80) / 100
+	reminderBand := ComputeReminderBand(contextCap, contextCap-watermark)
 
 	plan := TierBudgetPlan{
 		Role:                normRole,
 		AssignedTier:        assignedTier,
 		ContextCap:          contextCap,
 		CompactionWatermark: watermark,
+		ReminderBand:        reminderBand,
 		MaxParallelWorkers:  maxWorkers,
 		WorkerMaxCtx:        workerMaxCtx,
 		MaxParallelMicros:   maxMicros,

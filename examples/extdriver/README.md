@@ -7,7 +7,7 @@ real driver, importing only the public `pkg/abi` surface.
 ## Why it exists
 
 trantor's frozen spine lives in `internal/abi`. Go's `internal/` rule seals that
-package, so no module outside `github.com/anthony-chaudhary/trantor` can import it.
+package, so no module outside `firstfoundation.si/trantor` can import it.
 `pkg/abi` is the importable re-export of the **vendor/driver-facing** subset of
 that spine (a thin set of type aliases + `var`/`const` re-exports — same
 underlying types, zero added behavior). A driver implementing `pkgabi.Adjudicator`
@@ -17,7 +17,7 @@ A driver author imports `pkg/abi`, **never** `internal/abi`.
 
 ## What it does
 
-`main.go` imports `github.com/anthony-chaudhary/trantor/pkg/abi` and:
+`main.go` imports `firstfoundation.si/trantor/pkg/abi` and:
 
 1. **Claims an `OpCode` in the `OpsVendor` range** `[1<<16, 1<<17)` via
    `abi.RegisterOp`. `RegisterOp` panics on a clash, so a clean registration is
@@ -76,7 +76,7 @@ trantor out-of-tree driver — ABI importable via pkg/abi
 extdriver: OK — both vendor numbers claimed and the driver round-trip passed
 ```
 
-The `go.mod` here uses a `replace github.com/anthony-chaudhary/trantor => ../..` so
+The `go.mod` here uses a `replace firstfoundation.si/trantor => ../..` so
 the example builds against this checkout. A real consumer would instead
 `require` a tagged trantor version.
 

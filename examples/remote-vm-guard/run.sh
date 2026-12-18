@@ -69,7 +69,7 @@ witness 1 "host classifier (link-local /16)"       --host "169.254.0.1"
 echo
 log "ALLOWED — ordinary destinations a real session needs (NOT egress-blocked):"
 witness 0 "the Anthropic API (the provider)"       --url "https://api.anthropic.com/v1/messages"
-witness 0 "a public git clone over https"          --command "git clone https://github.com/anthony-chaudhary/trantor.git"
+witness 0 "a public git clone over https"          --command "git clone https://github.com/firstfoundation-labs/trantor.git"
 witness 0 "a public host"                          --host "api.openai.com"
 witness 0 "a private RFC1918 host (not link-local)" --host "10.0.0.5"
 echo

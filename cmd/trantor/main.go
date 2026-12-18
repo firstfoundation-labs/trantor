@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,43 @@ var (
 	version = "dev"
 	commit  = "unknown"
 )
+
+func resolvedCommit() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return resolveCommitFromBuildInfo(commit, nil)
+	}
+	return resolveCommitFromBuildInfo(commit, info)
+}
+
+func resolveCommitFromBuildInfo(base string, info *debug.BuildInfo) string {
+	if base != "" && base != "unknown" {
+		return base
+	}
+	if info == nil {
+		return "unknown"
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return "unknown"
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified {
+		rev += "+dirty"
+	}
+	return rev
+}
 
 type pathCollisionReport struct {
 	CurrentExecutable string   `json:"current_executable,omitempty"`
@@ -699,20 +737,21 @@ func runVersion(stdout, stderr io.Writer, argv []string) int {
 	}
 	selfPath, _ := os.Executable()
 	pathCheck := checkPathCollisions(os.Getenv("PATH"), selfPath)
+	buildCommit := resolvedCommit()
 	if *jsonOut {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{
 			"binary":           "trantor",
 			"project":          projectRepo,
 			"disambiguation":   disambiguationNote,
 			"version":          version,
-			"commit":           commit,
+			"commit":           buildCommit,
 			"contract_version": enginekit.ContractVersion,
 			"trace_schema":     traceabi.Schema,
 			"path_check":       pathCheck,
 		})
 		return 0
 	}
-	fmt.Fprintf(stdout, "trantor %s (%s) — %s\n", version, commit, disambiguationNote)
+	fmt.Fprintf(stdout, "trantor %s (%s) — %s\n", version, buildCommit, disambiguationNote)
 	if pathCheck.Collision {
 		fmt.Fprintf(stdout, "warning: %s\n", pathCheck.Warning)
 		if pathCheck.Remediation != "" {

@@ -82,8 +82,8 @@ docker compose up -d --force-recreate trantor
   laptop. Swap the tag in both `compose.yaml` (`ollama-pull` entrypoint and the trantor
   `--model`) for any Ollama model; larger models need more RAM and a higher
   `TRANTOR_HTTP_WRITE_TIMEOUT_S`.
-- **Image tag.** The `trantor` service uses `ghcr.io/anthony-chaudhary/trantor:latest`. Pin a
-  release tag for production, or build from source (`build: https://github.com/anthony-chaudhary/trantor.git`).
+- **Image tag.** The `trantor` service uses `ghcr.io/firstfoundation-labs/trantor:latest`. Pin a
+  release tag for production, or build from source (`build: https://github.com/firstfoundation-labs/trantor.git`).
 - **Small-model agentic quality is a ramp.** A 1.5B model is for wiring and local
   experimentation; for frontier-quality coding, front a hosted provider instead
   (`--provider anthropic --base-url … --api-key-env …`). The governance is identical

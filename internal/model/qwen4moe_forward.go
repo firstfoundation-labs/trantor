@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"sync"
 
 	"firstfoundation.si/trantor/internal/qwen4exp"
 )
@@ -26,6 +27,7 @@ type Qwen4MoeGDNLayerParams struct {
 	ConvKernel        int
 	Eps               float32
 	TiledVHeads       bool
+	cpuRows           bool
 	InProjQKV         []float32
 	InProjZ           []float32
 	InProjQKVGate     []float32
@@ -132,6 +134,10 @@ func Qwen4MoeGDNStep(st *Qwen4MoeGDNLayerState, p *Qwen4MoeGDNLayerParams, x []f
 		repeat = 1
 	}
 	core := make([]float32, vDim)
+	if p.cpuRows {
+		qwen4CPURecurrent(st, p, qNorm, kNorm, convOut[2*kDim:], z, b, a, core, repeat, eps)
+		return qwen4Proj(p.Linear, p.OutProjName, p.OutProj, core, p.HiddenSize, vDim)
+	}
 	for h := 0; h < p.NumVHeads; h++ {
 		kh := h / repeat
 		if p.TiledVHeads && p.NumKHeads > 0 {
@@ -723,10 +729,27 @@ func validateQwen4MoeEngineManifest(cfg Config, man map[string]tensorMeta) error
 	return nil
 }
 
+var qwen4ForwardParamsCache sync.Map
+
+func InvalidateQwen4MoeForwardParamsCache(m *Model) {
+	if m != nil {
+		qwen4ForwardParamsCache.Delete(m)
+	}
+}
+
 func (m *Model) buildQwen4MoeForwardParams() (*Qwen4MoeForwardParams, error) {
-	return m.buildQwen4MoeForwardParamsWithRuntime(func(name string, x []float32, outDim, inDim int) []float32 {
+	if m != nil {
+		if v, ok := qwen4ForwardParamsCache.Load(m); ok {
+			return v.(*Qwen4MoeForwardParams), nil
+		}
+	}
+	p, err := m.buildQwen4MoeForwardParamsWithRuntime(func(name string, x []float32, outDim, inDim int) []float32 {
 		return m.residentMatRows(name, x, outDim, inDim)
 	}, nil, nil, nil, false)
+	if err == nil && m != nil && p != nil {
+		qwen4ForwardParamsCache.Store(m, p)
+	}
+	return p, err
 }
 
 func (m *Model) buildQwen4MoeForwardParamsWithLinear(lin Qwen4LinearFunc) (*Qwen4MoeForwardParams, error) {
@@ -1143,13 +1166,25 @@ func (s *Session) ensureQwen4MoeSession() *Qwen4MoeSession {
 		sharedFFN = qwen4BackendSharedFFN(s, actPool)
 		pool = s.M.ensureQwen4ExpertPool(s.Backend)
 	} else {
-		lin = func(name string, x []float32, outDim, inDim int) []float32 {
-			return s.M.residentMatRows(name, x, outDim, inDim)
+		lin = s.M.residentMatRows
+		blin = s.M.qwen4CPUBatchLinear()
+		if blin != nil {
+			lin = s.M.qwen4CPUSingle
 		}
 	}
 	params, err := s.M.buildQwen4MoeForwardParamsWithRuntime(lin, blin, sharedFFN, pool, s.CPUOffloadExperts)
 	if err != nil {
 		panic(err)
+	}
+	if s.Backend == nil && blin != nil {
+		for i := range params.Layers {
+			if gdn := params.Layers[i].GDN; gdn != nil {
+				gdn.cpuRows = true
+			}
+		}
+		if !s.CPUOffloadExperts {
+			s.M.bindQwen4CPUExperts(params)
+		}
 	}
 	sess, err := NewQwen4MoeSession(params)
 	if err != nil {

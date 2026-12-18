@@ -504,6 +504,9 @@ func (s *WeightSource) computeQ4KTensorWork(info TensorInfo, cfg model.Config, w
 }
 
 func (s *WeightSource) computeBatchedMoEExpertWork(info TensorInfo, layer int, proj string, cfg model.Config, loadOpts q4kLoadOptions, innerWorkers int, tw tensorWork) tensorWork {
+	if loadOpts.mappedQwen4Experts && s.mappedQwen4Experts(info, layer, proj, cfg, &tw) {
+		return tw
+	}
 	if loadOpts.expertShardSet && archIsDeepSeek41(cfg.ModelType) &&
 		(info.Type == TensorQ2_K || info.Type == TensorQ3_K) {
 		return s.computeOwnedExpertRange(info, cfg, loadOpts.expertShard)

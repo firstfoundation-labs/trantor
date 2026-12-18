@@ -1,7 +1,7 @@
 package ggufload
 
 import (
-	"encoding/gob"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -48,12 +48,14 @@ type Inkling2SlabManifest struct {
 }
 
 func (m *Inkling2SlabManifest) Encode(w io.Writer) error {
-	return gob.NewEncoder(w).Encode(m)
+	return json.NewEncoder(w).Encode(m)
 }
 
 func DecodeInkling2SlabManifest(r io.Reader) (*Inkling2SlabManifest, error) {
 	var m Inkling2SlabManifest
-	if err := gob.NewDecoder(r).Decode(&m); err != nil {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
 		return nil, err
 	}
 	return &m, nil
@@ -329,7 +331,7 @@ func openInkling2LoopModelSlabPacked(
 	if !inkling2VMMSlabCanServe(m, be, vmm, plan) {
 		return nil, true, nil
 	}
-	packed, exportFD, _, _, manifest, err := openInkling2LoopModelToVMMSlabWithPlan(m, plan, mappedShards, path, sz, mt, sum, be, vmm)
+	packed, exportFD, _, _, manifest, err := openInkling2LoopModelToVMMSlabWithPlan(m, plan, mappedShards, path, sz, mt, sum, be, vmm, false)
 	if err != nil {
 		if _, isCreateErr := err.(*vmmSlabCreateError); isCreateErr {
 			return nil, true, nil
@@ -542,18 +544,66 @@ func openInkling2LoopModelToVMMSlab(m *Inkling2LoopModel, mappedShards []inkling
 	if err != nil {
 		return nil, -1, nil, 0, nil, err
 	}
-	return openInkling2LoopModelToVMMSlabWithPlan(m, plan, mappedShards, path, sz, mt, sum, be, vmm)
+	return openInkling2LoopModelToVMMSlabWithPlan(m, plan, mappedShards, path, sz, mt, sum, be, vmm, true)
 }
 
-func openInkling2LoopModelToVMMSlabWithPlan(m *Inkling2LoopModel, plan *inkling2SlabPlan, mappedShards []inkling2MappedShard, path string, sz, mt int64, sum [32]byte, be compute.Backend, vmm compute.VMMSlabBackend) (*Inkling2LoopModel, int, unsafe.Pointer, int64, *Inkling2SlabManifest, error) {
-	base, alignedBytes, exportFD, err := vmm.CreateVMMSlab(plan.totalBytes)
-	if err != nil {
-		return nil, -1, nil, 0, nil, &vmmSlabCreateError{err: err}
-	}
-	if err = uploadInkling2VMMSlabParallel(vmm, base, plan.items, mappedShards); err != nil {
-		closeInkling2VMMSlabExportFD(be, exportFD)
-		_ = vmm.ReleaseVMMSlab(base, alignedBytes)
-		return nil, -1, nil, 0, nil, err
+func uploadInkling2VMMSlabParallelTransient(
+	upload compute.TransientVMMSlabUpload,
+	items []inkling2SlabUploadItem,
+	mappedShards []inkling2MappedShard,
+) error {
+	cfg := defaultInkling2ParUploadConfig(os.LookupEnv)
+	return parallelPrepareInkling2SlabItems(items, mappedShards, cfg, func(_ int, it inkling2SlabUploadItem, p inkling2PreparedSlabPayload) error {
+		if len(p.mainBytes) > 0 {
+			if err := upload.CopyToSlab(it.entry.Offset, p.mainBytes); err != nil {
+				return err
+			}
+		}
+		if len(p.scaleBytes) > 0 {
+			if err := upload.CopyToSlab(it.entry.ScaleOffset, p.scaleBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func openInkling2LoopModelToVMMSlabWithPlan(m *Inkling2LoopModel, plan *inkling2SlabPlan, mappedShards []inkling2MappedShard, path string, sz, mt int64, sum [32]byte, be compute.Backend, vmm compute.VMMSlabBackend, allowTransient bool) (*Inkling2LoopModel, int, unsafe.Pointer, int64, *Inkling2SlabManifest, error) {
+	tvmm, useTransient := be.(compute.TransientVMMSlabBackend)
+	useTransient = allowTransient && useTransient && tvmm.TransientVMMAvailable()
+
+	var (
+		base         unsafe.Pointer
+		alignedBytes int64
+		exportFD     int
+		err          error
+	)
+	if useTransient {
+		sess, cerr := tvmm.CreateTransientVMMSlab(plan.totalBytes)
+		if cerr != nil {
+			return nil, -1, nil, 0, nil, &vmmSlabCreateError{err: cerr}
+		}
+		alignedBytes = sess.AlignedBytes()
+		exportFD = sess.ExportFD()
+		if err = uploadInkling2VMMSlabParallelTransient(sess, plan.items, mappedShards); err != nil {
+			_ = sess.Detach()
+			closeInkling2VMMSlabExportFD(be, exportFD)
+			return nil, -1, nil, 0, nil, err
+		}
+		if err = sess.Detach(); err != nil {
+			closeInkling2VMMSlabExportFD(be, exportFD)
+			return nil, -1, nil, 0, nil, err
+		}
+	} else {
+		base, alignedBytes, exportFD, err = vmm.CreateVMMSlab(plan.totalBytes)
+		if err != nil {
+			return nil, -1, nil, 0, nil, &vmmSlabCreateError{err: err}
+		}
+		if err = uploadInkling2VMMSlabParallel(vmm, base, plan.items, mappedShards); err != nil {
+			closeInkling2VMMSlabExportFD(be, exportFD)
+			_ = vmm.ReleaseVMMSlab(base, alignedBytes)
+			return nil, -1, nil, 0, nil, err
+		}
 	}
 
 	arena, vecDescs := packHostVecs(m.Weights)
@@ -591,6 +641,9 @@ func openInkling2LoopModelToVMMSlabWithPlan(m *Inkling2LoopModel, plan *inkling2
 		LRUReserveBytes:    plan.lruReserve,
 		FullLayers:         plan.fullLayers,
 		DeviceEntries:      entries,
+	}
+	if useTransient {
+		return m, exportFD, nil, alignedBytes, manifest, nil
 	}
 	if err = bindInkling2SlabEntries(m, be, vmm, base, alignedBytes, entries, placement); err != nil {
 		closeInkling2VMMSlabExportFD(be, exportFD)

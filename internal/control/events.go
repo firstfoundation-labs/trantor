@@ -20,6 +20,8 @@ type AuditEvent struct {
 	Timestamp time.Time     `json:"timestamp"`
 	FromEpoch uint64        `json:"from_epoch"`
 	ToEpoch   uint64        `json:"to_epoch"`
+	Actor     string        `json:"actor,omitempty"`
+	Reason    string        `json:"reason,omitempty"`
 	Trigger   string        `json:"trigger,omitempty"`
 	Detail    string        `json:"detail,omitempty"`
 	Config    ServingConfig `json:"config"`

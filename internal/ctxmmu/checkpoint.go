@@ -896,6 +896,18 @@ func (cm *CheckpointManager) FitPoolFromDevice(cudaFreeBytes int64) int {
 	return FitIntegratedKVPool(cm.pool, cudaFreeBytes)
 }
 
+func (cm *CheckpointManager) ExportPortable(sessionID string, epoch CheckpointEpoch, kvBytes []byte) ([]byte, error) {
+	desc, err := cm.GetCheckpoint(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ExportPortableFromDescriptor(desc, epoch, kvBytes)
+}
+
+func (cm *CheckpointManager) ImportPortable(data []byte, expected CheckpointEpoch, now time.Time) (*PortableRestoreResult, error) {
+	return ImportPortableWithFallback(data, expected, now)
+}
+
 // CheckpointManager returns the CheckpointManager associated with this MMU and its session managers.
 func (m *MMU) CheckpointManager(pool ...*SharedTokenPool) *CheckpointManager {
 	var p *SharedTokenPool

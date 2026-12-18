@@ -28,7 +28,7 @@ var homePageTemplate = template.Must(template.New("gateway-home").Parse(`<!docty
 <a class="card" href="/healthz"><h2>Health</h2><p>Live readiness, engine state, and serving diagnostics.</p><span class="path">GET /healthz</span></a>
 <a class="card" href="/v1/models"><h2>Models</h2><p>OpenAI-compatible model discovery for this gateway.</p><span class="path">GET /v1/models - auth may apply</span></a>
 <a class="card" href="/a2a/v1/agent-card"><h2>Agent</h2><p>Discover the A2A agent, its skills, and its task endpoint.</p><span class="path">GET /a2a/v1/agent-card - local discovery</span></a>
-<a class="card" href="https://github.com/anthony-chaudhary/trantor/blob/main/docs/trantor/openapi.yaml"><h2>API map</h2><p>Open the gateway's machine-readable OpenAPI reference.</p><span class="path">docs/trantor/openapi.yaml</span></a>
+<a class="card" href="https://github.com/firstfoundation-labs/trantor/blob/main/docs/trantor/openapi.yaml"><h2>API map</h2><p>Open the gateway's machine-readable OpenAPI reference.</p><span class="path">docs/trantor/openapi.yaml</span></a>
 {{range .RichDashboards}}<a class="card rich-dashboard" data-dashboard-uid="{{.UID}}" href="/?dashboard=rich&amp;uid={{.UID}}"><h2>{{.Title}}</h2><p>{{.Description}}</p><span class="path">on-demand / {{.Category}}</span></a>{{end}}
 <a class="card" href="/metrics"><h2>Metrics</h2><p>Prometheus counters for requests, cache behavior, and latency.</p><span class="path">GET /metrics - auth may apply</span></a>
 <a class="card" href="/debug/vars"><h2>Diagnostics</h2><p>Runtime counters and bounded operational state.</p><span class="path">GET /debug/vars - auth may apply</span></a>

@@ -4,7 +4,7 @@
 // claude`) can prefer it over the first advertised id when nothing pins the
 // model explicitly.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/routerlaunch):
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/routerlaunch):
 // pure mechanism (credential discovery, /v1/models listing, routing-table
 // read) with no policy and no host assumptions beyond the user home dir.
 // Credential values are never logged.

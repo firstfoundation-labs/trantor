@@ -11,6 +11,7 @@ package compute
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_backend.h"
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -79,6 +80,7 @@ static v41_pfn_nvrtcGetProgramLog p_v41_nvrtcGetProgramLog = NULL;
 static v41_pfn_nvrtcGetErrorString p_v41_nvrtcGetErrorString = NULL;
 
 static struct v41_hr_slot g_v41_hr_slots[TRANTOR_V41_HR_SLOT_COUNT];
+static struct v41_hr_slot g_v41_hr_staged[TRANTOR_V41_HR_SLOT_COUNT];
 static uint32_t g_v41_hr_active_mask = 0;
 static uint64_t g_v41_hr_graph_gen = 0;
 
@@ -198,7 +200,7 @@ static int trantor_v41_hr_nvrtc_compile(
 	return 0;
 }
 
-static int trantor_v41_hr_load_ptx(
+static int trantor_v41_hr_stage_ptx(
 	int slot, const void *image, size_t image_bytes, const char *symbol,
 	int grid_dim, int block_dim, int shared_mem_bytes, char *err_buf, int err_cap) {
 	if (err_buf && err_cap > 0) err_buf[0] = '\0';
@@ -251,23 +253,60 @@ static int trantor_v41_hr_load_ptx(
 		return rc != 0 ? rc : -6;
 	}
 
+	v41_cu_module_t prev_staged = g_v41_hr_staged[slot].mod;
+	if (prev_staged) {
+		if (p_v41_cuCtxSynchronize) {
+			p_v41_cuCtxSynchronize();
+		}
+		if (p_v41_cuModuleUnload) {
+			p_v41_cuModuleUnload(prev_staged);
+		}
+	}
+
+	g_v41_hr_staged[slot].fn = new_fn;
+	g_v41_hr_staged[slot].mod = new_mod;
+	g_v41_hr_staged[slot].grid_dim = grid_dim;
+	g_v41_hr_staged[slot].block_dim = block_dim;
+	g_v41_hr_staged[slot].shared_mem_bytes = shared_mem_bytes;
+	g_v41_hr_staged[slot].launches = 0;
+	g_v41_hr_staged[slot].generation = 0;
+	return 0;
+}
+
+static int trantor_v41_hr_commit_staged(int slot) {
+	if (slot < 0 || slot >= TRANTOR_V41_HR_SLOT_COUNT) return -1;
+	if (!g_v41_hr_staged[slot].mod || !g_v41_hr_staged[slot].fn) return -2;
 	if (p_v41_cuCtxSynchronize) {
 		p_v41_cuCtxSynchronize();
 	}
-
 	v41_cu_module_t old_mod = g_v41_hr_slots[slot].mod;
-	g_v41_hr_slots[slot].fn = new_fn;
-	g_v41_hr_slots[slot].mod = new_mod;
-	g_v41_hr_slots[slot].grid_dim = grid_dim;
-	g_v41_hr_slots[slot].block_dim = block_dim;
-	g_v41_hr_slots[slot].shared_mem_bytes = shared_mem_bytes;
+	g_v41_hr_slots[slot].fn = g_v41_hr_staged[slot].fn;
+	g_v41_hr_slots[slot].mod = g_v41_hr_staged[slot].mod;
+	g_v41_hr_slots[slot].grid_dim = g_v41_hr_staged[slot].grid_dim;
+	g_v41_hr_slots[slot].block_dim = g_v41_hr_staged[slot].block_dim;
+	g_v41_hr_slots[slot].shared_mem_bytes = g_v41_hr_staged[slot].shared_mem_bytes;
 	g_v41_hr_slots[slot].launches = 0;
+	memset(&g_v41_hr_staged[slot], 0, sizeof(g_v41_hr_staged[slot]));
 	uint64_t next_gen = __atomic_add_fetch(&g_v41_hr_graph_gen, 1, __ATOMIC_SEQ_CST);
 	g_v41_hr_slots[slot].generation = next_gen;
 	__atomic_or_fetch(&g_v41_hr_active_mask, (1u << (unsigned int)slot), __ATOMIC_SEQ_CST);
-
 	if (old_mod && p_v41_cuModuleUnload) {
 		p_v41_cuModuleUnload(old_mod);
+	}
+	return 0;
+}
+
+static int trantor_v41_hr_discard_staged(int slot) {
+	if (slot < 0 || slot >= TRANTOR_V41_HR_SLOT_COUNT) return -1;
+	v41_cu_module_t staged_mod = g_v41_hr_staged[slot].mod;
+	memset(&g_v41_hr_staged[slot], 0, sizeof(g_v41_hr_staged[slot]));
+	if (staged_mod) {
+		if (p_v41_cuCtxSynchronize) {
+			p_v41_cuCtxSynchronize();
+		}
+		if (p_v41_cuModuleUnload) {
+			p_v41_cuModuleUnload(staged_mod);
+		}
 	}
 	return 0;
 }
@@ -306,17 +345,14 @@ uint64_t trantor_v41_hr_launches(int slot) {
 	return __atomic_load_n(&g_v41_hr_slots[slot].launches, __ATOMIC_RELAXED);
 }
 
-int trantor_v41_hr_try_mhc(
+static int trantor_v41_hr_launch_mhc(
+	struct v41_hr_slot *s, int count_launch,
 	void *stream,
 	const float *s0, const float *s1, const float *s2, const float *s3,
 	const void *w_mix, const void *attn_norm, const float *carry_pre,
 	float *tmp_buf, float *out_normed,
 	int hidden_size, float rms_eps, int norm_dtype) {
-	if (__builtin_expect((__atomic_load_n(&g_v41_hr_active_mask, __ATOMIC_ACQUIRE) & (1u << TRANTOR_V41_HR_SLOT_MHC)) == 0, 1)) {
-		return 0;
-	}
-	struct v41_hr_slot *s = &g_v41_hr_slots[TRANTOR_V41_HR_SLOT_MHC];
-	if (!s->fn || !p_v41_cuLaunchKernel) return 0;
+	if (!s || !s->fn || !p_v41_cuLaunchKernel) return 0;
 	unsigned int grid_x = s->grid_dim > 0 ? (unsigned int)s->grid_dim : 25u;
 	unsigned int block_x = s->block_dim > 0 ? (unsigned int)s->block_dim : 256u;
 	void *params[] = {
@@ -329,7 +365,63 @@ int trantor_v41_hr_try_mhc(
 		s->fn, grid_x, 1, 1, block_x, 1, 1,
 		(unsigned int)s->shared_mem_bytes, stream, params, NULL);
 	if (rc != 0) return -1;
-	__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
+	if (count_launch) {
+		__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
+	}
+	return 1;
+}
+
+int trantor_v41_hr_try_mhc(
+	void *stream,
+	const float *s0, const float *s1, const float *s2, const float *s3,
+	const void *w_mix, const void *attn_norm, const float *carry_pre,
+	float *tmp_buf, float *out_normed,
+	int hidden_size, float rms_eps, int norm_dtype) {
+	if (__builtin_expect((__atomic_load_n(&g_v41_hr_active_mask, __ATOMIC_ACQUIRE) & (1u << TRANTOR_V41_HR_SLOT_MHC)) == 0, 1)) {
+		return 0;
+	}
+	return trantor_v41_hr_launch_mhc(
+		&g_v41_hr_slots[TRANTOR_V41_HR_SLOT_MHC], 1, stream,
+		s0, s1, s2, s3, w_mix, attn_norm, carry_pre, tmp_buf, out_normed,
+		hidden_size, rms_eps, norm_dtype);
+}
+
+int trantor_v41_hr_try_mhc_staged(
+	void *stream,
+	const float *s0, const float *s1, const float *s2, const float *s3,
+	const void *w_mix, const void *attn_norm, const float *carry_pre,
+	float *tmp_buf, float *out_normed,
+	int hidden_size, float rms_eps, int norm_dtype) {
+	return trantor_v41_hr_launch_mhc(
+		&g_v41_hr_staged[TRANTOR_V41_HR_SLOT_MHC], 0, stream,
+		s0, s1, s2, s3, w_mix, attn_norm, carry_pre, tmp_buf, out_normed,
+		hidden_size, rms_eps, norm_dtype);
+}
+
+static int trantor_v41_hr_launch_attn(
+	struct v41_hr_slot *s, int count_launch,
+	void *stream,
+	const float *q, const float *kv_bank, const int *rowidx, const int *counts,
+	const float *sink, float *out,
+	int num_tokens, int num_heads, int head_dim, int max_k, float scale,
+	const float *win_bank, int start_pos, int win_cap, const int *d_pos,
+	unsigned int default_smem_bytes) {
+	if (!s || !s->fn || !p_v41_cuLaunchKernel || num_heads <= 0 || num_tokens <= 0) return 0;
+	unsigned int block_x = s->block_dim > 0 ? (unsigned int)s->block_dim : 128u;
+	unsigned int smem = s->shared_mem_bytes > 0 ? (unsigned int)s->shared_mem_bytes : default_smem_bytes;
+	void *params[] = {
+		(void *)&q, (void *)&kv_bank, (void *)&rowidx, (void *)&counts,
+		(void *)&sink, (void *)&out,
+		&num_tokens, &num_heads, &head_dim, &max_k, &scale,
+		(void *)&win_bank, &start_pos, &win_cap, (void *)&d_pos
+	};
+	v41_cu_result_t rc = p_v41_cuLaunchKernel(
+		s->fn, (unsigned int)num_heads, (unsigned int)num_tokens, 1,
+		block_x, 1, 1, smem, stream, params, NULL);
+	if (rc != 0) return -1;
+	if (count_launch) {
+		__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
+	}
 	return 1;
 }
 
@@ -343,21 +435,58 @@ int trantor_v41_hr_try_attn(
 	if (__builtin_expect((__atomic_load_n(&g_v41_hr_active_mask, __ATOMIC_ACQUIRE) & (1u << TRANTOR_V41_HR_SLOT_ATTN)) == 0, 1)) {
 		return 0;
 	}
-	struct v41_hr_slot *s = &g_v41_hr_slots[TRANTOR_V41_HR_SLOT_ATTN];
-	if (!s->fn || !p_v41_cuLaunchKernel || num_heads <= 0 || num_tokens <= 0) return 0;
-	unsigned int block_x = s->block_dim > 0 ? (unsigned int)s->block_dim : 128u;
-	unsigned int smem = s->shared_mem_bytes > 0 ? (unsigned int)s->shared_mem_bytes : default_smem_bytes;
+	return trantor_v41_hr_launch_attn(
+		&g_v41_hr_slots[TRANTOR_V41_HR_SLOT_ATTN], 1, stream,
+		q, kv_bank, rowidx, counts, sink, out,
+		num_tokens, num_heads, head_dim, max_k, scale,
+		win_bank, start_pos, win_cap, d_pos, default_smem_bytes);
+}
+
+int trantor_v41_hr_try_attn_staged(
+	void *stream,
+	const float *q, const float *kv_bank, const int *rowidx, const int *counts,
+	const float *sink, float *out,
+	int num_tokens, int num_heads, int head_dim, int max_k, float scale,
+	const float *win_bank, int start_pos, int win_cap, const int *d_pos,
+	unsigned int default_smem_bytes) {
+	return trantor_v41_hr_launch_attn(
+		&g_v41_hr_staged[TRANTOR_V41_HR_SLOT_ATTN], 0, stream,
+		q, kv_bank, rowidx, counts, sink, out,
+		num_tokens, num_heads, head_dim, max_k, scale,
+		win_bank, start_pos, win_cap, d_pos, default_smem_bytes);
+}
+
+static int trantor_v41_hr_launch_moe_res(
+	struct v41_hr_slot *s, int count_launch,
+	void *stream,
+	int fmt,
+	const uint8_t *const *d_expert_w1,
+	const uint8_t *const *d_expert_w3,
+	const uint8_t *const *d_expert_w2,
+	int hidden_size, int moe_inter_size, int top_k, int num_tokens, int num_experts,
+	const float *d_ffn_in, const int *d_topk_ids, const float *d_topk_wts,
+	float *d_qd, signed char *d_qq, float *d_h, float *d_hqd, signed char *d_hqq,
+	float *d_routed_out,
+	float swiglu_limit) {
+	if (!s || !s->fn || !p_v41_cuLaunchKernel || num_tokens <= 0 || top_k <= 0) return 0;
+	unsigned int grid_x = s->grid_dim > 0 ? (unsigned int)s->grid_dim : (unsigned int)(num_tokens * top_k);
+	unsigned int block_x = s->block_dim > 0 ? (unsigned int)s->block_dim : 256u;
 	void *params[] = {
-		(void *)&q, (void *)&kv_bank, (void *)&rowidx, (void *)&counts,
-		(void *)&sink, (void *)&out,
-		&num_tokens, &num_heads, &head_dim, &max_k, &scale,
-		(void *)&win_bank, &start_pos, &win_cap, (void *)&d_pos
+		&fmt,
+		(void *)&d_expert_w1, (void *)&d_expert_w3, (void *)&d_expert_w2,
+		&hidden_size, &moe_inter_size, &top_k, &num_tokens, &num_experts,
+		(void *)&d_ffn_in, (void *)&d_topk_ids, (void *)&d_topk_wts,
+		(void *)&d_qd, (void *)&d_qq, (void *)&d_h, (void *)&d_hqd, (void *)&d_hqq,
+		(void *)&d_routed_out,
+		&swiglu_limit
 	};
 	v41_cu_result_t rc = p_v41_cuLaunchKernel(
-		s->fn, (unsigned int)num_heads, (unsigned int)num_tokens, 1,
-		block_x, 1, 1, smem, stream, params, NULL);
+		s->fn, grid_x, 1, 1, block_x, 1, 1,
+		(unsigned int)s->shared_mem_bytes, stream, params, NULL);
 	if (rc != 0) return -1;
-	__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
+	if (count_launch) {
+		__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
+	}
 	return 1;
 }
 
@@ -370,28 +499,36 @@ int trantor_v41_hr_try_moe_res(
 	int hidden_size, int moe_inter_size, int top_k, int num_tokens, int num_experts,
 	const float *d_ffn_in, const int *d_topk_ids, const float *d_topk_wts,
 	float *d_qd, signed char *d_qq, float *d_h, float *d_hqd, signed char *d_hqq,
-	float *d_routed_out) {
+	float *d_routed_out,
+	float swiglu_limit) {
 	if (__builtin_expect((__atomic_load_n(&g_v41_hr_active_mask, __ATOMIC_ACQUIRE) & (1u << TRANTOR_V41_HR_SLOT_MOE_RES)) == 0, 1)) {
 		return 0;
 	}
-	struct v41_hr_slot *s = &g_v41_hr_slots[TRANTOR_V41_HR_SLOT_MOE_RES];
-	if (!s->fn || !p_v41_cuLaunchKernel || num_tokens <= 0 || top_k <= 0) return 0;
-	unsigned int grid_x = s->grid_dim > 0 ? (unsigned int)s->grid_dim : (unsigned int)(num_tokens * top_k);
-	unsigned int block_x = s->block_dim > 0 ? (unsigned int)s->block_dim : 256u;
-	void *params[] = {
-		&fmt,
-		(void *)&d_expert_w1, (void *)&d_expert_w3, (void *)&d_expert_w2,
-		&hidden_size, &moe_inter_size, &top_k, &num_tokens, &num_experts,
-		(void *)&d_ffn_in, (void *)&d_topk_ids, (void *)&d_topk_wts,
-		(void *)&d_qd, (void *)&d_qq, (void *)&d_h, (void *)&d_hqd, (void *)&d_hqq,
-		(void *)&d_routed_out
-	};
-	v41_cu_result_t rc = p_v41_cuLaunchKernel(
-		s->fn, grid_x, 1, 1, block_x, 1, 1,
-		(unsigned int)s->shared_mem_bytes, stream, params, NULL);
-	if (rc != 0) return -1;
-	__atomic_add_fetch(&s->launches, 1, __ATOMIC_RELAXED);
-	return 1;
+	return trantor_v41_hr_launch_moe_res(
+		&g_v41_hr_slots[TRANTOR_V41_HR_SLOT_MOE_RES], 1, stream, fmt,
+		d_expert_w1, d_expert_w3, d_expert_w2,
+		hidden_size, moe_inter_size, top_k, num_tokens, num_experts,
+		d_ffn_in, d_topk_ids, d_topk_wts,
+		d_qd, d_qq, d_h, d_hqd, d_hqq, d_routed_out, swiglu_limit);
+}
+
+int trantor_v41_hr_try_moe_res_staged(
+	void *stream,
+	int fmt,
+	const uint8_t *const *d_expert_w1,
+	const uint8_t *const *d_expert_w3,
+	const uint8_t *const *d_expert_w2,
+	int hidden_size, int moe_inter_size, int top_k, int num_tokens, int num_experts,
+	const float *d_ffn_in, const int *d_topk_ids, const float *d_topk_wts,
+	float *d_qd, signed char *d_qq, float *d_h, float *d_hqd, signed char *d_hqq,
+	float *d_routed_out,
+	float swiglu_limit) {
+	return trantor_v41_hr_launch_moe_res(
+		&g_v41_hr_staged[TRANTOR_V41_HR_SLOT_MOE_RES], 0, stream, fmt,
+		d_expert_w1, d_expert_w3, d_expert_w2,
+		hidden_size, moe_inter_size, top_k, num_tokens, num_experts,
+		d_ffn_in, d_topk_ids, d_topk_wts,
+		d_qd, d_qq, d_h, d_hqd, d_hqq, d_routed_out, swiglu_limit);
 }
 */
 import "C"
@@ -399,6 +536,7 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"unsafe"
@@ -422,6 +560,11 @@ func (b *v41HRCUDABackend) compileNVRTC(src []byte, arch string) ([]byte, error)
 	b.nvrtcMu.Unlock()
 	if avail == 0 {
 		return nil, ErrV41NVRTCUnavailable
+	}
+	if strings.TrimSpace(arch) == "" {
+		if det, err := ensureCUDADeviceForHotReload(); err == nil && det != "" {
+			arch = det
+		}
 	}
 	cSrc := C.CString(string(src))
 	defer C.free(unsafe.Pointer(cSrc))
@@ -461,11 +604,14 @@ func (b *v41HRCUDABackend) compileNVRTC(src []byte, arch string) ([]byte, error)
 	return C.GoBytes(unsafe.Pointer(outPTX), C.int(outLen)), nil
 }
 
-func (b *v41HRCUDABackend) loadPTX(slot int, ptx []byte, symbol string, gridDim, blockDim, sharedMemBytes int) error {
+func (b *v41HRCUDABackend) stagePTX(slot int, ptx []byte, symbol string, gridDim, blockDim, sharedMemBytes int) error {
+	if _, err := ensureCUDADeviceForHotReload(); err != nil {
+		return err
+	}
 	cSym := C.CString(symbol)
 	defer C.free(unsafe.Pointer(cSym))
 	var errBuf [512]C.char
-	rc := C.trantor_v41_hr_load_ptx(
+	rc := C.trantor_v41_hr_stage_ptx(
 		C.int(slot),
 		unsafe.Pointer(&ptx[0]),
 		C.size_t(len(ptx)),
@@ -477,7 +623,21 @@ func (b *v41HRCUDABackend) loadPTX(slot int, ptx []byte, symbol string, gridDim,
 		C.int(len(errBuf)),
 	)
 	if rc != 0 {
-		return fmt.Errorf("v41 hot-reload load_ptx failed (code %d): %s", int(rc), C.GoString(&errBuf[0]))
+		return fmt.Errorf("v41 hot-reload stage_ptx failed (code %d): %s", int(rc), C.GoString(&errBuf[0]))
+	}
+	return nil
+}
+
+func (b *v41HRCUDABackend) commitStaged(slot int) error {
+	if rc := C.trantor_v41_hr_commit_staged(C.int(slot)); rc != 0 {
+		return fmt.Errorf("v41 hot-reload commit_staged failed (code %d)", int(rc))
+	}
+	return nil
+}
+
+func (b *v41HRCUDABackend) discardStaged(slot int) error {
+	if rc := C.trantor_v41_hr_discard_staged(C.int(slot)); rc != 0 {
+		return fmt.Errorf("v41 hot-reload discard_staged failed (code %d)", int(rc))
 	}
 	return nil
 }
@@ -497,6 +657,42 @@ func (b *v41HRCUDABackend) graphGeneration() uint64 {
 	return uint64(C.trantor_v41_hr_generation())
 }
 
-func (b *v41HRCUDABackend) evalParityAndBench(_ context.Context, _ int, _ V41HotReloadRequest) (V41HotReloadEvalResult, error) {
-	return V41HotReloadEvalResult{}, nil
+func (b *v41HRCUDABackend) evalParityAndBench(_ context.Context, slot int, req V41HotReloadRequest) (V41HotReloadEvalResult, error) {
+	if _, err := ensureCUDADeviceForHotReload(); err != nil {
+		return V41HotReloadEvalResult{}, err
+	}
+	iters := req.BenchmarkIters
+	if iters <= 0 {
+		iters = 10
+	}
+	var maxDiff, baseUs, candUs C.double
+	var errBuf [512]C.char
+	cudaMu.Lock()
+	rc := C.trantor_v41_hr_eval_slot(
+		C.int(slot),
+		C.int(iters),
+		&maxDiff,
+		&baseUs,
+		&candUs,
+		&errBuf[0],
+		C.int(len(errBuf)),
+	)
+	cudaMu.Unlock()
+	if rc != 0 {
+		msg := strings.TrimSpace(C.GoString(&errBuf[0]))
+		if msg == "" {
+			msg = fmt.Sprintf("trantor_v41_hr_eval_slot failed (code %d)", int(rc))
+		}
+		return V41HotReloadEvalResult{}, fmt.Errorf("v41 hot-reload eval failed: %s", msg)
+	}
+	diff := float64(maxDiff)
+	tol := req.parityTolerance()
+	passed := !math.IsNaN(diff) && !math.IsInf(diff, 0) && diff <= tol
+	return V41HotReloadEvalResult{
+		ParityChecked: true,
+		ParityPassed:  passed,
+		MaxAbsDiff:    diff,
+		BaselineUs:    float64(baseUs),
+		SwappedUs:     float64(candUs),
+	}, nil
 }

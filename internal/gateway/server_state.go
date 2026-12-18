@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"firstfoundation.si/trantor/internal/researcharm"
 	"firstfoundation.si/trantor/internal/rungobs"
 	"firstfoundation.si/trantor/internal/session"
+	"firstfoundation.si/trantor/internal/toolgrammar"
 	"firstfoundation.si/trantor/internal/toolplugin"
 	"firstfoundation.si/trantor/pkg/remotemaint"
 	"firstfoundation.si/trantor/pkg/turncost"
@@ -281,6 +283,10 @@ type Server struct {
 	serveStatusProvider          func() ServeStatusSnapshot
 	responsesContinuationOnce    sync.Once
 	responsesContinuations       *responsesContinuationStore
+	grammarRegistryOnce          sync.Once
+	grammarRegistry              *toolgrammar.LiveRegistry
+	checkpointEpochMu            sync.RWMutex
+	checkpointEpoch              ctxmmu.CheckpointEpoch
 	remoteMaintenanceMu          sync.RWMutex
 	remoteMaintenanceAuthority   remotemaint.Authority
 
@@ -298,11 +304,16 @@ type Server struct {
 	policyRuntime             *policy.Runtime
 	loopDepthRule             atomic.Pointer[policy.LoopDepthRule]
 	defaultReasoningEffort    string
+	thinkingAnswerReserve     int
 	keyset                    *keyset
+	liveKeyset                LiveKeyset
+	keysetSwapped             atomic.Bool
 	exposeUpstreamErrorDetail bool
 	denialRecoveryOff         bool
 	upstreamBadRequestNotify  func(detail string)
 	upstreamFailureObserver   func(UpstreamFailureReceipt)
+	serverName                string
+	mcpToolNames              string
 	version                   string
 	httpDrainTimeout          time.Duration
 	logf                      func(format string, args ...any)
@@ -395,6 +406,11 @@ type Server struct {
 
 	accountRehomeMu sync.Mutex
 	accountRehomeFn func(reason string) (AccountRehome, error)
+
+	modelAliases           *ModelAliasTable
+	keyringHeadroomMu      sync.RWMutex
+	keyringHeadroomFn      func(context.Context) *KeyringHeadroom
+	modelKeyringHeadroomFn func(context.Context, string) *KeyringHeadroom
 
 	planner                    agent.Planner
 	kvStatsMu                  sync.Mutex
@@ -596,6 +612,7 @@ type Server struct {
 	warmupBlockCapacity   *kvbudget.WarmupBlockCapacity
 	warmupReserveFraction float64
 	maxTotalTokens        int
+	maxTotalTokensAtomic  atomic.Int64
 
 	tokenRateGate *TokenRateGate
 
@@ -738,4 +755,18 @@ func (s *Server) redirectLimiter() *callavoid.ClassRedirectLimiter {
 		return fresh
 	}
 	return s.redirectLimiters.Load()
+}
+
+func (s *Server) mcpServerName() string {
+	if s != nil && strings.TrimSpace(s.serverName) != "" {
+		return strings.TrimSpace(s.serverName)
+	}
+	return DefaultMCPServerName
+}
+
+func (s *Server) mcpControlServerName() string {
+	if s.mcpServerName() == "trantor-gateway" {
+		return "trantor-serve-control"
+	}
+	return "trantor-serve-control"
 }

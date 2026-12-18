@@ -557,10 +557,14 @@ func (s *Session) q4kGroupDispatch(names []string, xf []float32, outs []int) [][
 }
 
 func (s *Session) q4kFusedMLP(gateName, upName, downName string, x []float32) []float32 {
+	return s.q4kFusedMLPWithActivation(gateName, upName, downName, x, metalgemm.ActivationSiLU)
+}
+
+func (s *Session) q4kFusedMLPWithActivation(gateName, upName, downName string, x []float32, act metalgemm.FusedActivation) []float32 {
 	if s.M.prism != nil {
 		return nil
 	}
-	if !s.MetalQ4K || !metalgemm.Available() {
+	if !s.MetalQ4K || !metalgemm.Available() || !act.Valid() {
 		return nil
 	}
 	gt, ut := s.M.q4kw[gateName], s.M.q4kw[upName]
@@ -572,7 +576,7 @@ func (s *Session) q4kFusedMLP(gateName, upName, downName string, x []float32) []
 	if gw == nil || uw == nil {
 		return nil
 	}
-	// Down is Q4_K-resident → the all-Q4_K fused path (unchanged).
+	// Down is Q4_K-resident → the all-Q4_K fused path.
 	if dt := s.M.q4kw[downName]; dt != nil {
 		dw := s.M.metalQ4KWeight(downName, dt)
 		if dw == nil {
@@ -582,7 +586,7 @@ func (s *Session) q4kFusedMLP(gateName, upName, downName string, x []float32) []
 		ok := false
 		var stall error
 		s.metalExecution(metalgemm.ExecutionQ4KFusedMLP, func(observation *metalgemm.ExecutionObservation) {
-			ok, stall = metalgemm.FusedMLPWithEventsErr(gw, uw, dw, x, y, observation)
+			ok, stall = metalgemm.FusedMLPWithActivationWithEventsErr(gw, uw, dw, x, y, act, observation)
 		})
 		if metalgemm.IsMetalCommandBufferStall(stall) || !ok {
 			s.recordMetalFallback(MetalFallbackFusedMLPDispatch)
@@ -598,7 +602,7 @@ func (s *Session) q4kFusedMLP(gateName, upName, downName string, x []float32) []
 		y := make([]float32, dq.out)
 		ok := false
 		s.metalExecution(metalgemm.ExecutionQ4KFusedMLPQ6Down, func(observation *metalgemm.ExecutionObservation) {
-			ok = metalgemm.FusedMLPQ6DownWithEvents(gw, uw, dw, x, y, observation)
+			ok = metalgemm.FusedMLPQ6DownWithActivationWithEvents(gw, uw, dw, x, y, act, observation)
 		})
 		if !ok {
 			s.recordMetalFallback(MetalFallbackFusedMLPQ6DownDispatch)

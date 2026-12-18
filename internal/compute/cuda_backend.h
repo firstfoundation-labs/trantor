@@ -1268,6 +1268,8 @@ size_t fcuda_vmm_granularity(void);
 int fcuda_vmm_slab_create(size_t bytes, void **base_ptr, int *export_fd);
 int fcuda_vmm_slab_import(int export_fd, size_t bytes, void **base_ptr);
 int fcuda_vmm_slab_release(void *base_ptr, size_t bytes);
+int fcuda_vmm_slab_set_readonly(void *base_ptr, size_t bytes);
+int fcuda_vmm_reserve_va(size_t bytes, size_t align, void **base_ptr);
 int fcuda_vmm_h2d_copy(void *dst_device, const void *src_host, size_t bytes);
 int fcuda_slab_pinned_alloc(size_t bytes, void **host_ptr);
 void fcuda_slab_pinned_free(void *host_ptr);
@@ -1317,6 +1319,7 @@ int fcuda_hotreload_unload(int slot);
 uint64_t fcuda_hotreload_launches(int slot);
 void fcuda_hotreload_reset_launches(int slot);
 int fcuda_hotreload_active(int slot);
+int fcuda_hotreload_func_attrs(int slot, int *local_bytes, int *num_regs, int *shared_bytes);
 int fcuda_hotreload_try_ple_hash(
     const int64_t *input_ids, const int64_t *ngram_context,
     const int32_t *cu_seqlens, const int64_t *multipliers,
@@ -1458,6 +1461,7 @@ int trantor_v41_cuda_engine_prefill_slot(trantor_v41_cuda_engine *eng, int slot,
 int trantor_v41_cuda_engine_verify_slot(trantor_v41_cuda_engine *eng, int slot, const int32_t *token_ids, int num_tokens, int start_pos, float *out_logits);
 int trantor_v41_cuda_engine_rewind_slot(trantor_v41_cuda_engine *eng, int slot, int new_pos);
 int trantor_v41_cuda_engine_decode_batch(trantor_v41_cuda_engine *eng, const int *slots, const int32_t *token_ids, const int *positions, int batch_size, float *out_logits);
+int trantor_v41_hr_eval_slot(int slot, int iters, double *out_max_abs_diff, double *out_base_us, double *out_cand_us, char *err_buf, int err_cap);
 
 #ifdef __cplusplus
 }

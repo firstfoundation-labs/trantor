@@ -133,3 +133,10 @@ func hasFloor(floors []string, target string) bool {
 	}
 	return false
 }
+
+func (m *PolicyMask) ApplyFactoredBitmask(phase DecodePhase, dst, factoredMask []int32, forcedStop int) ([]int32, error) {
+	if m == nil || int(phase) < 0 || int(phase) >= len(m.masks) {
+		return nil, ErrBitmaskShapeMismatch
+	}
+	return IngestFactoredBitmask(dst, m.masks[phase], factoredMask, m.vocabSize, forcedStop)
+}

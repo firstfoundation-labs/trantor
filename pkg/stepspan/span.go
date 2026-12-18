@@ -34,6 +34,8 @@ const (
 	ToolCall      Kind = "tool_call"
 	LLMCall       Kind = "llm_call"
 	Adjudicate    Kind = "adjudicate"
+	SystemInject  Kind = "system_inject"
+	UserInput     Kind = "user_input"
 	Plan          Kind = "plan"
 	PlanStep      Kind = "plan_step"
 	Observe       Kind = "observe"
@@ -63,7 +65,7 @@ func Kinds(p Plane) []Kind {
 	case Ops:
 		return []Kind{Run, Wave, Spawn, Invocation}
 	case Agent:
-		return []Kind{Turn, ToolCall, LLMCall, Adjudicate}
+		return []Kind{Turn, ToolCall, LLMCall, Adjudicate, SystemInject, UserInput}
 	case Planner:
 		return []Kind{Plan, PlanStep, Observe, Replan}
 	case Router:

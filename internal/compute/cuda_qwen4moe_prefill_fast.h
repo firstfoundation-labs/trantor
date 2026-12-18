@@ -43,12 +43,20 @@ int fcuda_qwen4moe_moe_q4k_ptrs_prefill_grouped_f32(
     const void *d_gate_ptrs, const void *d_up_ptrs, const void *d_down_ptrs,
     const float *d_gate_logits, const float *d_x, float *d_moe_out,
     int P, int num_experts, int top_k, int norm_topk, int inter, int hidden);
+int fcuda_qwen4moe_moe_q4k_mapped_lru_batch_f32(
+    int layer,
+    const uint8_t *gate_mapped, const uint8_t *up_mapped, const uint8_t *down_mapped,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    const float *d_gate_logits, const float *d_x, float *d_moe_out,
+    int P, int num_experts, int top_k, int norm_topk, int inter, int hidden);
 int fcuda_qwen4moe_layer_prefetch_init(int num_experts, size_t gate_stride, size_t up_stride, size_t down_stride);
 void fcuda_qwen4moe_layer_prefetch_close(void);
 int fcuda_qwen4moe_layer_prefetch_begin(int buf_idx, const uint8_t *g_mapped, const uint8_t *u_mapped, const uint8_t *d_mapped);
+int fcuda_qwen4moe_layer_prefetch_begin_lru(int buf_idx, int layer, const uint8_t *g_mapped, const uint8_t *u_mapped, const uint8_t *d_mapped);
 int fcuda_qwen4moe_layer_prefetch_wait(int buf_idx);
 int fcuda_qwen4moe_layer_prefetch_mark_done(int buf_idx);
 int fcuda_qwen4moe_layer_prefetch_slabs(int buf_idx, const uint8_t **g_out, const uint8_t **u_out, const uint8_t **d_out);
+int fcuda_qwen4moe_layer_prefetch_ptrs(int buf_idx, const void **g_ptrs_out, const void **u_ptrs_out, const void **d_ptrs_out);
 int fcuda_qwen4moe_q8_matmul_prefill_f32(const int8_t *dCodes, const float *dScales, const float *dX, float *dY, int out, int in, int P, int block);
 int fcuda_qwen4moe_q8_matmul_prefill_reuse_f32(const int8_t *dCodes, const float *dScales, const float *dX, float *dY, int out, int in, int P, int block, int reuse_q8);
 int fcuda_qwen4moe_broadcast_streams_batch_f32(const float *embed, float *streams, int P, int hc_count, int hidden);

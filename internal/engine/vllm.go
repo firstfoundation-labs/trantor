@@ -18,7 +18,6 @@ import (
 
 	"firstfoundation.si/trantor/internal/abi"
 	"firstfoundation.si/trantor/internal/cachemeta"
-	"firstfoundation.si/trantor/internal/metrics"
 
 	"firstfoundation.si/trantor/internal/strmatch"
 
@@ -1162,7 +1161,7 @@ func parsePromMetricSample(line string) (promMetricSample, bool) {
 	labels := map[string]string{}
 	if i := strings.IndexByte(name, '{'); i >= 0 {
 		if j := strings.LastIndexByte(name, '}'); j > i {
-			if parsed, ok := metrics.ParsePromLabels(name[i+1 : j]); ok {
+			if parsed, ok := parsePromLabels(name[i+1 : j]); ok {
 				labels = parsed
 			}
 		}
@@ -1173,6 +1172,60 @@ func parsePromMetricSample(line string) (promMetricSample, bool) {
 		return promMetricSample{}, false
 	}
 	return promMetricSample{name: name, labels: labels, value: v}, true
+}
+
+func parsePromLabels(value string) (map[string]string, bool) {
+	labels := map[string]string{}
+	for strings.TrimSpace(value) != "" {
+		value = strings.TrimLeft(value, " \t,")
+		equal := strings.IndexByte(value, '=')
+		if equal <= 0 {
+			return nil, false
+		}
+		key := strings.TrimSpace(value[:equal])
+		value = strings.TrimLeft(value[equal+1:], " \t")
+		if !strings.HasPrefix(value, `"`) {
+			return nil, false
+		}
+		decoded, consumed, ok := parsePromQuotedLabel(value)
+		if !ok {
+			return nil, false
+		}
+		labels[key] = decoded
+		value = value[consumed:]
+	}
+	return labels, true
+}
+
+func parsePromQuotedLabel(s string) (string, int, bool) {
+	var b strings.Builder
+	escaped := false
+	for i, r := range s {
+		if i == 0 {
+			continue
+		}
+		if escaped {
+			switch r {
+			case 'n':
+				b.WriteByte('\n')
+			case '\\', '"':
+				b.WriteRune(r)
+			default:
+				b.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '"' {
+			return b.String(), i + 1, true
+		}
+		b.WriteRune(r)
+	}
+	return "", 0, false
 }
 
 // Prometheus renders normalized metrics. The values are relabeled as trantor_serving_*

@@ -208,3 +208,229 @@ extern "C" int fcuda_certified_q5_filter(const float *x, const void *ds4, const 
         shortlist<<<grid, threads, 0, g_stream>>>(approx, (const norms *)w, (norms *)xn, cut, ids, counts, capacity));
     return (int)cudaGetLastError();
 }
+
+// Draft-only hybrid 32K vocab shortlist (24K static + 8K dynamic) with
+// 1/4-dim activation-guided 4-bit first-pass and top-256 exact BF16 rescore.
+// Main model unembed precision and full 200,058 vocab remain unchanged.
+namespace trantor_draft_shortlist {
+constexpr int full_vocab = trantor_cert_q5::active_vocab;
+constexpr int static_slots = 24576;
+constexpr int dynamic_slots = 8192;
+constexpr int max_shortlist = static_slots + dynamic_slots;
+constexpr int rescore_topk = 256;
+constexpr int q4_group_size = 32;
+constexpr int threads = 256;
+
+__device__ __forceinline__ float bf16_bits_to_f32(unsigned short bits) {
+    return __uint_as_float(((unsigned int)bits) << 16);
+}
+
+__device__ __forceinline__ float dequant_q4_elem(const unsigned char *row_q4, const float *row_scales, int col) {
+    const unsigned char packed = row_q4[col >> 1];
+    const int nib = (int)((packed >> ((col & 1) << 2)) & 0x0Fu) - 8;
+    return (float)nib * row_scales[col >> 5];
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    for (int dx = 16; dx; dx >>= 1) v += __shfl_down_sync(0xffffffffu, v, dx);
+    return v;
+}
+
+__device__ __forceinline__ int warp_sum_i32(int v) {
+    for (int dx = 16; dx; dx >>= 1) v += __shfl_down_sync(0xffffffffu, v, dx);
+    return v;
+}
+
+__device__ __forceinline__ unsigned int mag_key(float v) {
+    return isfinite(v) ? __float_as_uint(fabsf(v)) : 0x7f7fffffu;
+}
+
+__device__ __forceinline__ unsigned int score_key(float v) {
+    return isfinite(v) ? trantor_cert_q5::float_key(v) : 0u;
+}
+
+__global__ void select_top_quarter_channels(const float *x, int hidden, int active_k,
+                                            int *active_idx, float *active_val) {
+    __shared__ int warp_counts[threads / 32];
+    __shared__ int total_ge;
+    __shared__ int write_pos;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    unsigned long long lo = 0ull, hi = 0x7f7fffffull;
+    while (lo < hi) {
+        const unsigned int mid = (unsigned int)((lo + hi + 1ull) >> 1);
+        int local = 0;
+        for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+            if (mag_key(x[c]) >= mid) ++local;
+        }
+        local = warp_sum_i32(local);
+        if (lane == 0) warp_counts[warp] = local;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int sum = 0;
+            for (int w = 0; w < threads / 32; ++w) sum += warp_counts[w];
+            total_ge = sum;
+        }
+        __syncthreads();
+        if (total_ge >= active_k) lo = mid;
+        else hi = mid - 1ull;
+    }
+    const unsigned int thresh = (unsigned int)lo;
+    if (threadIdx.x == 0) write_pos = 0;
+    __syncthreads();
+
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+        if (mag_key(x[c]) > thresh) {
+            const int pos = atomicAdd(&write_pos, 1);
+            if (pos < active_k) {
+                active_idx[pos] = c;
+                active_val[pos] = x[c];
+            }
+        }
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+        if (mag_key(x[c]) == thresh) {
+            const int pos = atomicAdd(&write_pos, 1);
+            if (pos < active_k) {
+                active_idx[pos] = c;
+                active_val[pos] = x[c];
+            }
+        }
+    }
+}
+
+__global__ void first_pass_q4_shortlist(const unsigned char *w_q4, const float *w_scales,
+                                        const int *shortlist_ids, int shortlist_len,
+                                        const int *active_idx, const float *active_val, int active_k,
+                                        int vocab, int hidden, float *shortlist_scores) {
+    const int s = blockIdx.x * (threads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (s >= shortlist_len) return;
+    const int tok = shortlist_ids[s];
+    if (tok < 0 || tok >= vocab) {
+        if (lane == 0) shortlist_scores[s] = -3.402823466e+38F;
+        return;
+    }
+    const int row_q4_bytes = (hidden + 1) >> 1;
+    const int num_groups = (hidden + q4_group_size - 1) / q4_group_size;
+    const unsigned char *row_q4 = w_q4 + (size_t)tok * row_q4_bytes;
+    const float *row_scales = w_scales + (size_t)tok * num_groups;
+    float acc = 0.0f;
+    for (int i = lane; i < active_k; i += 32) {
+        const int c = active_idx[i];
+        acc += dequant_q4_elem(row_q4, row_scales, c) * active_val[i];
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0) shortlist_scores[s] = acc;
+}
+
+__global__ void select_top256_candidates(const int *shortlist_ids, const float *shortlist_scores,
+                                         int shortlist_len, int top_k,
+                                         int *cand_ids, int *cand_count) {
+    if (shortlist_len <= top_k) {
+        for (int s = threadIdx.x; s < shortlist_len; s += blockDim.x) {
+            cand_ids[s] = shortlist_ids[s];
+        }
+        if (threadIdx.x == 0) *cand_count = shortlist_len;
+        return;
+    }
+    __shared__ int warp_counts[threads / 32];
+    __shared__ int total_ge;
+    __shared__ int write_pos;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    unsigned long long lo = 0ull, hi = 0xffffffffull;
+    while (lo < hi) {
+        const unsigned int mid = (unsigned int)((lo + hi + 1ull) >> 1);
+        int local = 0;
+        for (int s = threadIdx.x; s < shortlist_len; s += blockDim.x) {
+            if (score_key(shortlist_scores[s]) >= mid) ++local;
+        }
+        local = warp_sum_i32(local);
+        if (lane == 0) warp_counts[warp] = local;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int sum = 0;
+            for (int w = 0; w < threads / 32; ++w) sum += warp_counts[w];
+            total_ge = sum;
+        }
+        __syncthreads();
+        if (total_ge >= top_k) lo = mid;
+        else hi = mid - 1ull;
+    }
+    const unsigned int thresh = (unsigned int)lo;
+    if (threadIdx.x == 0) write_pos = 0;
+    __syncthreads();
+
+    for (int s = threadIdx.x; s < shortlist_len; s += blockDim.x) {
+        if (score_key(shortlist_scores[s]) > thresh) {
+            const int pos = atomicAdd(&write_pos, 1);
+            if (pos < top_k) cand_ids[pos] = shortlist_ids[s];
+        }
+    }
+    __syncthreads();
+    for (int s = threadIdx.x; s < shortlist_len; s += blockDim.x) {
+        if (score_key(shortlist_scores[s]) == thresh) {
+            const int pos = atomicAdd(&write_pos, 1);
+            if (pos < top_k) cand_ids[pos] = shortlist_ids[s];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) *cand_count = top_k;
+}
+
+__global__ void rescore_bf16_candidates(const unsigned short *w_bf16, const float *x,
+                                        const int *cand_ids, const int *cand_count,
+                                        int vocab, int hidden, float *cand_scores) {
+    const int idx = blockIdx.x * (threads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int n = *cand_count;
+    if (idx >= n) return;
+    const int tok = cand_ids[idx];
+    if (tok < 0 || tok >= vocab) {
+        if (lane == 0) cand_scores[idx] = -3.402823466e+38F;
+        return;
+    }
+    const unsigned short *row_bf16 = w_bf16 + (size_t)tok * hidden;
+    float acc = 0.0f;
+    for (int c = lane; c < hidden; c += 32) {
+        acc += bf16_bits_to_f32(row_bf16[c]) * x[c];
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0) cand_scores[idx] = acc;
+}
+} // namespace trantor_draft_shortlist
+
+extern "C" int fcuda_draft_shortlist_score(
+        const float *x, const unsigned char *w_q4, const float *w_scales, const unsigned short *w_bf16,
+        const int *shortlist_ids, int shortlist_len, int vocab, int hidden, int active_k, int top_k,
+        int *active_idx, float *active_val, float *shortlist_scores,
+        int *cand_ids, int *cand_count, float *cand_scores) {
+    using namespace trantor_draft_shortlist;
+    if (!x || !w_q4 || !w_scales || !w_bf16 || !shortlist_ids || !active_idx || !active_val ||
+        !shortlist_scores || !cand_ids || !cand_count || !cand_scores) return -1;
+    if (vocab <= 0 || hidden <= 0 || shortlist_len <= 0 || shortlist_len > max_shortlist ||
+        active_k <= 0 || active_k > hidden || top_k <= 0 || top_k > rescore_topk) return -1;
+    cudaError_t err = cudaSuccess;
+    FCUDA_TS("k_ink2_draft_top_quarter_channels", 1,
+        select_top_quarter_channels<<<1, threads, 0, g_stream>>>(x, hidden, active_k, active_idx, active_val));
+    if ((err = cudaGetLastError()) != cudaSuccess) return (int)err;
+    const int fp_blocks = (shortlist_len + (threads / 32) - 1) / (threads / 32);
+    FCUDA_TS("k_ink2_draft_q4_first_pass", fp_blocks,
+        first_pass_q4_shortlist<<<fp_blocks, threads, 0, g_stream>>>(
+            w_q4, w_scales, shortlist_ids, shortlist_len, active_idx, active_val, active_k,
+            vocab, hidden, shortlist_scores));
+    if ((err = cudaGetLastError()) != cudaSuccess) return (int)err;
+    FCUDA_TS("k_ink2_draft_select_top256", 1,
+        select_top256_candidates<<<1, threads, 0, g_stream>>>(
+            shortlist_ids, shortlist_scores, shortlist_len, top_k, cand_ids, cand_count));
+    if ((err = cudaGetLastError()) != cudaSuccess) return (int)err;
+    const int rs_blocks = (top_k + (threads / 32) - 1) / (threads / 32);
+    FCUDA_TS("k_ink2_draft_bf16_rescore", rs_blocks,
+        rescore_bf16_candidates<<<rs_blocks, threads, 0, g_stream>>>(
+            w_bf16, x, cand_ids, cand_count, vocab, hidden, cand_scores));
+    return (int)cudaGetLastError();
+}

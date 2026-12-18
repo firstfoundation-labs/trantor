@@ -10,6 +10,11 @@ on:
         description: "Existing vX.Y.Z tag to build and attach release assets for"
         required: true
         type: string
+      publish:
+        description: "Publish stable release immediately instead of leaving it as a Draft"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,6 +43,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          PUBLISH_STABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
@@ -87,14 +93,26 @@ jobs:
           EOF
           fi
 
-          RELEASE_FLAG="--latest"
           case "${TAG}" in
-            *-*) RELEASE_FLAG="--prerelease" ;;
+            *-*)
+              RELEASE_FLAGS=(--prerelease --latest=false)
+              ;;
+            *)
+              if [ "${PUBLISH_STABLE}" = "true" ]; then
+                RELEASE_FLAGS=(--draft=false --latest)
+              else
+                RELEASE_FLAGS=(--draft)
+              fi
+              ;;
           esac
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber
-            gh release edit "${TAG}" --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAG}"
+            gh release edit "${TAG}" --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAGS[@]}"
           else
-            gh release create "${TAG}" dist/* --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAG}"
+            if [ "${PUBLISH_STABLE}" = "true" ] && [[ "${TAG}" != *-* ]]; then
+              gh release create "${TAG}" dist/* --title "Trantor ${TAG}" --notes-file release-notes.md --latest
+            else
+              gh release create "${TAG}" dist/* --title "Trantor ${TAG}" --notes-file release-notes.md "${RELEASE_FLAGS[@]}"
+            fi
           fi

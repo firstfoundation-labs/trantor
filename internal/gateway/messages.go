@@ -534,6 +534,17 @@ func (s *Server) completeAnthropicTurn(ctx context.Context, req *agent.Anthropic
 	if err != nil {
 		return nil, err
 	}
+	if comp.ToolCallsDropped && len(comp.Message.ToolCalls) == 0 {
+		s.metrics.observeToolCallParse(toolCallParseOutcomeFailClosed, "", toolCallDropReasonName(comp))
+		s.logf("gateway: upstream announced tool_calls but none parsed (messages conformance fail-closed); model=%s reason=%s finish_reason=%s completion_tokens=%d", s.model, toolCallDropReasonName(comp), toolCallLogFinishReason(comp.FinishReason), comp.Usage.CompletionTokens)
+		if msg, _, typed := toolCallDropRefusal(comp); typed {
+			return nil, errors.New(msg)
+		}
+		return nil, errors.New("upstream tool-call format not recognized; refusing to skip adjudication")
+	}
+	if len(comp.Message.ToolCalls) > 0 {
+		s.metrics.observeToolCallParse(toolCallParseOutcomeStructured, "", "")
+	}
 
 	asst := comp.Message
 	asst.Role = agent.RoleAssistant

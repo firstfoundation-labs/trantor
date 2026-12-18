@@ -182,72 +182,83 @@ func (s *inkling2Resident) layer(slot, ip int, cur ink2Ref, blocks *[]ink2Ref, m
 		in[2] = s.rms(in[2], l.vNorm, h, hp.NormEps)
 	}
 
-	q := s.mv(l.wq, in[0])
-	var kDyn, vDyn ink2Ref
-	if !local {
-		kDyn = s.mv(l.kconv, in[1])
-		vDyn = s.mv(l.vconv, in[2])
-	}
-	k, v := s.mv(l.wk, in[1]), s.mv(l.wv, in[2])
-	kn := hp.ConvKernel
-	cv := &compute.Ink2KVConv{
-		KW: l.kconvW, VW: l.vconvW, KDyn: kDyn, VDyn: vDyn, Kn: kn,
-		KHist: s.hist[slot], VHist: at(s.hist[slot], kvDim*(kn-1)),
-		KNorm: inkling2ConvNorm(kn, kDyn), VNorm: inkling2ConvNorm(kn, vDyn),
-	}
-	r := s.mv(l.rel, in[0])
-	sinks := s.mv(l.sink, in[0])
-
-	p := compute.Ink2AttnParams{
-		Heads: hp.Heads, KVHeads: hp.KVHeads, HeadDim: hp.HeadDim, RelLen: hp.RelLength,
-		QKClip: hp.QKClip, RelClip: hp.RelClip, Eps: hp.NormEps, Global: !local,
-		Alpha: hp.LogScaleAlpha, Floor: hp.LogScaleFloor, Scale: float32(1 / math.Sqrt(float64(hp.HeadDim))),
-	}
-	meta := at(s.in, h)
-	cap := s.caps[slot]
-	if s.err == nil {
-		switch {
-		case s.kvAsymSlot(slot):
-			s.fail(s.asymDev.Ink2QKVPostAsym(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
-		case s.kvNVFP4Slot(slot):
-			s.fail(s.nvfp4Dev.Ink2QKVPostNVFP4(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
-		case s.kvFP8Slot(slot):
-			s.fail(s.fp8Dev.Ink2QKVPostFP8(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
-		case s.kvHalfSlot(slot):
-			s.fail(s.halfDev.Ink2QKVPostHalf(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], meta, p, cap, cv))
-		default:
-			s.fail(s.dev.Ink2QKVPost(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], meta, p, cap, cv))
+	oracleMode := inkling2ActiveOracleZeroMode(s)
+	if oracleMode == Inkling2OracleZeroAttn {
+		if ip%hp.AttnResBlock == 0 {
+			*blocks = append(*blocks, inpSA)
 		}
-	}
-	extent, window := hp.RelExtent, 0
-	if local {
-		extent, window = hp.SlidingWindow, hp.SlidingWindow
-	}
-	attn := s.tmp(hp.Heads * hp.HeadDim)
-	if s.err == nil {
-		switch {
-		case s.kvAsymSlot(slot):
-			s.fail(s.asymDev.Ink2AttendAsym(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
-		case s.kvNVFP4Slot(slot):
-			s.fail(s.nvfp4Dev.Ink2AttendNVFP4(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
-		case s.kvFP8Slot(slot):
-			s.fail(s.fp8Dev.Ink2AttendFP8(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
-		case s.kvHalfSlot(slot):
-			s.fail(s.halfDev.Ink2AttendHalf(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.scores, attn, meta, p, extent, window, cap))
-		default:
-			s.fail(s.dev.Ink2Attend(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.scores, attn, meta, p, extent, window, cap))
-		}
-	}
-	gate := s.mv(l.gate, in[0])
-	o := s.mvGated(l.wo, attn, gate, hp.Heads*hp.HeadDim)
-	if ip%hp.AttnResBlock == 0 {
-		*blocks = append(*blocks, inpSA)
-		cur = s.conv(slot, o, l.attnPostConv, ink2Ref{}, ink2Ref{}, h, 0, 2*kvDim)
+		cur = inpSA
 	} else {
-		cur = s.conv(slot, o, l.attnPostConv, ink2Ref{}, inpSA, h, 0, 2*kvDim)
+		q := s.mv(l.wq, in[0])
+		var kDyn, vDyn ink2Ref
+		if !local {
+			kDyn = s.mv(l.kconv, in[1])
+			vDyn = s.mv(l.vconv, in[2])
+		}
+		k, v := s.mv(l.wk, in[1]), s.mv(l.wv, in[2])
+		kn := hp.ConvKernel
+		cv := &compute.Ink2KVConv{
+			KW: l.kconvW, VW: l.vconvW, KDyn: kDyn, VDyn: vDyn, Kn: kn,
+			KHist: s.hist[slot], VHist: at(s.hist[slot], kvDim*(kn-1)),
+			KNorm: inkling2ConvNorm(kn, kDyn), VNorm: inkling2ConvNorm(kn, vDyn),
+		}
+		r := s.mv(l.rel, in[0])
+		sinks := s.mv(l.sink, in[0])
+
+		p := compute.Ink2AttnParams{
+			Heads: hp.Heads, KVHeads: hp.KVHeads, HeadDim: hp.HeadDim, RelLen: hp.RelLength,
+			QKClip: hp.QKClip, RelClip: hp.RelClip, Eps: hp.NormEps, Global: !local,
+			Alpha: hp.LogScaleAlpha, Floor: hp.LogScaleFloor, Scale: float32(1 / math.Sqrt(float64(hp.HeadDim))),
+		}
+		meta := at(s.in, h)
+		cap := s.caps[slot]
+		if s.err == nil {
+			switch {
+			case s.kvAsymSlot(slot):
+				s.fail(s.asymDev.Ink2QKVPostAsym(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
+			case s.kvNVFP4Slot(slot):
+				s.fail(s.nvfp4Dev.Ink2QKVPostNVFP4(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
+			case s.kvFP8Slot(slot):
+				s.fail(s.fp8Dev.Ink2QKVPostFP8(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.kvOverflow, meta, p, cap, cv))
+			case s.kvHalfSlot(slot):
+				s.fail(s.halfDev.Ink2QKVPostHalf(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], meta, p, cap, cv))
+			default:
+				s.fail(s.dev.Ink2QKVPost(q, r, k, v, l.qclip, l.relClip, s.kc[slot], s.vc[slot], meta, p, cap, cv))
+			}
+		}
+		extent, window := hp.RelExtent, 0
+		if local {
+			extent, window = hp.SlidingWindow, hp.SlidingWindow
+		}
+		attn := s.tmp(hp.Heads * hp.HeadDim)
+		if s.err == nil {
+			switch {
+			case s.kvAsymSlot(slot):
+				s.fail(s.asymDev.Ink2AttendAsym(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
+			case s.kvNVFP4Slot(slot):
+				s.fail(s.nvfp4Dev.Ink2AttendNVFP4(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
+			case s.kvFP8Slot(slot):
+				s.fail(s.fp8Dev.Ink2AttendFP8(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.ks[slot], s.vs[slot], s.scores, attn, meta, p, extent, window, cap))
+			case s.kvHalfSlot(slot):
+				s.fail(s.halfDev.Ink2AttendHalf(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.scores, attn, meta, p, extent, window, cap))
+			default:
+				s.fail(s.dev.Ink2Attend(q, r, sinks, l.relBias, s.kc[slot], s.vc[slot], s.scores, attn, meta, p, extent, window, cap))
+			}
+		}
+		gate := s.mv(l.gate, in[0])
+		o := s.mvGated(l.wo, attn, gate, hp.Heads*hp.HeadDim)
+		if ip%hp.AttnResBlock == 0 {
+			*blocks = append(*blocks, inpSA)
+			cur = s.conv(slot, o, l.attnPostConv, ink2Ref{}, ink2Ref{}, h, 0, 2*kvDim)
+		} else {
+			cur = s.conv(slot, o, l.attnPostConv, ink2Ref{}, inpSA, h, 0, 2*kvDim)
+		}
 	}
 	ffnInp := cur
 
+	if oracleMode == Inkling2OracleZeroMoE {
+		return ffnInp
+	}
 	var x ink2Ref
 	if msgs != nil {
 		x = s.mix(with(*blocks, cur), l.ffnResQ, 1)
@@ -319,14 +330,19 @@ func (s *inkling2Resident) expertHostScale(e *ink2Experts, st *ink2ExpertBufStac
 func (s *inkling2Resident) moe(l *ink2Layer, x ink2Ref) ink2MoE {
 	hp := s.hp
 	k, width := hp.ExpertsUsed, hp.ExpertWidth
-	logits := s.mv(l.router, x)
-	ids := s.tmp(k)
-	if s.routedIDs.T.Buf() != nil {
-		ids = at(s.routedIDs, l.layerIdx*k)
-	}
-	wts := s.tmp(k)
-	if s.err == nil {
-		s.fail(s.dev.Ink2Route(logits, l.probsBias, ids, wts, l.router.rows, k, hp.ExpertWeightsScale))
+	var ids, wts ink2Ref
+	if inkling2ActiveOracleZeroMode(s) == Inkling2OracleZeroRoute {
+		ids, wts = s.oracleZeroRouteRefs(k, l.router.rows)
+	} else {
+		logits := s.mv(l.router, x)
+		ids = s.tmp(k)
+		if s.routedIDs.T.Buf() != nil {
+			ids = at(s.routedIDs, l.layerIdx*k)
+		}
+		wts = s.tmp(k)
+		if s.err == nil {
+			s.fail(s.dev.Ink2Route(logits, l.probsBias, ids, wts, l.router.rows, k, hp.ExpertWeightsScale))
+		}
 	}
 	if s.err == nil && l.gateUp.pool != nil {
 		got, rerr := s.dev.Ink2ReadInts(ids, k)
@@ -597,6 +613,9 @@ func inkling2ResidentGreedy(m *Inkling2LoopModel, be compute.Backend, prompt []i
 }
 
 func inkling2ResidentGreedyUntil(m *Inkling2LoopModel, be compute.Backend, prompt []int, n, eos int) ([]int, Inkling2LoopGreedyStats, error) {
+	if _, err := ParseInkling2OracleZeroFromEnv(os.LookupEnv, false); err != nil {
+		return nil, Inkling2LoopGreedyStats{}, err
+	}
 	s, err := newInkling2Resident(m, be)
 	if err != nil {
 		return nil, Inkling2LoopGreedyStats{}, err

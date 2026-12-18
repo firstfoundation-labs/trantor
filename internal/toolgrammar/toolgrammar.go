@@ -892,3 +892,13 @@ func generateEBNF(
 
 	return strings.Join(lines, "\n"), ruleCount
 }
+
+var defaultLiveRegistry = NewLiveRegistry()
+
+func DefaultLiveRegistry() *LiveRegistry {
+	return defaultLiveRegistry
+}
+
+func LookupLive(name string) (*CompiledGrammar, error) {
+	return defaultLiveRegistry.Lookup(name)
+}

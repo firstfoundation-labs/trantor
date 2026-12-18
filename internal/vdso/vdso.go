@@ -145,8 +145,9 @@ type VDSO struct {
 	// path-scope invalidation (#11492).
 	searchCache *SearchCache
 
-	inflight      map[inflightKey]*inflightEntry
-	inflightCount int64
+	inflight        map[inflightKey]*inflightEntry
+	inflightCount   int64
+	inflightWaiters int64
 
 	// promoted tracks dynamically promoted read-only tools based on verified idempotency receipts.
 	promotedMu sync.RWMutex
@@ -644,15 +645,19 @@ func (v *VDSO) lookup(ctx context.Context, c *abi.ToolCall, coalesce bool) (resu
 		ik := inflightKey{worldVer: wv, trustEpoch: te, key: key}
 		if ie, exists := v.inflight[ik]; exists {
 			done := ie.done
+			atomic.AddInt64(&v.inflightWaiters, 1)
 			v.mu.Unlock()
 			if ctx != nil && ctx.Done() != nil {
 				select {
 				case <-done:
+					atomic.AddInt64(&v.inflightWaiters, -1)
 				case <-ctx.Done():
+					atomic.AddInt64(&v.inflightWaiters, -1)
 					return v.missed(c, MissNotCached)
 				}
 			} else {
 				<-done
+				atomic.AddInt64(&v.inflightWaiters, -1)
 			}
 			v.mu.Lock()
 			if atomic.LoadUint64(&v.worldVer) != wv || atomic.LoadUint64(&v.trustEpoch) != te || v.keyLocked(c, args) != key {

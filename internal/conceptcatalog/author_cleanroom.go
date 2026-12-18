@@ -19,42 +19,15 @@ import (
 // without ever handing the generator the worktree: the numbers still come from a tree
 // that exists in git, plus exactly the one edit the caller is proposing.
 func renderFromGitTree(root, treeish string, overlay map[string][]byte) (map[string][]byte, error) {
-	tree, cleanup, err := materializeGitTree(root, treeish)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
+	var repoOverlay map[string][]byte
 	if len(overlay) > 0 {
-		dir := filepath.Join(tree.root, filepath.FromSlash(DataRel))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, err
-		}
+		repoOverlay = make(map[string][]byte, len(overlay))
 		for name, b := range overlay {
-			if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
-				return nil, err
-			}
+			repoOverlay[DataRel+"/"+name] = b
 		}
 	}
-	// Generate into scratch: generate() encodes the "exit 1 is an honest ACTION verdict
-	// as long as every artifact exists" rule, so a real crash must not leave half-written
-	// artifacts anywhere a caller will publish them.
-	out, err := os.MkdirTemp("", "trantor-concept-render-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(out)
-	if err := generateProfile(tree.root, out, tree.profile); err != nil {
-		return nil, err
-	}
-	rendered := make(map[string][]byte, len(generatedArtifacts))
-	for _, art := range generatedArtifacts {
-		b, readErr := os.ReadFile(filepath.Join(out, art.Name))
-		if readErr != nil {
-			return nil, fmt.Errorf("read generated %s: %w", art.Name, readErr)
-		}
-		rendered[art.Tracked] = b
-	}
-	return rendered, nil
+	rendered, _, err := foldGitTreeInMemory(root, treeish, repoOverlay)
+	return rendered, err
 }
 
 // addClassifyGeneratedArtifacts renders a classify plan's tracked artifacts from a

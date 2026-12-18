@@ -284,6 +284,21 @@ func speculativeModeSelected(cfg Config, mode string) bool {
 	return strings.ToLower(strings.TrimSpace(cfg.SpeculativeMode)) == want
 }
 
+func resolvedSpeculativeMode(cfg Config) string {
+	primary := strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_SPECULATIVE")))
+	alternate := strings.ToLower(strings.TrimSpace(os.Getenv("SPECULATIVE")))
+	if primary != "" || alternate != "" {
+		if primary != "" && alternate != "" && primary != alternate {
+			return ""
+		}
+		if primary != "" {
+			return primary
+		}
+		return alternate
+	}
+	return strings.ToLower(strings.TrimSpace(cfg.SpeculativeMode))
+}
+
 func vulkanMTPModeSelected(cfg Config) bool {
 	primary := strings.ToLower(strings.TrimSpace(os.Getenv("TRANTOR_SPECULATIVE")))
 	alternate := strings.ToLower(strings.TrimSpace(os.Getenv("SPECULATIVE")))
@@ -295,7 +310,7 @@ func vulkanMTPModeSelected(cfg Config) bool {
 
 // isModelHybrid checks whether the model has linear attention layers (Qwen 3.5/3.8 hybrid architecture).
 func isModelHybrid(m *model.Model) bool {
-	if m == nil {
+	if m == nil || m.Cfg.IsQwen4Family() {
 		return false
 	}
 	for _, lt := range m.Cfg.LayerTypes {

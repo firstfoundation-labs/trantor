@@ -313,6 +313,24 @@ var microOracleOps = []MicroOracleOpSpec{
 		Candidate:    candidateGELUF32,
 	},
 	{
+		Name:         "gelu_bf16_lut",
+		Aliases:      []string{"gelu_erf_bf16_lut", "gelu_bf16"},
+		Category:     "scalar",
+		DefaultShape: []int{2, 4, 8},
+		Tolerances:   ToleranceSpec{MaxULP: 0, MaxAbs: 0, MaxRel: 0},
+		GoldenRef:    goldenGELUBF16LUT,
+		Candidate:    candidateGELUBF16LUT,
+	},
+	{
+		Name:         "gelu_tanh_bf16_lut",
+		Aliases:      []string{"gelu_tanh_bf16"},
+		Category:     "scalar",
+		DefaultShape: []int{2, 4, 8},
+		Tolerances:   ToleranceSpec{MaxULP: 0, MaxAbs: 0, MaxRel: 0},
+		GoldenRef:    goldenGELUTanhBF16LUT,
+		Candidate:    candidateGELUTanhBF16LUT,
+	},
+	{
 		Name:         "rmsnorm_f32",
 		Category:     "scalar",
 		DefaultShape: []int{2, 4, 8},
@@ -745,6 +763,58 @@ func candidateGELUF32(_ []int, inputs ...[]float32) ([]float32, error) {
 	for i, v := range x {
 		f := float64(v)
 		out[i] = float32(0.5) * v * float32(1.0+math.Erf(f*invSqrt2))
+	}
+	return out, nil
+}
+
+func goldenGELUBF16LUT(_ []int, inputs ...[]float32) ([]float32, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("gelu_bf16_lut: missing input")
+	}
+	x := inputs[0]
+	out := make([]float32, len(x))
+	for i, v := range x {
+		inBits := Float32ToBF16Bits(v)
+		y, _ := evalGELUErf(float64(BF16BitsToFloat32(inBits)))
+		out[i] = BF16BitsToFloat32(Float32ToBF16Bits(float32(y)))
+	}
+	return out, nil
+}
+
+func candidateGELUBF16LUT(_ []int, inputs ...[]float32) ([]float32, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("gelu_bf16_lut: missing input")
+	}
+	x := inputs[0]
+	out := make([]float32, len(x))
+	for i, v := range x {
+		out[i] = BF16BitsToFloat32(LookupBF16GELUErf(Float32ToBF16Bits(v)))
+	}
+	return out, nil
+}
+
+func goldenGELUTanhBF16LUT(_ []int, inputs ...[]float32) ([]float32, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("gelu_tanh_bf16_lut: missing input")
+	}
+	x := inputs[0]
+	out := make([]float32, len(x))
+	for i, v := range x {
+		inBits := Float32ToBF16Bits(v)
+		y, _ := evalGELUTanh(float64(BF16BitsToFloat32(inBits)))
+		out[i] = BF16BitsToFloat32(Float32ToBF16Bits(float32(y)))
+	}
+	return out, nil
+}
+
+func candidateGELUTanhBF16LUT(_ []int, inputs ...[]float32) ([]float32, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("gelu_tanh_bf16_lut: missing input")
+	}
+	x := inputs[0]
+	out := make([]float32, len(x))
+	for i, v := range x {
+		out[i] = BF16BitsToFloat32(LookupBF16GELUTanh(Float32ToBF16Bits(v)))
 	}
 	return out, nil
 }

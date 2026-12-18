@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 
+	"firstfoundation.si/trantor/internal/metalgemm"
 	"firstfoundation.si/trantor/internal/model/ffn"
 	"firstfoundation.si/trantor/internal/model/softmax"
 )
@@ -72,6 +73,19 @@ func (m *Model) ffnForLayer(layer int) ffnKind {
 // siluGatedMLP reports the plain-SiLU activation policy (neither GELU flag).
 func siluGatedMLP(cfg Config) bool { return !cfg.ActGeluTanh && !cfg.ActGeluErf }
 
+func fusedGatedMLPActivation(cfg Config) (metalgemm.FusedActivation, bool) {
+	if cfg.ActGeluTanh && cfg.ActGeluErf {
+		return 0, false
+	}
+	if cfg.ActGeluTanh {
+		return metalgemm.ActivationGeluTanh, true
+	}
+	if cfg.ActGeluErf {
+		return metalgemm.ActivationGeluErf, true
+	}
+	return metalgemm.ActivationSiLU, true
+}
+
 func (m *Model) biasFreeGatedMLP(gateBias, upBias, downBias string) bool {
 	return !m.has(gateBias) && !m.has(upBias) && !m.has(downBias)
 }
@@ -82,10 +96,10 @@ func (denseSwiGLU) apply(m *Model, layer int, xn any, mat matKernel) []float32 {
 	cfg := m.Cfg
 	H, I := cfg.HiddenSize, cfg.IntermediateSize
 	p := func(s string) string { return layerName(layer, s) }
-	if siluGatedMLP(cfg) && m.biasFreeGatedMLP(p("mlp.gate_proj.bias"), p("mlp.up_proj.bias"), p("mlp.down_proj.bias")) {
+	if actKind, ok := fusedGatedMLPActivation(cfg); ok && m.biasFreeGatedMLP(p("mlp.gate_proj.bias"), p("mlp.up_proj.bias"), p("mlp.down_proj.bias")) {
 		if sk, ok := mat.(sessionQ4KKernel); ok {
 			if xf, ok2 := xn.([]float32); ok2 {
-				if out := sk.s.q4kFusedMLP(p("mlp.gate_proj.weight"), p("mlp.up_proj.weight"), p("mlp.down_proj.weight"), xf); out != nil {
+				if out := sk.s.q4kFusedMLPWithActivation(p("mlp.gate_proj.weight"), p("mlp.up_proj.weight"), p("mlp.down_proj.weight"), xf, actKind); out != nil {
 					return out
 				}
 			}
@@ -185,11 +199,11 @@ func expertSwiGLU(m *Model, layer, expert int, xn any, mat matKernel) []float32 
 	if dq := m.kqw[dn]; dq != nil && dq.kind == kindQ6K {
 		q6Down = true
 	}
-	if siluGatedMLP(cfg) &&
+	if actKind, ok := fusedGatedMLPActivation(cfg); ok &&
 		m.biasFreeGatedMLP(expertName(layer, expert, "gate_proj.bias"), expertName(layer, expert, "up_proj.bias"), expertName(layer, expert, "down_proj.bias")) {
 		if sk, ok := mat.(sessionQ4KKernel); ok {
 			if xf, ok2 := xn.([]float32); ok2 {
-				if out := sk.s.q4kFusedMLP(gn, un, dn, xf); out != nil {
+				if out := sk.s.q4kFusedMLPWithActivation(gn, un, dn, xf, actKind); out != nil {
 					if q6Down {
 						sk.s.recordMetalFusedQ6KDownExperts(1, false)
 					}
@@ -492,11 +506,11 @@ func qwen35SharedExpert(m *Model, layer int, xn any, mat matKernel) []float32 {
 	gn := qwen35SharedExpertName(layer, "gate_proj.weight")
 	un := qwen35SharedExpertName(layer, "up_proj.weight")
 	dn := qwen35SharedExpertName(layer, "down_proj.weight")
-	if siluGatedMLP(cfg) &&
+	if actKind, ok := fusedGatedMLPActivation(cfg); ok &&
 		m.biasFreeGatedMLP(qwen35SharedExpertName(layer, "gate_proj.bias"), qwen35SharedExpertName(layer, "up_proj.bias"), qwen35SharedExpertName(layer, "down_proj.bias")) {
 		if sk, ok := mat.(sessionQ4KKernel); ok {
 			if xf, ok2 := xn.([]float32); ok2 {
-				if out := sk.s.q4kFusedMLP(gn, un, dn, xf); out != nil {
+				if out := sk.s.q4kFusedMLPWithActivation(gn, un, dn, xf, actKind); out != nil {
 					gate := sigmoid(mat.mul(qwen35SharedExpertName(layer, "gate.weight"), xn, 1, H)[0])
 					for i := 0; i < H; i++ {
 						out[i] *= gate

@@ -2,7 +2,6 @@ package conceptcatalog
 
 import (
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -22,35 +21,6 @@ func RegenerateFromMerged(root, treeish string, merged map[string][]byte) (map[s
 			return nil, fmt.Errorf("merged path %q escapes the clean-room tree", rel)
 		}
 	}
-	tree, cleanup, err := materializeGitTree(root, treeish)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	for rel, b := range merged {
-		dst := filepath.Join(tree.root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(dst, b, 0600); err != nil {
-			return nil, err
-		}
-	}
-	out, err := os.MkdirTemp("", "trantor-concept-merged-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(out)
-	if err := generateProfile(tree.root, out, tree.profile); err != nil {
-		return nil, err
-	}
-	rendered := make(map[string][]byte, len(generatedArtifacts))
-	for _, art := range generatedArtifacts {
-		b, readErr := os.ReadFile(filepath.Join(out, art.Name))
-		if readErr != nil {
-			return nil, fmt.Errorf("read generated %s: %w", art.Name, readErr)
-		}
-		rendered[art.Tracked] = b
-	}
-	return rendered, nil
+	rendered, _, err := foldGitTreeInMemory(root, treeish, merged)
+	return rendered, err
 }

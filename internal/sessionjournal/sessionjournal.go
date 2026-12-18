@@ -142,7 +142,7 @@ type Event struct {
 // platform store: per-user Application Support on Darwin, ProgramData on
 // Windows, and the machine-global /var/lib/trantor store on other Unix systems.
 func DefaultPath() string {
-	if p := strings.TrimSpace(os.Getenv(EnvPath)); p != "" {
+	if p := pathutil.DualEnv(os.Getenv, "TRANTOR_SESSION_JOURNAL", EnvPath); p != "" {
 		return p
 	}
 	return hostJournalPath()

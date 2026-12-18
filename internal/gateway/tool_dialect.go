@@ -99,6 +99,18 @@ func NormalizeToolDialect(wireName string) (canonical string, server string, dia
 		canonical = strings.TrimPrefix(wireName, "mcp__trantor_guard__")
 		return canonical, "trantor_guard", DialectClaudeMCPCanonical
 	}
+	if strings.HasPrefix(wireName, "mcp__trantor_gateway__") {
+		canonical = strings.TrimPrefix(wireName, "mcp__trantor_gateway__")
+		return canonical, "trantor_gateway", DialectClaudeMCPCanonical
+	}
+	if strings.HasPrefix(wireName, "mcp__trantor_guard__") {
+		canonical = strings.TrimPrefix(wireName, "mcp__trantor_guard__")
+		return canonical, "trantor_guard", DialectClaudeMCPCanonical
+	}
+	if strings.HasPrefix(wireName, "mcp__trantor__") {
+		canonical = strings.TrimPrefix(wireName, "mcp__trantor__")
+		return canonical, "trantor", DialectClaudeMCP
+	}
 
 	// 3. Claude Code MCP generic prefix: "mcp__<server>__<tool>"
 	if strings.HasPrefix(wireName, "mcp__") {
@@ -124,6 +136,10 @@ func NormalizeToolDialect(wireName string) (canonical string, server string, dia
 	}
 
 	// 5. OpenCode double trantor prefix: "trantor_trantor_<tool>"
+	if strings.HasPrefix(wireName, "trantor_trantor_") {
+		canonical = strings.TrimPrefix(wireName, "trantor_")
+		return canonical, "trantor", DialectOpenCode
+	}
 	if strings.HasPrefix(wireName, "trantor_trantor_") {
 		canonical = strings.TrimPrefix(wireName, "trantor_")
 		return canonical, "trantor", DialectOpenCode

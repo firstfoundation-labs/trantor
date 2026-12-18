@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef TRANTOR_CUDA_MOCK
 #include "cuda_mock.h"
+#else
+#include <cuda.h>
+#endif
 #include <stdint.h>
 
 #ifdef __cplusplus

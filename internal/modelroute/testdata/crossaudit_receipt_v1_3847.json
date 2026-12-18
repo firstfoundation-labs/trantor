@@ -3,7 +3,7 @@
   "audit_key": "issue:2729:af07da37c2c12d40:openai-gpt-gpt-5.6-sol",
   "subject": {
     "issue_number": 2729,
-    "issue_url": "https://github.com/anthony-chaudhary/trantor/issues/2729",
+    "issue_url": "https://github.com/firstfoundation-labs/trantor/issues/2729",
     "issue_state": "CLOSED",
     "title": "bench(conceptbench): spine — one concept x two models x dos grade x one report row",
     "commit_sha": "2aa4145ab0433c86bf35812b828977a648d4ec88",
@@ -41,7 +41,7 @@
   "evidence_refs": [
     {
       "kind": "github-comment",
-      "ref": "https://github.com/anthony-chaudhary/trantor/issues/2729#issuecomment-4926775134"
+      "ref": "https://github.com/firstfoundation-labs/trantor/issues/2729#issuecomment-4926775134"
     },
     {
       "kind": "github-closure",
@@ -61,7 +61,7 @@
     },
     {
       "kind": "issue",
-      "ref": "https://github.com/anthony-chaudhary/trantor/issues/2729"
+      "ref": "https://github.com/firstfoundation-labs/trantor/issues/2729"
     },
     {
       "kind": "commit",

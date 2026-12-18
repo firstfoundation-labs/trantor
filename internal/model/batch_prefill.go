@@ -119,8 +119,12 @@ func (bs *BatchSession) PrefillEach(prompts [][]int) [][]float32 {
 		return bs.prefillEachRectF32(prompts, P, true)
 	}
 	out := make([][]float32, len(prompts))
+	reclaimQwen4Prefill := len(prompts) >= 2 && bs.M != nil && bs.M.Cfg.IsQwen4Family()
 	for b, p := range prompts {
 		out[b] = bs.Seqs[b].Prefill(p)
+		if reclaimQwen4Prefill {
+			bs.Seqs[b].qwen4GPU.releasePrefillArenaIfConstrained()
+		}
 	}
 	return out
 }
@@ -137,8 +141,12 @@ func (bs *BatchSession) PrefillEachNoLogits(prompts [][]int) {
 		bs.prefillEachRectF32(prompts, P, false)
 		return
 	}
+	reclaimQwen4Prefill := len(prompts) >= 2 && bs.M != nil && bs.M.Cfg.IsQwen4Family()
 	for b, p := range prompts {
 		bs.Seqs[b].PrefillNoLogits(p)
+		if reclaimQwen4Prefill {
+			bs.Seqs[b].qwen4GPU.releasePrefillArenaIfConstrained()
+		}
 	}
 }
 

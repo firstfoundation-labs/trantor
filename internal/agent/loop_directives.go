@@ -2,7 +2,13 @@ package agent
 
 import (
 	"firstfoundation.si/trantor/internal/sessionctl"
+	"firstfoundation.si/trantor/pkg/stepspan"
 )
+
+type splicedDirective struct {
+	kind stepspan.Kind
+	name string
+}
 
 // spliceTurnDirectives folds every operator- and session-sourced directive drained at
 // THIS turn boundary into the turn's input, in the fixed order runArm established:
@@ -12,12 +18,19 @@ import (
 // enqueued gets its messages back byte-for-byte unchanged — this is code motion out of
 // runArm (the god-function growth gate), not a behavior change.
 func spliceTurnDirectives(cfg runConfig, messages []Message) []Message {
+	msgs, _ := spliceTurnDirectivesWithKinds(cfg, messages)
+	return msgs
+}
+
+func spliceTurnDirectivesWithKinds(cfg runConfig, messages []Message) ([]Message, []splicedDirective) {
+	var spliced []splicedDirective
 	// Steer splice (#850): a running session drains any operator steer enqueued on
 	// the a2achan Session-locale bus and folds it into THIS turn's input. With no
 	// trace wired (or an empty mailbox) this is a no-op, so the historical loop is
 	// byte-for-byte unchanged. This is the consumer half #760 deferred.
 	if steer := cfg.drainSteer(); steer != "" {
 		messages = append(messages, Message{Role: RoleUser, Content: steer})
+		spliced = append(spliced, splicedDirective{kind: stepspan.UserInput, name: "steer"})
 	}
 
 	// Redirect apply (#2755): a running session drains any operator redirect /
@@ -30,6 +43,7 @@ func spliceTurnDirectives(cfg runConfig, messages []Message) []Message {
 	// byte-for-byte unchanged.
 	if objective := cfg.applyRedirect(); objective != "" {
 		messages = append(messages, Message{Role: RoleSystem, Content: objective})
+		spliced = append(spliced, splicedDirective{kind: stepspan.SystemInject, name: "redirect"})
 	}
 
 	// Constraint apply (#2756): a running session drains any operator
@@ -41,6 +55,7 @@ func spliceTurnDirectives(cfg runConfig, messages []Message) []Message {
 	// floor, so the historical loop is byte-for-byte unchanged.
 	if floor := cfg.applyConstraints(); floor != "" {
 		messages = append(messages, Message{Role: RoleSystem, Content: floor})
+		spliced = append(spliced, splicedDirective{kind: stepspan.SystemInject, name: "constraint"})
 	}
 
 	// Context-spike nudge (#2197): when the session's cost ring shows the context
@@ -52,7 +67,8 @@ func spliceTurnDirectives(cfg runConfig, messages []Message) []Message {
 	if nudge := cfg.contextNudge(); nudge != "" {
 		sessionctl.RecordContextAdvisoryNext(cfg.trace, nudge)
 		messages = append(messages, Message{Role: RoleUser, Content: nudge})
+		spliced = append(spliced, splicedDirective{kind: stepspan.SystemInject, name: "context-advisory"})
 	}
 
-	return messages
+	return messages, spliced
 }

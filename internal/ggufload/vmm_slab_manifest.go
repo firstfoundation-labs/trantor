@@ -3,7 +3,7 @@ package ggufload
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/gob"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -112,12 +112,14 @@ type GGUFTensorSlabManifest struct {
 }
 
 func (m *GGUFTensorSlabManifest) Encode(w io.Writer) error {
-	return gob.NewEncoder(w).Encode(m)
+	return json.NewEncoder(w).Encode(m)
 }
 
 func DecodeTensorSlabManifest(r io.Reader) (*GGUFTensorSlabManifest, error) {
 	var m GGUFTensorSlabManifest
-	if err := gob.NewDecoder(r).Decode(&m); err != nil {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
 		return nil, err
 	}
 	return &m, nil

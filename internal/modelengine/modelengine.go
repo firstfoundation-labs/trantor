@@ -96,7 +96,16 @@ type Engine struct {
 	// tok is the OPTIONAL NL tokenizer (nil = byte-level default). Set ONCE at boot via
 	// SetTokenizer, before the server accepts requests, then read-only on the dispatch
 	// path — the same set-at-boot-then-read contract q4k uses (no lock needed).
-	tok NLTokenizer
+	tok      NLTokenizer
+	slabPool *TieredSlabPool
+}
+
+func (e *Engine) SetSlabPool(pool *TieredSlabPool) {
+	e.slabPool = pool
+}
+
+func (e *Engine) SlabPool() *TieredSlabPool {
+	return e.slabPool
 }
 
 // New returns an Engine backed by the default synthetic config. The model itself

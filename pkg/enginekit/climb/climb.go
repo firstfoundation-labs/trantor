@@ -39,6 +39,10 @@ type Config struct {
 	WinnerPairSink         WinnerPairSink        `json:"-"`
 	ContextSpec            *ContextSpec          `json:"context_spec,omitempty"`
 	AllowPreflightOverride bool                  `json:"allow_preflight_override,omitempty"`
+	MinPriorProb           float64               `json:"min_prior_prob,omitempty"`
+	MaxEvaluatedCandidates int                   `json:"max_evaluated_candidates,omitempty"`
+	DisablePriorFloor      bool                  `json:"disable_prior_floor,omitempty"`
+	DisableShortlistCap    bool                  `json:"disable_shortlist_cap,omitempty"`
 }
 
 type Measurement struct {
@@ -58,6 +62,7 @@ type Rung struct {
 	RegCount       int               `json:"reg_count,omitempty"`
 	LocalSizeBytes int               `json:"local_size_bytes,omitempty"`
 	Cost           float64           `json:"cost,omitempty"`
+	PriorProb      *float64          `json:"prior_prob,omitempty"`
 	Config         map[string]string `json:"config,omitempty"`
 	Apply          func(context.Context) error
 	Measure        func(context.Context) (Measurement, error)
@@ -81,12 +86,14 @@ type RungResult struct {
 }
 
 type ClimbReceipt struct {
-	Objective     Objective        `json:"objective"`
-	BaselineValue float64          `json:"baseline_value"`
-	FinalValue    float64          `json:"final_value"`
-	WinnerRungID  string           `json:"winner_rung_id,omitempty"`
-	Preflight     *PreflightReport `json:"preflight,omitempty"`
-	Rungs         []RungResult     `json:"rungs"`
+	Objective              Objective        `json:"objective"`
+	BaselineValue          float64          `json:"baseline_value"`
+	FinalValue             float64          `json:"final_value"`
+	WinnerRungID           string           `json:"winner_rung_id,omitempty"`
+	PriorPrunedRungs       int              `json:"prior_pruned_rungs,omitempty"`
+	ShortlistDeferredRungs int              `json:"shortlist_deferred_rungs,omitempty"`
+	Preflight              *PreflightReport `json:"preflight,omitempty"`
+	Rungs                  []RungResult     `json:"rungs"`
 }
 
 type Runner struct {
@@ -119,6 +126,10 @@ func (r *Runner) Run(ctx context.Context, measureBaseline func(context.Context) 
 		spec = *r.cfg.ContextSpec
 	} else {
 		spec = inferContextSpecFromRungs(rungs)
+		spec.PriorShortlisted = !r.cfg.DisableShortlistCap
+		if !r.cfg.DisableShortlistCap && r.cfg.MaxEvaluatedCandidates > 0 {
+			spec.MaxShortlist = r.cfg.MaxEvaluatedCandidates
+		}
 	}
 	report := EvaluateContext(spec)
 	preflight := &report
@@ -129,45 +140,83 @@ func (r *Runner) Run(ctx context.Context, measureBaseline func(context.Context) 
 		}, fmt.Errorf("climb: context preflight %s: %s", report.Verdict, report.Summary)
 	}
 
-	baseline, err := r.sample(ctx, measureBaseline)
-	if err != nil {
-		return ClimbReceipt{}, fmt.Errorf("climb: baseline measurement: %w", err)
-	}
-
-	receipt := ClimbReceipt{
-		Objective:     r.cfg.Objective,
-		BaselineValue: baseline.Value,
-		FinalValue:    baseline.Value,
-		Preflight:     preflight,
-		Rungs:         make([]RungResult, 0, len(rungs)),
-	}
+	minPriorProb := effectiveMinPriorProb(r.cfg.MinPriorProb, r.cfg.DisablePriorFloor)
+	maxCands := effectiveMaxCandidates(r.cfg.MaxEvaluatedCandidates, r.cfg.DisableShortlistCap)
 
 	type scheduledRung struct {
 		rung       Rung
 		priorScore *PriorScore
 		origIdx    int
 	}
-	ordered := make([]scheduledRung, len(rungs))
+	ordered := make([]scheduledRung, 0, len(rungs))
+	priorPruned := 0
+	hasAnyPrior := false
 	for i, rung := range rungs {
-		ordered[i] = scheduledRung{rung: rung, origIdx: i}
+		var psPtr *PriorScore
 		if r.cfg.PriorScorer != nil {
 			ps, err := r.cfg.PriorScorer.Score(ctx, priorCandidateFromRung(rung))
 			if err != nil {
-				return receipt, fmt.Errorf("climb: prior score rung %q: %w", rung.ID, err)
+				return ClimbReceipt{
+					Objective: r.cfg.Objective,
+					Preflight: preflight,
+					Rungs:     []RungResult{},
+				}, fmt.Errorf("climb: prior score rung %q: %w", rung.ID, err)
 			}
 			psCopy := ps
-			ordered[i].priorScore = &psCopy
+			psPtr = &psCopy
 		}
+		psPtr = mergeCandidatePriorScore(psPtr, rung.PriorProb, rung.Cost)
+		if psPtr != nil {
+			hasAnyPrior = true
+			if psPtr.BelowFloor(minPriorProb) {
+				priorPruned++
+				continue
+			}
+		}
+		ordered = append(ordered, scheduledRung{rung: rung, priorScore: psPtr, origIdx: i})
 	}
-	if r.cfg.PriorScorer != nil && len(ordered) > 1 {
+	if len(rungs) > 0 && len(ordered) == 0 {
+		return ClimbReceipt{
+			Objective:        r.cfg.Objective,
+			PriorPrunedRungs: priorPruned,
+			Preflight:        preflight,
+			Rungs:            []RungResult{},
+		}, fmt.Errorf("%w: pruned %d/%d below %.4f", ErrNoViableCandidates, priorPruned, len(rungs), minPriorProb)
+	}
+	if hasAnyPrior && len(ordered) > 1 {
 		sort.SliceStable(ordered, func(i, j int) bool {
-			si := ordered[i].priorScore.EffectiveScore()
-			sj := ordered[j].priorScore.EffectiveScore()
+			var si, sj float64
+			if ordered[i].priorScore != nil {
+				si = ordered[i].priorScore.EffectiveScore()
+			}
+			if ordered[j].priorScore != nil {
+				sj = ordered[j].priorScore.EffectiveScore()
+			}
 			if si != sj {
 				return si > sj
 			}
 			return ordered[i].origIdx < ordered[j].origIdx
 		})
+	}
+	shortlistDeferred := 0
+	if maxCands > 0 && len(ordered) > maxCands {
+		shortlistDeferred = len(ordered) - maxCands
+		ordered = ordered[:maxCands]
+	}
+
+	baseline, err := r.sample(ctx, measureBaseline)
+	if err != nil {
+		return ClimbReceipt{}, fmt.Errorf("climb: baseline measurement: %w", err)
+	}
+
+	receipt := ClimbReceipt{
+		Objective:              r.cfg.Objective,
+		BaselineValue:          baseline.Value,
+		FinalValue:             baseline.Value,
+		PriorPrunedRungs:       priorPruned,
+		ShortlistDeferredRungs: shortlistDeferred,
+		Preflight:              preflight,
+		Rungs:                  make([]RungResult, 0, len(ordered)),
 	}
 
 	currentBest := baseline.Value

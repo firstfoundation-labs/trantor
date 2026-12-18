@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"firstfoundation.si/trantor/internal/abi"
+	"firstfoundation.si/trantor/internal/doomloop"
+	"firstfoundation.si/trantor/internal/egressfloor"
 )
 
 // DefaultCircuitBreakerThreshold is the default consecutive identical refusal threshold (K=3)
@@ -20,12 +22,41 @@ const DefaultCircuitBreakerThreshold = 3
 // by the circuit breaker tracker so long-running processes cannot grow unboundedly.
 const DefaultCircuitBreakerMaxSessions = 4096
 
+const defaultCircuitBreakerRecentCap = 12
+
 type sessionRefusalState struct {
 	tool    string
 	reason  abi.ReasonCode
 	argHash string
 	count   int
 	tripped bool
+	recent  []doomloop.CallStep
+}
+
+func (s *sessionRefusalState) appendStep(step doomloop.CallStep) {
+	if cap(s.recent) == 0 {
+		s.recent = make([]doomloop.CallStep, 0, defaultCircuitBreakerRecentCap)
+	}
+	if len(s.recent) >= defaultCircuitBreakerRecentCap {
+		copy(s.recent, s.recent[1:])
+		s.recent[len(s.recent)-1] = step
+		return
+	}
+	s.recent = append(s.recent, step)
+}
+
+func classifyReasonInvariant(reason abi.ReasonCode, by string) doomloop.InvariantClass {
+	if strings.EqualFold(by, gotchasBy) || strings.Contains(strings.ToLower(by), "out_of_tree_write") {
+		return doomloop.InvariantFrozen
+	}
+	switch reason {
+	case abi.ReasonSelfModify, abi.ReasonSecretExfil, egressfloor.ReasonEgressBlock:
+		return doomloop.InvariantFrozen
+	}
+	if strings.EqualFold(abi.ReasonName(reason), "OUT_OF_TREE_WRITE") {
+		return doomloop.InvariantFrozen
+	}
+	return doomloop.PolicySoft
 }
 
 // ModelLoopKind classifies a consecutive model-side non-productive turn.

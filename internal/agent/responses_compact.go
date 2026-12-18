@@ -125,7 +125,7 @@ func CompactResponsesMessages(messages []Message, tokenBudget int, casPut func([
 			continue
 		}
 		// Unpaired, legacy, or goal-bearing tool protocol messages are kept intact.
-		if len(m.ToolCalls) > 0 || m.FunctionCall != nil || m.ToolCallID != "" || m.Role == RoleTool || m.Role == "function" {
+		if len(m.ToolCalls) > 0 || m.FunctionCall != nil || m.ToolCallID != "" || len(m.ResponsesRawInput) > 0 || m.Role == RoleTool || m.Role == "function" {
 			compacted = append(compacted, m)
 			i++
 			continue

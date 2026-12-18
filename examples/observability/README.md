@@ -11,9 +11,9 @@ The SRE walkthrough for the two operator surfaces `trantor serve` exposes
   HTTP/operation metric rows — the live process view without standing up Prometheus.
 
 This is the **runnable example** an operator points at to answer *"what do I monitor and
-how"* — distinct from the Grafana dashboard artifacts ([#66](https://github.com/anthony-chaudhary/trantor/issues/66)),
-the observability *guide* ([#163](https://github.com/anthony-chaudhary/trantor/issues/163)),
-and the env-knob doc ([#199](https://github.com/anthony-chaudhary/trantor/issues/199)).
+how"* — distinct from the Grafana dashboard artifacts ([#66](https://github.com/firstfoundation-labs/trantor/issues/66)),
+the observability *guide* ([#163](https://github.com/firstfoundation-labs/trantor/issues/163)),
+and the env-knob doc ([#199](https://github.com/firstfoundation-labs/trantor/issues/199)).
 
 ```bash
 ./run.sh
@@ -179,7 +179,7 @@ scrape_configs:
 
 This demo shows **what the two operator surfaces expose and how to query them** — it does
 **not** claim to be a complete monitoring stack. It does not ship alerting or recording
-rules or a production Grafana dashboard (that is [#66](https://github.com/anthony-chaudhary/trantor/issues/66)),
+rules or a production Grafana dashboard (that is [#66](https://github.com/firstfoundation-labs/trantor/issues/66)),
 and it does not cover long-term storage, HA Prometheus, or SLO design. The metric *names*
 it asserts are the real ones (pinned by the green test below); the PromQL and dashboard
 around them are honest starting points, not an operations runbook.
@@ -190,7 +190,7 @@ around them are honest starting points, not an operations runbook.
 |---|---|
 | [`run.sh`](run.sh) | Builds `trantor`, serves it offline, drives allow/deny/quarantine + a vDSO hit, scrapes `/metrics`, fetches `/debug/vars`, demonstrates the auth path, tears down. |
 | [`EXAMPLE-OUTPUT.md`](EXAMPLE-OUTPUT.md) | A captured run — the scraped metric lines and the `/debug/vars` JSON. |
-| [`dashboard.json`](dashboard.json) | A minimal Grafana panel definition over the four questions. Supersede with the full dashboard from [#66](https://github.com/anthony-chaudhary/trantor/issues/66) when it lands. |
+| [`dashboard.json`](dashboard.json) | A minimal Grafana panel definition over the four questions. Supersede with the full dashboard from [#66](https://github.com/firstfoundation-labs/trantor/issues/66) when it lands. |
 
 ## See also
 

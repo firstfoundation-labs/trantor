@@ -18,12 +18,12 @@ which covers the one-line base-URL repoint and the `FunctionTool` wrapper. This 
 adds the **multi-agent** specialization: the example group chat, the conversation-state
 model, and the performance comparison.
 
-This is the issue [#248](https://github.com/anthony-chaudhary/trantor/issues/248) (Track D ·
+This is the issue [#248](https://github.com/firstfoundation-labs/trantor/issues/248) (Track D ·
 **D-004**) deliverable. It maps to that issue's acceptance as: **AutoGen agents via trantor**
 (the Mode A repoint, below) · **conversation preservation** (Part 2 + the KV-cache
 narrative) · **multi-agent example** (this group chat) · **benchmark vs native** (the
 modeled reduction here; the live-model wall-clock is the deferred bench-node run owned by
-[D-001 #255](https://github.com/anthony-chaudhary/trantor/issues/255)).
+[D-001 #255](https://github.com/firstfoundation-labs/trantor/issues/255)).
 
 ## Run it
 

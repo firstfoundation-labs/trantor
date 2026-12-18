@@ -48,8 +48,10 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go
 ENV PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /src
-# Copy only the CUDA kernel sources/headers before nvcc so Go, doc, or release-note
-# edits never invalidate the multi-arch nvcc layer.
+# Copy only go.mod, internal/releasebuild, and the CUDA kernel sources/headers before
+# nvcc so unrelated Go, doc, or release-note edits never invalidate the multi-arch nvcc layer.
+COPY go.mod go.sum ./
+COPY internal/releasebuild/ internal/releasebuild/
 COPY internal/compute/cuda/ internal/compute/cuda/
 COPY internal/compute/cuda_arch.txt \
      internal/compute/cuda_backend.h \
@@ -74,55 +76,37 @@ COPY internal/compute/cuda_arch.txt \
      internal/compute/routed_expert_gemv.cu \
      internal/compute/tree_attention.cu \
      internal/compute/
-RUN if [ -n "${CUDA_ARCH}" ]; then \
-      base="${CUDA_ARCH%[af]}"; suffix="${CUDA_ARCH#"$base"}"; cc="${base#sm_}"; \
-      if ! grep -Fxq "${base}" internal/compute/cuda_arch.txt \
-         || { [ "${suffix}" = "a" ] && [ "${cc}" -lt 90 ]; } \
-         || { [ "${suffix}" = "f" ] && [ "${cc}" -lt 100 ]; }; then \
-        echo "unsupported CUDA_ARCH ${CUDA_ARCH} (base must be in cuda_arch.txt; a requires sm_90+, f requires sm_100+)"; \
-        cat internal/compute/cuda_arch.txt; exit 2; \
-      fi; \
-    fi
 
-# Compile the kernels with the build-cuda legacy driver's exact flags (same nvcc invocation the CI
-# nvcc job runs), then cgo-link the version-stamped -tags cuda binary against the
-# resident archive + this image's cudart/cublas libs. In the fat build, emit sm_120f
-# for Blackwell consumer (SM12x) so RTX 50-series GPUs run native NVFP4 W4A4 prefill
-# while keeping the compute_120 PTX floor for forward JIT compatibility.
-RUN cd internal/compute \
-    && if [ -n "${CUDA_ARCH}" ]; then \
-         cc="${CUDA_ARCH#sm_}"; gencode="-gencode arch=compute_${cc},code=${CUDA_ARCH}"; \
-       else \
-         gencode=""; while read -r arch; do \
-           cc="${arch#sm_}"; \
-           if [ "${arch}" = "sm_120" ]; then \
-             gencode="$gencode -gencode arch=compute_120f,code=sm_120f"; \
-           else \
-             gencode="$gencode -gencode arch=compute_${cc},code=${arch}"; \
-           fi; \
-         done < cuda_arch.txt; \
-         gencode="$gencode -gencode arch=compute_${cc},code=compute_${cc}"; \
-       fi \
-    && nvcc -O3 -std=c++17 --threads 0 $gencode -ccbin g++ -Xcompiler -fPIC -c cuda_kernels.cu -o cuda_kernels.o \
-    && ar rcs libtrantorcuda.a cuda_kernels.o \
-    && ln -sf libtrantorcuda.a libtrantorcuda.a
-COPY go.mod go.sum ./
+# Compile internal/compute/libtrantorcuda.a via the pure-Go stdlib-only trantorbuild
+# driver (validates CUDA_ARCH against cuda_arch.txt, emits sm_120f + compute_120 PTX floor
+# on fat builds, and archives libtrantorcuda.a directly with no legacy symlink).
+RUN go run ./internal/releasebuild/trantorbuild --cuda-only --cuda-arch="${CUDA_ARCH}"
+
 RUN --mount=type=cache,target=/go/pkg/mod GOTOOLCHAIN=auto go mod download
 COPY . .
 ENV CGO_ENABLED=1 \
     CGO_CFLAGS="-I/usr/local/cuda/include" \
     CGO_LDFLAGS="-L/src/internal/compute -L/usr/local/cuda/lib64"
-# Build through the one canonical release recipe (scripts/build.sh, #3709) with the
-# cuda tag; this stage's ENV (CGO_ENABLED=1 + the cgo cuda flags above) passes through.
+# Build through the one canonical pure-Go release entrypoint (internal/releasebuild/trantorbuild)
+# with --tags cuda; this stage's ENV (CGO_ENABLED=1 + the cgo cuda flags above) passes through.
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    OUT=/out/trantor VERSION="${APP_VERSION}" TAGS=cuda GOTOOLCHAIN=auto sh scripts/build.sh
+    GOTOOLCHAIN=auto go run ./internal/releasebuild/trantorbuild --profile release --pkg ./cmd/trantor --out /out/trantor --version "${APP_VERSION}" --tags cuda
 
 # --- runtime -------------------------------------------------------------------
 # -runtime (not -base): carries cudart/cublas so the binary's dynamic links resolve;
-# the NVIDIA Container Toolkit injects libcuda.so + the driver at `docker run --gpus`.
+# cuda-nvrtc-12-9 is installed and verified explicitly so live in-process PTX hot-reload
+# (dlopen("libnvrtc.so")) works out of the box. The NVIDIA Container Toolkit injects
+# libcuda.so + the driver at `docker run --gpus`.
 FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04
 LABEL io.modelcontextprotocol.server.name="io.github.firstfoundation-labs/trantor"
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      cuda-nvrtc-12-9 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig \
+    && ldconfig -p | grep -q "libnvrtc.so"
 RUN groupadd -r trantor && useradd -r -g trantor -d /nonexistent -s /usr/sbin/nologin trantor
 COPY --from=build /out/trantor /usr/local/bin/trantor
 # Notice files ship inside the image so redistributors can satisfy the

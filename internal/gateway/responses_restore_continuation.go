@@ -204,6 +204,7 @@ func (r *responsesRestoreContinuation) continueRestores(ctx context.Context, s *
 		copyNext := *next
 		copyNext.Usage = foldRecoveryUsage(comp.Usage, next.Usage)
 		if next.ToolCallsDropped && len(next.Message.ToolCalls) == 0 {
+			s.metrics.observeToolCallParse(toolCallParseOutcomeFailClosed, "", toolCallDropReasonName(next))
 			return r.incomplete(&copyNext, "the next model response contained unparseable tool calls"), continued
 		}
 		comp, messages = &copyNext, continued

@@ -2,9 +2,11 @@ package agent
 
 import (
 	"encoding/json"
+	"time"
 
 	"firstfoundation.si/trantor/internal/abi"
 	"firstfoundation.si/trantor/internal/codetools"
+	"firstfoundation.si/trantor/pkg/harnesskit"
 )
 
 const toolReceiptDetailRuneCap = 256
@@ -57,6 +59,10 @@ func (r ToolReceipt) JSON() string {
 		return `{"status":"error","reason":"RECEIPT_MARSHAL"}`
 	}
 	return string(b)
+}
+
+func (r ToolReceipt) ToHookAuditRecord(hookID string, phase harnesskit.HookPhase, toolName string, durationMs int64, ts time.Time) (harnesskit.HookAuditRecord, error) {
+	return HookAuditRecordFromToolReceipt(hookID, phase, toolName, r, durationMs, nil, ts)
 }
 
 // denyToolReceipt builds the typed error receipt for a refused owned-loop call. The

@@ -1,13 +1,13 @@
 # fakclient — Go SDK for the trantor gateway
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/anthony-chaudhary/trantor/pkg/fakclient.svg)](https://pkg.go.dev/github.com/anthony-chaudhary/trantor/pkg/fakclient)
+[![Go Reference](https://pkg.go.dev/badge/github.com/firstfoundation-labs/trantor/pkg/fakclient.svg)](https://pkg.go.dev/github.com/firstfoundation-labs/trantor/pkg/fakclient)
 
 A small, stdlib-only Go client for the **trantor-native verdict surface** of `trantor serve`
 — the `/v1/trantor/*` endpoints that adjudicate a tool call and return a verdict as a
-value. Part of the SDK story for [F-007](https://github.com/anthony-chaudhary/trantor/issues/205).
+value. Part of the SDK story for [F-007](https://github.com/firstfoundation-labs/trantor/issues/205).
 
 ```bash
-go get github.com/anthony-chaudhary/trantor/pkg/fakclient
+go get github.com/firstfoundation-labs/trantor/pkg/fakclient
 ```
 
 ```go

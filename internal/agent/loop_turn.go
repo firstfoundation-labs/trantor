@@ -25,6 +25,7 @@ import (
 	"firstfoundation.si/trantor/internal/stopgate"
 	"firstfoundation.si/trantor/internal/toolbound"
 	"firstfoundation.si/trantor/pkg/harnesskit"
+	"firstfoundation.si/trantor/pkg/stepspan"
 )
 
 func isEmitterRegistered(e abi.Emitter) bool {
@@ -81,6 +82,7 @@ type armRunner struct {
 	trantor                     bool
 	kernel                  *kernel.Kernel
 	speculation             *specState
+	dualPhase               *dualPhaseState
 	messages                []Message
 	tools                   []ToolDef
 	progressive             *ProgressiveToolSurface
@@ -128,13 +130,19 @@ type armRunner struct {
 	// into the loop; the next one is terminal (ErrNoFinalAnswer). Reset by any other turn.
 	reasoningOnlyStreak int
 	// finish is the native code-agent finish protocol state (finish_protocol.go). nil => off.
-	finish *finishState
+	finish     *finishState
+	persistent *persistentController
 	// maxTurns is the turn budget of the current run, set by run().
-	maxTurns            int
-	cont                continuationHints
-	pendingTurn         *TurnTelemetry
-	turnStartToolCalls  int
-	turnStartToolErrors int
+	maxTurns             int
+	cont                 continuationHints
+	pendingTurn          *TurnTelemetry
+	turnStartToolCalls   int
+	turnStartToolErrors  int
+	spans                *stepSpanState
+	currentTurnSpanID    string
+	currentTurnStartNano int64
+	pendingSystemInjects []string
+	awaitingWake         bool
 }
 
 // maxReasoningOnlyRetries bounds consecutive reasoning-only turns that are nudged rather
@@ -145,7 +153,7 @@ const maxReasoningOnlyRetries = 2
 // reasoningOnlyNudge is the content-free continuation appended after a reasoning-only turn.
 const reasoningOnlyNudge = "Continue: call a tool or give the final answer."
 
-func (r *armRunner) emitEnvelope(eventType harnesskit.EventType, payload any) {
+func (r *armRunner) emitEnvelope(turn int, eventType harnesskit.EventType, payload any) {
 	if r.envelopeSink == nil {
 		return
 	}
@@ -168,10 +176,27 @@ func (r *armRunner) emitEnvelope(eventType harnesskit.EventType, payload any) {
 		Sequence:    seq,
 		EventID:     eventID,
 		Type:        eventType,
+		Turn:        turn,
 		Sensitivity: harnesskit.SensitivityPublic,
 		Payload:     raw,
 	}
 	r.envelopeSink(env)
+}
+
+func (r *armRunner) emitUsageEnvelope(turn int, usage Usage) {
+	if r.envelopeSink == nil {
+		return
+	}
+	var costMicros int64
+	if usage.CostUSD != nil && *usage.CostUSD > 0 {
+		costMicros = int64(math.Round(*usage.CostUSD * 1e6))
+	}
+	r.emitEnvelope(turn+1, harnesskit.EventUsage, harnesskit.UsagePayload{
+		InputTokens:     int64(usage.PromptTokens),
+		OutputTokens:    int64(usage.CompletionTokens),
+		CacheReadTokens: int64(usage.CachedPromptTokens()),
+		CostMicros:      costMicros,
+	})
 }
 
 func (r *armRunner) StreamingFSM() *StreamingToolFSM {
@@ -220,18 +245,36 @@ func (r *armRunner) run(ctx context.Context, maxTurns int) error {
 	r.maxTurns = maxTurns
 	repeatedStop := false
 	for turn := 0; turn < maxTurns; turn++ {
+		if r.persistent != nil {
+			if exceeded, _ := r.persistent.CheckDeadline(time.Time{}); exceeded {
+				r.persistent.MarkHardStop(PersistentStopDeadlineReached, turn, r.metrics)
+				if r.finish != nil && r.metrics.FinalAnswer == "" {
+					r.metrics.FinalAnswer = r.finish.fallbackSummary()
+					r.metrics.FallbackFinalAnswer = true
+				}
+				r.finalizeFak()
+				return nil
+			}
+			if reminder, ok := r.persistent.TimeReminder(turn, maxTurns, time.Time{}); ok {
+				r.messages = append(r.messages, Message{Role: RoleUser, Content: reminder})
+				r.pendingSystemInjects = append(r.pendingSystemInjects, "persistent-time-reminder")
+			}
+		}
 		if note, ok := r.finish.pacingNote(turn, maxTurns); ok {
 			sessionctl.RecordFinishNudgeNext(r.cfg.trace, "pacing-note", note)
 			r.messages = append(r.messages, Message{Role: RoleUser, Content: note})
+			r.pendingSystemInjects = append(r.pendingSystemInjects, "pacing-note")
 		}
 		if note, ok := r.finish.budgetNote(turn, maxTurns); ok {
 			sessionctl.RecordFinishNudgeNext(r.cfg.trace, "budget-note", note)
 			r.messages = append(r.messages, Message{Role: RoleUser, Content: note})
+			r.pendingSystemInjects = append(r.pendingSystemInjects, "budget-note")
 		}
 		if r.repeatedFailureNudge != "" {
 			sessionctl.RecordFinishNudgeNext(r.cfg.trace, "repeated-failure", r.repeatedFailureNudge)
 			r.messages = append(r.messages, Message{Role: RoleUser, Content: r.repeatedFailureNudge})
 			r.repeatedFailureNudge = ""
+			r.pendingSystemInjects = append(r.pendingSystemInjects, "repeated-failure")
 		}
 		r.turnStartToolCalls = r.metrics.ToolCalls
 		r.turnStartToolErrors = r.metrics.ToolErrors
@@ -291,6 +334,9 @@ func (r *armRunner) run(ctx context.Context, maxTurns int) error {
 			return err
 		}
 	}
+	if r.persistent != nil {
+		r.persistent.MarkHardStop(PersistentStopTurnBudgetLow, maxTurns-1, r.metrics)
+	}
 	r.finalizeFak()
 	return nil
 }
@@ -304,7 +350,16 @@ func (r *armRunner) runSynthesisTurn(ctx context.Context, turn int) error {
 // protocol on, a turn that still yields no text becomes the deterministic run summary
 // (finish_protocol.go) and the metrics say so, so stdout is never empty and the receipt stays
 // truthful. Transport errors remain errors.
-func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) error {
+func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) (retErr error) {
+	if r.spans != nil && r.currentTurnSpanID == "" {
+		turnSpanID := r.spans.newSpanID()
+		turnStart := time.Now().UnixNano()
+		r.currentTurnSpanID = turnSpanID
+		defer func() {
+			r.spans.emitDuration(turnSpanID, "", turn, stepspan.Turn, "synthesize_final", turnStart, time.Now().UnixNano(), stepSpanStatusFromErr(retErr), "", stepspan.Attrs{})
+			r.currentTurnSpanID = ""
+		}()
+	}
 	turnSink := r.sink
 	if r.stream {
 		turnSink = func(chunk string) error {
@@ -314,7 +369,7 @@ func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) error {
 				}
 			}
 			if r.envelopeSink != nil && chunk != "" {
-				r.emitEnvelope(harnesskit.EventMessageDelta, harnesskit.MessagePayload{
+				r.emitEnvelope(turn+1, harnesskit.EventMessageDelta, harnesskit.MessagePayload{
 					MessageID: fmt.Sprintf("turn-%d", turn+1),
 					Role:      RoleAssistant,
 					Text:      chunk,
@@ -326,10 +381,13 @@ func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) error {
 	if r.finish != nil {
 		sessionctl.RecordFinishNudgeNext(r.cfg.trace, "finish-synthesis", finishSynthesisNudge)
 		r.messages = append(r.messages, Message{Role: RoleUser, Content: finishSynthesisNudge})
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "finish-synthesis", stepspan.OK, "", stepspan.Attrs{})
 	}
 	r.turnStartToolCalls = r.metrics.ToolCalls
 	r.turnStartToolErrors = r.metrics.ToolErrors
+	llmStart := time.Now().UnixNano()
 	comp, err := r.complete(ctx, r.messages, nil, turnSink)
+	r.spans.emitDuration(r.spans.newSpanID(), r.currentTurnSpanID, turn, stepspan.LLMCall, "synthesize_final", llmStart, time.Now().UnixNano(), stepSpanStatusFromErr(err), "", stepSpanLLMAttrs(r.model, comp))
 	if err != nil {
 		return err
 	}
@@ -338,6 +396,7 @@ func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) error {
 	}
 	r.metrics.Turns++
 	accumulateArmCompletionMetrics(r.metrics, comp)
+	r.emitUsageEnvelope(turn, comp.Usage)
 	r.recordPendingTurnTelemetry(comp)
 	if r.cfg != nil {
 		r.cfg.debitTurn(comp.Usage)
@@ -367,10 +426,22 @@ func (r *armRunner) synthesizeFinal(ctx context.Context, turn int) error {
 	return nil
 }
 
-func (r *armRunner) runTurn(ctx context.Context, turn int) (bool, error) {
+func (r *armRunner) runTurn(ctx context.Context, turn int) (turnStop bool, retErr error) {
 	perTurnCap, stop, err := r.beginTurn(ctx, turn)
 	if err != nil || stop {
 		return stop, err
+	}
+	if r.spans != nil && r.currentTurnSpanID != "" {
+		turnSpanID := r.currentTurnSpanID
+		turnStart := r.currentTurnStartNano
+		defer func() {
+			status := stepSpanStatusFromErr(retErr)
+			if retErr == nil && (ctx.Err() != nil || (r.stopTerminated != nil && r.stopTerminated())) {
+				status = stepspan.Cancelled
+			}
+			r.spans.emitDuration(turnSpanID, "", turn, stepspan.Turn, fmt.Sprintf("turn-%d", turn+1), turnStart, time.Now().UnixNano(), status, "", stepspan.Attrs{})
+			r.currentTurnSpanID = ""
+		}()
 	}
 
 	asst, action, err := r.requestModel(ctx, turn, perTurnCap)
@@ -385,7 +456,6 @@ func (r *armRunner) runTurn(ctx context.Context, turn int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	var turnStop bool
 	switch action {
 	case armTurnContinue:
 		turnStop = false
@@ -414,13 +484,42 @@ func (r *armRunner) runTurn(ctx context.Context, turn int) (bool, error) {
 func (r *armRunner) beginTurn(ctx context.Context, turn int) (int, bool, error) {
 	var toolTerminalPayload string
 	if turn > 0 && r.cfg.toolTerminalWake != nil {
-		select {
-		case <-r.cfg.toolTerminalWake.signal:
-			wake := r.cfg.toolTerminalWake.next()
-			payload, _ := json.Marshal(wake)
-			toolTerminalPayload = string(payload)
-		case <-ctx.Done():
-			return 0, false, ctx.Err()
+		q := r.cfg.toolTerminalWake
+		if !q.reactiveTasks {
+			select {
+			case <-q.signal:
+				wake := q.next()
+				payload, _ := json.Marshal(wake)
+				toolTerminalPayload = string(payload)
+			case <-ctx.Done():
+				return 0, false, ctx.Err()
+			}
+		} else {
+			dequeued := false
+			select {
+			case <-q.signal:
+				wake := q.next()
+				payload, _ := json.Marshal(wake)
+				toolTerminalPayload = string(payload)
+				r.awaitingWake = false
+				dequeued = true
+			default:
+			}
+			if !dequeued && r.awaitingWake {
+				if q.hasPendingWork() || (r.cfg.taskState != nil && r.cfg.taskState.HasActiveTasks()) {
+					select {
+					case <-q.signal:
+						wake := q.next()
+						payload, _ := json.Marshal(wake)
+						toolTerminalPayload = string(payload)
+						r.awaitingWake = false
+					case <-ctx.Done():
+						return 0, false, ctx.Err()
+					}
+				} else {
+					r.awaitingWake = false
+				}
+			}
 		}
 	}
 	// Mid-flight set-budget (#5158): write staged budget before the gate reads it.
@@ -444,14 +543,27 @@ func (r *armRunner) beginTurn(ctx context.Context, turn int) (int, bool, error) 
 		r.finalizeFak()
 		return 0, true, nil
 	}
+	if r.spans != nil {
+		r.currentTurnSpanID = r.spans.newSpanID()
+		r.currentTurnStartNano = time.Now().UnixNano()
+		if turn == 0 {
+			r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.UserInput, "initial", stepspan.OK, "", stepspan.Attrs{})
+		}
+		for _, name := range r.pendingSystemInjects {
+			r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, name, stepspan.OK, "", stepspan.Attrs{})
+		}
+		r.pendingSystemInjects = r.pendingSystemInjects[:0]
+	}
 	if toolTerminalPayload != "" {
 		r.cfg.toolTerminalWake.mark("DISPATCHED")
 		r.messages = append(r.messages, Message{Role: RoleUser, Content: toolTerminalPayload})
 		sessionctl.RecordToolTerminalWakeNext(r.cfg.trace, toolTerminalPayload)
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "tool_terminal_wake", stepspan.OK, "", stepspan.Attrs{})
 	}
 	r.cfg.applyPace(perTurnCap)
 	// A turn is announced only after the session gate admits it.
 	r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnStarted, Turn: turn + 1})
+	r.evaluateDualPhase(turn)
 	return perTurnCap, false, nil
 }
 
@@ -461,7 +573,11 @@ func (r *armRunner) beginTurn(ctx context.Context, turn int) (int, bool, error) 
 func (r *armRunner) requestModel(ctx context.Context, turn, perTurnCap int) (Message, armTurnAction, error) {
 	// Boundary directives are spliced in the established steer/redirect/constraint order.
 	beforeDirectives := len(r.messages)
-	r.messages = spliceTurnDirectives(*r.cfg, r.messages)
+	var spliced []splicedDirective
+	r.messages, spliced = spliceTurnDirectivesWithKinds(*r.cfg, r.messages)
+	for _, d := range spliced {
+		r.spans.emitInstant(r.currentTurnSpanID, turn, d.kind, d.name, stepspan.OK, "", stepspan.Attrs{})
+	}
 	injected := append([]Message(nil), r.messages[beforeDirectives:]...)
 	inputClaim, err := r.cfg.claimTurnInputs(turn+1, injected)
 	if err != nil {
@@ -510,7 +626,9 @@ func (r *armRunner) requestModel(ctx context.Context, turn, perTurnCap int) (Mes
 	var streamedChunks []string
 	turnSink := r.buildTurnStreamSink(ctx, turn, &streamedChunks)
 	sampleOpts := r.buildTurnSampleOpts(perTurnCap, planned)
+	llmStart := time.Now().UnixNano()
 	comp, err := r.completeObservingContinuation(ctx, planned, turnSink, sampleOpts)
+	r.spans.emitDuration(r.spans.newSpanID(), r.currentTurnSpanID, turn, stepspan.LLMCall, "complete", llmStart, time.Now().UnixNano(), stepSpanStatusFromErr(err), "", stepSpanLLMAttrs(r.model, comp))
 	if err != nil {
 		completionErr := err
 		err = releaseClaim("MODEL_DISPATCH_FAILED", err)
@@ -534,6 +652,7 @@ func (r *armRunner) requestModel(ctx context.Context, turn, perTurnCap int) (Mes
 	}
 	r.metrics.Turns++
 	accumulateArmCompletionMetrics(r.metrics, comp)
+	r.emitUsageEnvelope(turn, comp.Usage)
 	r.recordPendingTurnTelemetry(comp)
 	r.cfg.debitTurn(comp.Usage)
 	asst := comp.Message
@@ -543,6 +662,7 @@ func (r *armRunner) requestModel(ctx context.Context, turn, perTurnCap int) (Mes
 			feedback := unknownToolFeedback(comp.ToolCallsDroppedNames, r.activeTools())
 			sessionctl.RecordFinishNudgeNext(r.cfg.trace, "unknown-tool", feedback)
 			r.messages = append(r.messages, Message{Role: RoleUser, Content: feedback})
+			r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "unknown-tool", stepspan.OK, "", stepspan.Attrs{})
 			r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1, Reason: "UNKNOWN_TOOL"})
 			return Message{}, armTurnContinue, nil
 		}
@@ -557,6 +677,7 @@ func (r *armRunner) requestModel(ctx context.Context, turn, perTurnCap int) (Mes
 		return r.truncatedToolCall(turn, asst, sig, terr)
 	}
 	r.messages = append(r.messages, asst)
+	r.observeDualPhaseTurnEnd(asst)
 	if !isReasoningOnlyTurn(asst) {
 		r.reasoningOnlyStreak = 0
 	}
@@ -587,7 +708,7 @@ func (r *armRunner) buildTurnStreamSink(ctx context.Context, turn int, streamedC
 		}
 		*streamedChunks = append(*streamedChunks, chunk)
 		if r.envelopeSink != nil && chunk != "" {
-			r.emitEnvelope(harnesskit.EventMessageDelta, harnesskit.MessagePayload{
+			r.emitEnvelope(turn+1, harnesskit.EventMessageDelta, harnesskit.MessagePayload{
 				MessageID: fmt.Sprintf("turn-%d", turn+1),
 				Role:      RoleAssistant,
 				Text:      chunk,
@@ -652,6 +773,9 @@ func (r *armRunner) buildTurnSampleOpts(perTurnCap int, planned []Message) []Sam
 	}
 	if shouldApplyThinkingCap(r.cfg, r.model) {
 		sampleOpts = append(sampleOpts, ThinkingCapSampleOpts(planned)...)
+	}
+	if r.dualPhase != nil && r.model != "" {
+		sampleOpts = append(sampleOpts, WithModel(r.model))
 	}
 	return sampleOpts
 }
@@ -718,6 +842,7 @@ func (r *armRunner) evaluateModelStopGate(ctx context.Context, turn int, asst Me
 		continuation := decision.Guidance
 		sessionctl.RecordStopWitnessNext(r.cfg.trace, continuation)
 		r.messages = append(r.messages, Message{Role: RoleUser, Content: continuation})
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "stop-gate", stepspan.OK, "", stepspan.Attrs{})
 		r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1})
 		return Message{}, armTurnContinue, nil
 	}
@@ -727,14 +852,32 @@ func (r *armRunner) evaluateModelStopGate(ctx context.Context, turn int, asst Me
 		r.retireReasoningOnlyWork(ctx, "reasoning-only turn; retrying")
 		sessionctl.RecordReasoningOnlyNudgeNext(r.cfg.trace, reasoningOnlyNudge)
 		r.messages = append(r.messages, Message{Role: RoleUser, Content: reasoningOnlyNudge})
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "reasoning-only", stepspan.OK, "", stepspan.Attrs{})
 		r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1, Reason: "REASONING_ONLY_TURN"})
 		return Message{}, armTurnContinue, nil
 	}
 	if note, ok := r.finish.verifyNote(r.maxTurns - (turn + 1)); ok {
 		sessionctl.RecordFinishNudgeNext(r.cfg.trace, "verify-before-finish", note)
 		r.messages = append(r.messages, Message{Role: RoleUser, Content: note})
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "verify-before-finish", stepspan.OK, "", stepspan.Attrs{})
 		r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1, Reason: "VERIFY_BEFORE_FINISH"})
 		return Message{}, armTurnContinue, nil
+	}
+	if r.persistent != nil {
+		shouldContinue, continuation, _ := r.persistent.EvaluateStop(ctx, turn, r.maxTurns, asst.Content, r.finish, r.metrics)
+		if shouldContinue {
+			r.messages = append(r.messages, Message{Role: RoleUser, Content: continuation})
+			r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.SystemInject, "persistent-continue", stepspan.OK, "", stepspan.Attrs{})
+			r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1, Reason: "PERSISTENT_CONTINUE"})
+			return Message{}, armTurnContinue, nil
+		}
+	}
+	if r.cfg.toolTerminalWake != nil && r.cfg.toolTerminalWake.reactiveTasks && (r.cfg.toolTerminalWake.hasPendingWork() || (r.cfg.taskState != nil && r.cfg.taskState.HasActiveTasks())) && turn+1 < r.maxTurns {
+		if !boundaryIn.NotedSurrender && !boundaryIn.NotedNoAllowedPath && !stopgate.IsAbstentionNote(asst.Content) {
+			r.awaitingWake = true
+			r.cfg.emitProgress(ProgressEvent{Kind: ProgressTurnDone, Turn: turn + 1})
+			return Message{}, armTurnContinue, nil
+		}
 	}
 	if r.finish != nil && strings.TrimSpace(asst.Content) == "" {
 		r.speculation.resolve(ctx, nil, r.metrics)
@@ -780,7 +923,19 @@ func unknownToolFeedback(refused []string, tools []ToolDef) string {
 
 func (r *armRunner) activeTools() []ToolDef {
 	if r.progressive != nil {
-		return r.progressive.ActiveTools()
+		active := r.progressive.ActiveTools()
+		if r.persistent != nil {
+			present := make(map[string]bool, len(active))
+			for _, t := range active {
+				present[t.Function.Name] = true
+			}
+			for _, pt := range persistentToolDefs() {
+				if !present[pt.Function.Name] {
+					active = append(active, pt)
+				}
+			}
+		}
+		return active
 	}
 	return r.tools
 }
@@ -866,46 +1021,22 @@ func isToolResultFailure(isErr bool, verdict string, content string) bool {
 	return false
 }
 
-// dispatchToolCalls adjudicates and admits every tool call from one assistant turn.
-// armedToolOutputBound is the opt-in settle-time tool-output bound (ticket
-// existing internal/toolbound seam). When armed, the RoleTool message the turn
-// loop settles carries the toolbound-bounded head/tail preview plus the
-// spill-file notice instead of the raw result, and the full bytes live in the
-// managed spill file. Nil (the default) leaves settlement byte-for-byte
-// historical. Arming is process-scoped, like the other armed capability
-// seams in this package.
 var armedToolOutputBound atomic.Pointer[toolbound.Bounder]
 
-// ArmToolOutputBound opts the agent loop into settle-time tool-output bounding
-// with the given limits (MaxLines/MaxBytes; SpillDir empty = os.TempDir()). It
-// returns the active Bounder so the caller can manage spill retention
-// (CleanupSpillFiles). DisarmToolOutputBound restores the historical unbounded
-// settlement.
 func ArmToolOutputBound(opts toolbound.Options) *toolbound.Bounder {
 	b := toolbound.New(opts)
 	armedToolOutputBound.Store(b)
 	return b
 }
 
-// DisarmToolOutputBound restores the historical unbounded tool-result settlement.
 func DisarmToolOutputBound() {
 	armedToolOutputBound.Store(nil)
 }
 
-// ActiveToolOutputBound returns the armed settle-time bounder, or nil when unarmed.
 func ActiveToolOutputBound() *toolbound.Bounder {
 	return armedToolOutputBound.Load()
 }
 
-// settleToolResultContent returns the RoleTool message content for one executed
-// tool result under the optional settle-time bound. Unarmed (the default) it
-// returns the content byte-for-byte unchanged. Armed and over the cap, the
-// message carries the head/tail preview plus the spill-file notice while the
-// full bytes stay in the managed spill file. Bounding is presentation, not
-// admission: the injection scan and the metrics checks earlier in commitOne
-// deliberately read the UNTRUNCATED content, and a spill-write failure degrades
-// to the historical full-content message (fail-open) so the bound can never
-// break the loop.
 func shouldAutoPromoteProcTools(toolName, content string) bool {
 	if toolName != "Bash" && toolName != "bash" {
 		return false
@@ -941,20 +1072,37 @@ func (r *armRunner) settleToolResultContentForTool(tool, content string) string 
 	if r.progressive != nil && shouldAutoPromoteProcTools(tool, content) {
 		r.progressive.Promote(ToolFakProcTriage, ToolFakProcReap)
 	}
-	return r.settleToolResultContent(content)
+	return r.settleToolResultContentWithTool(tool, content)
 }
 
 func (r *armRunner) settleToolResultContent(content string) string {
+	return r.settleToolResultContentWithTool("", content)
+}
+
+func (r *armRunner) settleToolResultContentWithTool(tool, content string) string {
 	b := armedToolOutputBound.Load()
-	if b == nil && os.Getenv("TRANTOR_AGENT_TOOL_OUTPUT_SPILL") == "1" {
-		b = ArmToolOutputBound(toolbound.Options{})
-	}
 	if b == nil {
-		return content
+		if os.Getenv("TRANTOR_AGENT_TOOL_OUTPUT_SPILL") == "0" {
+			return content
+		}
+		b = toolbound.New(toolbound.DefaultOptions())
 	}
 	bo, err := b.Bound(content)
 	if err != nil || bo == nil || !bo.Truncated {
 		return content
+	}
+	if ActiveHookAuditObserver() != nil {
+		if handle, herr := SpilloverHandleFromBound(bo); herr == nil {
+			emitHookAuditRecord(harnesskit.HookAuditRecord{
+				HookID:    "toolbound",
+				Phase:     harnesskit.HookPhasePostToolUse,
+				Verdict:   harnesskit.HookVerdictRewrite,
+				ToolName:  tool,
+				Reason:    "tool_output_spilled",
+				Spillover: handle,
+				Timestamp: time.Now().UTC(),
+			})
+		}
 	}
 	return bo.Preview
 }
@@ -966,6 +1114,9 @@ func (r *armRunner) finalizeFak() {
 	if r.progressive != nil && r.metrics != nil {
 		st := r.progressive.Stats()
 		r.metrics.ProgressiveStats = &st
+	}
+	if r.persistent != nil && r.metrics != nil {
+		r.metrics.Persistent = r.persistent.Metrics()
 	}
 }
 
@@ -1225,7 +1376,7 @@ func (r *armRunner) completeObservingContinuation(ctx context.Context, planned [
 	r.cont.setReceipt(nil)
 	owner, scoped := prefixCacheIdentityFromContext(ctx)
 	if !scoped || continuationTreeFromContext(ctx) == nil {
-		return r.complete(ctx, planned, r.activeTools(), sink, opts...)
+		return r.activePhaseComplete(ctx, planned, r.activeTools(), sink, opts...)
 	}
 	var mu sync.Mutex
 	var seen []NativeContinuationReceipt
@@ -1234,7 +1385,7 @@ func (r *armRunner) completeObservingContinuation(ctx context.Context, planned [
 		seen = append(seen, rc)
 		mu.Unlock()
 	})
-	comp, err := r.complete(obsCtx, planned, r.activeTools(), sink, opts...)
+	comp, err := r.activePhaseComplete(obsCtx, planned, r.activeTools(), sink, opts...)
 	mu.Lock()
 	defer mu.Unlock()
 	if err == nil && ctx.Err() == nil && len(seen) == continuationMaxReceipt &&

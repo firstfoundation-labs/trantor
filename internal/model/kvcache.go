@@ -16,6 +16,8 @@ type KVCache struct {
 	kQ8  []kvPackedRow
 	vQ8  []kvPackedRow
 
+	producerMap *KVProducerMap
+
 	mutGen uint64
 }
 

@@ -1,7 +1,7 @@
 // Command extdriver is the worked OUT-OF-TREE driver for trantor's ABI.
 //
 // It lives in its own module (see go.mod) and imports ONLY
-// github.com/anthony-chaudhary/trantor/pkg/abi — never internal/abi, which Go's
+// firstfoundation.si/trantor/pkg/abi — never internal/abi, which Go's
 // internal/ rule would forbid from here. It claims BOTH vendor numbers
 // end-to-end:
 //

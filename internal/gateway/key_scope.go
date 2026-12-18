@@ -133,6 +133,9 @@ func operatorPlaneRoute(path string) bool {
 	if route == "/v1/admin" || strings.HasPrefix(route, "/v1/admin/") {
 		return true
 	}
+	if route == "/v1/trantor/v41" || strings.HasPrefix(route, "/v1/trantor/v41/") || route == "/v1/trantor/components" || strings.HasPrefix(route, "/v1/trantor/components/") || route == "/v1/engine" || strings.HasPrefix(route, "/v1/engine/") {
+		return true
+	}
 	switch route {
 	case "/v1/trantor/policy/reload", "/v1/trantor/policy/rollback", "/v1/trantor/route/reload", "/v1/trantor/kv/reload", "/v1/trantor/mcp", "/v1/trantor/components", "/v1/trantor/components/reload", "/v1/trantor/components/rollback", "/v1/trantor/revoke":
 		return true

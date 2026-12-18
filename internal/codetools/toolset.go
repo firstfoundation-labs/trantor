@@ -134,7 +134,9 @@ type Config struct {
 // synchronized mutation-lock registry serializes competing updates to one target.
 type Toolset struct {
 	root                 string
-	evalRoot             string // root with symlinks resolved — the base every escape check compares against
+	evalRoot             string   // root with symlinks resolved — the base every escape check compares against
+	fsRoot               *os.Root // open directory handle confining workspace mutations
+	rootUsers            int
 	limits               Limits
 	policy               Policy
 	focusedCommands      bool
@@ -284,6 +286,10 @@ func (t *Toolset) Close() {
 			<-wait
 		}
 		t.lifeMu.Lock()
+		if t.fsRoot != nil {
+			_ = t.fsRoot.Close()
+			t.fsRoot = nil
+		}
 		t.closed = true
 		t.lifeMu.Unlock()
 	})

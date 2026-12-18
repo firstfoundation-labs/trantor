@@ -73,6 +73,7 @@ type InKernelPlannerConfig struct {
 	Qwen35MetalGDNSequence    bool
 	Q4KGateUpOutputSlab       bool
 	DenseGPULayers            int
+	SpeculativeMode           string
 	CompactHistoryBudget      int
 	ElideStaleReads           bool
 	DeferColdTools            bool
@@ -173,6 +174,7 @@ func NewInKernelPlannerWithConfig(m *model.Model, tok *tokenizer.Tokenizer, mode
 		qwenQ4KPrefillChunkConfigErr: prefillChunkErr,
 		qwen35MetalGDNSequence:       cfg.Qwen35MetalGDNSequence,
 		q4kGateUpOutputSlab:          cfg.Q4KGateUpOutputSlab,
+		speculativeMode:              strings.ToLower(strings.TrimSpace(cfg.SpeculativeMode)),
 		compactHistoryBudget:         cfg.CompactHistoryBudget,
 		elideStaleReads:              cfg.ElideStaleReads,
 		deferColdTools:               cfg.DeferColdTools,

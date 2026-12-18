@@ -12,7 +12,7 @@ Verdict: **ABSENT** — no production call path invokes this package yet
 
 Evidence (read-only, run from the repo root):
 
-- `rg -n "github.com/anthony-chaudhary/trantor/pkg/vulkanregistry"` over the whole
+- `rg -n "github.com/firstfoundation-labs/trantor/pkg/vulkanregistry"` over the whole
   tree: 0 hits — zero importers, test or otherwise.
 - `rg -n "vulkanregistry" cmd/ internal/ -g '*.go'`: 0 hits outside this
   package; no verb/registry table entry references it.

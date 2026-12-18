@@ -184,13 +184,15 @@ func fingerprintDecoder(dec TokenDecoder) string {
 // RowCheckpoint is an immutable snapshot of a single batch row's FSM state
 // used for speculative decode verification and rollback.
 type RowCheckpoint struct {
-	row      int
-	mask     *JSONSchemaMask
-	cursors  []jsonCursor
-	dead     bool
-	finished bool
-	step     int
-	valid    bool
+	row        int
+	mask       *JSONSchemaMask
+	cursors    []jsonCursor
+	dead       bool
+	finished   bool
+	step       int
+	thinking   *ThinkingBudgetConstraint
+	thinkingCP ThinkingBudgetCheckpoint
+	valid      bool
 }
 
 // BatchSnapshot captures the full state of every row in a BatchBitmaskFSM.
@@ -204,6 +206,7 @@ type batchFSMRow struct {
 	dead     bool
 	finished bool
 	step     int
+	thinking *ThinkingBudgetConstraint
 }
 
 // BatchBitmaskFSM maintains B independent decode-time constrained-decoding
@@ -344,6 +347,23 @@ func (b *BatchBitmaskFSM) checkRow(row int) error {
 	return nil
 }
 
+// SetRowThinkingBudget attaches or clears a per-row ThinkingBudgetConstraint.
+func (b *BatchBitmaskFSM) SetRowThinkingBudget(row int, c *ThinkingBudgetConstraint) error {
+	if err := b.checkRow(row); err != nil {
+		return err
+	}
+	b.rows[row].thinking = c
+	return nil
+}
+
+// RowThinkingBudget returns the ThinkingBudgetConstraint attached to row, or nil.
+func (b *BatchBitmaskFSM) RowThinkingBudget(row int) (*ThinkingBudgetConstraint, error) {
+	if err := b.checkRow(row); err != nil {
+		return nil, err
+	}
+	return b.rows[row].thinking, nil
+}
+
 // FillRowBitmask writes the packed uint64 token bitmask for row into dst.
 // dst must have length >= b.BitmaskWords().
 func (b *BatchBitmaskFSM) FillRowBitmask(row int, dst []uint64) error {
@@ -358,6 +378,9 @@ func (b *BatchBitmaskFSM) FillRowBitmask(row int, dst []uint64) error {
 	if r.mask == nil {
 		for id := 0; id < b.vocabSize; id++ {
 			dst[id>>6] |= 1 << (uint(id) & 63)
+		}
+		if r.thinking != nil {
+			return r.thinking.ApplyBitmask(dst[:b.words], b.vocabSize)
 		}
 		return nil
 	}
@@ -379,6 +402,9 @@ func (b *BatchBitmaskFSM) FillRowBitmask(row int, dst []uint64) error {
 		} else {
 			dst[eos>>6] &^= 1 << (uint(eos) & 63)
 		}
+	}
+	if r.thinking != nil {
+		return r.thinking.ApplyBitmask(dst[:b.words], b.vocabSize)
 	}
 	return nil
 }
@@ -459,12 +485,22 @@ func (b *BatchBitmaskFSM) StepRow(row, tokenID int) error {
 		return fmt.Errorf("%w: row %d cannot advance (finished=%v dead=%v)", ErrBatchFSMRefusal, row, r.finished, r.dead)
 	}
 	if r.mask == nil {
+		if r.thinking != nil {
+			if err := r.thinking.Step(tokenID); err != nil {
+				return err
+			}
+		}
 		r.step++
 		return nil
 	}
 	if tokenID == r.mask.eos {
 		if !r.isComplete() {
 			return fmt.Errorf("%w: row %d EOS before complete schema", ErrBatchFSMRefusal, row)
+		}
+		if r.thinking != nil {
+			if err := r.thinking.Step(tokenID); err != nil {
+				return err
+			}
 		}
 		r.finished = true
 		r.step++
@@ -485,6 +521,11 @@ func (b *BatchBitmaskFSM) StepRow(row, tokenID int) error {
 		}
 		if !alive {
 			return fmt.Errorf("%w: row %d token %d violates grammar", ErrBatchFSMRefusal, row, tokenID)
+		}
+	}
+	if r.thinking != nil {
+		if err := r.thinking.Step(tokenID); err != nil {
+			return err
 		}
 	}
 	r.state.cursors = next
@@ -548,7 +589,7 @@ func (b *BatchBitmaskFSM) RollbackRow(row int, cp RowCheckpoint) error {
 	if err := b.checkRow(row); err != nil {
 		return err
 	}
-	if !cp.valid || cp.row != row || cp.mask != b.rows[row].mask {
+	if !cp.valid || cp.row != row || cp.mask != b.rows[row].mask || cp.thinking != b.rows[row].thinking {
 		return fmt.Errorf("%w: invalid checkpoint for row %d", ErrBatchFSMRefusal, row)
 	}
 	fromStep := b.rows[row].step
@@ -578,7 +619,7 @@ func (b *BatchBitmaskFSM) Rollback(snap BatchSnapshot) error {
 		return fmt.Errorf("%w: invalid batch snapshot", ErrBatchFSMRefusal)
 	}
 	for i, cp := range snap.rows {
-		if !cp.valid || cp.row != i || cp.mask != b.rows[i].mask {
+		if !cp.valid || cp.row != i || cp.mask != b.rows[i].mask || cp.thinking != b.rows[i].thinking {
 			return fmt.Errorf("%w: invalid snapshot row %d", ErrBatchFSMRefusal, i)
 		}
 	}
@@ -608,14 +649,20 @@ func (r *batchFSMRow) checkpoint(row int) RowCheckpoint {
 		cursors = make([]jsonCursor, len(r.state.cursors))
 		copy(cursors, r.state.cursors)
 	}
+	var thinkingCP ThinkingBudgetCheckpoint
+	if r.thinking != nil {
+		thinkingCP = r.thinking.Checkpoint()
+	}
 	return RowCheckpoint{
-		row:      row,
-		mask:     r.mask,
-		cursors:  cursors,
-		dead:     r.dead,
-		finished: r.finished,
-		step:     r.step,
-		valid:    true,
+		row:        row,
+		mask:       r.mask,
+		cursors:    cursors,
+		dead:       r.dead,
+		finished:   r.finished,
+		step:       r.step,
+		thinking:   r.thinking,
+		thinkingCP: thinkingCP,
+		valid:      true,
 	}
 }
 
@@ -629,4 +676,497 @@ func (r *batchFSMRow) restore(cp RowCheckpoint) {
 	r.dead = cp.dead
 	r.finished = cp.finished
 	r.step = cp.step
+	if r.thinking != nil {
+		_ = r.thinking.Rollback(cp.thinkingCP)
+	}
+}
+
+const MaxFactoredSparsePatches = 64
+
+type SparseTokenPatch struct {
+	TokenID int
+	Allow   bool
+}
+
+func ApplyFactoredInt32Mask(dst, synMask, semMask []int32, vocabSize int, patches []SparseTokenPatch) error {
+	if vocabSize <= 0 {
+		return fmt.Errorf("%w: invalid vocab size %d", ErrBatchFSMRefusal, vocabSize)
+	}
+	words := (vocabSize + 31) / 32
+	if len(dst) != words || len(synMask) != words || len(semMask) != words {
+		return fmt.Errorf("%w: factored bitmask length mismatch (want %d words)", ErrBatchFSMRefusal, words)
+	}
+	if len(patches) > MaxFactoredSparsePatches {
+		return fmt.Errorf("%w: sparse patch count %d exceeds %d", ErrBatchFSMRefusal, len(patches), MaxFactoredSparsePatches)
+	}
+	for i := 0; i < words; i++ {
+		dst[i] = synMask[i] & semMask[i]
+	}
+	if rem := vocabSize & 31; rem != 0 && words > 0 {
+		tailMask := (uint32(1) << uint(rem)) - 1
+		dst[words-1] = int32(uint32(dst[words-1]) & tailMask)
+	}
+	for _, p := range patches {
+		if p.TokenID < 0 || p.TokenID >= vocabSize {
+			continue
+		}
+		w := p.TokenID >> 5
+		bit := uint32(1) << uint(p.TokenID&31)
+		if p.Allow {
+			dst[w] = int32(uint32(dst[w]) | bit)
+		} else {
+			dst[w] = int32(uint32(dst[w]) &^ bit)
+		}
+	}
+	return nil
+}
+
+const (
+	minThinkingLoopNgramTokens      = 8
+	maxThinkingLoopNgramTokens      = 128
+	defaultThinkingLoopWindowTokens = 512
+)
+
+// ThinkingPhase represents the lifecycle stage of a ThinkingBudgetConstraint.
+type ThinkingPhase uint8
+
+const (
+	ThinkingPhaseWaitingOpen ThinkingPhase = iota
+	ThinkingPhaseThinking
+	ThinkingPhaseForcingClose
+	ThinkingPhaseDone
+)
+
+// String returns a human-readable name for ThinkingPhase.
+func (p ThinkingPhase) String() string {
+	switch p {
+	case ThinkingPhaseWaitingOpen:
+		return "waiting_open"
+	case ThinkingPhaseThinking:
+		return "thinking"
+	case ThinkingPhaseForcingClose:
+		return "forcing_close"
+	case ThinkingPhaseDone:
+		return "done"
+	default:
+		return fmt.Sprintf("ThinkingPhase(%d)", p)
+	}
+}
+
+// ThinkingTrigger identifies what caused a forced close transition.
+type ThinkingTrigger uint8
+
+const (
+	ThinkingTriggerNone ThinkingTrigger = iota
+	ThinkingTriggerBudget
+	ThinkingTriggerLoop
+)
+
+// String returns a human-readable name for ThinkingTrigger.
+func (t ThinkingTrigger) String() string {
+	switch t {
+	case ThinkingTriggerNone:
+		return "none"
+	case ThinkingTriggerBudget:
+		return "budget"
+	case ThinkingTriggerLoop:
+		return "loop"
+	default:
+		return fmt.Sprintf("ThinkingTrigger(%d)", t)
+	}
+}
+
+// ThinkingBudgetConfig configures an in-sampler ThinkingBudgetConstraint.
+type ThinkingBudgetConfig struct {
+	OpenTokenID       int
+	CloseTokenID      int
+	CloseNoteTokenIDs []int
+	MaxThinkTokens    int
+	MaxOutputTokens   int
+	AnswerReserve     int
+	LoopNgramTokens   int
+	LoopWindowTokens  int
+	StartInThinking   bool
+}
+
+// ThinkingBudgetCheckpoint is an immutable snapshot of a ThinkingBudgetConstraint
+// for speculative decode rollback.
+type ThinkingBudgetCheckpoint struct {
+	owner               *ThinkingBudgetConstraint
+	phase               ThinkingPhase
+	trigger             ThinkingTrigger
+	thinkTokens         int
+	totalTokens         int
+	forcePos            int
+	truncateToBareClose bool
+	tokenRing           []int
+	tokenPos            int
+	tokenCount          int
+	hashRing            []uint64
+	hashPos             int
+	hashLen             int
+	valid               bool
+}
+
+// ThinkingBudgetConstraint enforces a per-sequence thinking token budget and
+// rolling n-gram loop guard by forcing a single-token bitmask close sequence.
+type ThinkingBudgetConstraint struct {
+	openTokenID         int
+	closeTokenID        int
+	closeNote           []int
+	effectiveBudget     int
+	maxOutputTokens     int
+	loopN               int
+	phase               ThinkingPhase
+	trigger             ThinkingTrigger
+	thinkTokens         int
+	totalTokens         int
+	forcePos            int
+	truncateToBareClose bool
+	tokenRing           []int
+	tokenPos            int
+	tokenCount          int
+	hashRing            []uint64
+	hashPos             int
+	hashLen             int
+	hashCounts          map[uint64]int
+}
+
+// NewThinkingBudgetConstraint constructs a validated ThinkingBudgetConstraint.
+func NewThinkingBudgetConstraint(cfg ThinkingBudgetConfig) (*ThinkingBudgetConstraint, error) {
+	if cfg.CloseTokenID < 0 {
+		return nil, fmt.Errorf("%w: thinking close token %d must be non-negative", ErrBatchFSMRefusal, cfg.CloseTokenID)
+	}
+	if cfg.OpenTokenID >= 0 && cfg.OpenTokenID == cfg.CloseTokenID {
+		return nil, fmt.Errorf("%w: thinking open and close token IDs must differ (%d)", ErrBatchFSMRefusal, cfg.OpenTokenID)
+	}
+	if cfg.MaxOutputTokens < 0 || cfg.AnswerReserve < 0 {
+		return nil, fmt.Errorf("%w: max output (%d) and answer reserve (%d) must be non-negative", ErrBatchFSMRefusal, cfg.MaxOutputTokens, cfg.AnswerReserve)
+	}
+	var closeNote []int
+	if len(cfg.CloseNoteTokenIDs) > 0 {
+		closeNote = make([]int, len(cfg.CloseNoteTokenIDs))
+		for i, tok := range cfg.CloseNoteTokenIDs {
+			if tok < 0 {
+				return nil, fmt.Errorf("%w: close note token[%d] (%d) must be non-negative", ErrBatchFSMRefusal, i, tok)
+			}
+			closeNote[i] = tok
+		}
+	}
+
+	effectiveBudget := cfg.MaxThinkTokens
+	if cfg.MaxOutputTokens > 0 && cfg.AnswerReserve > 0 {
+		reserveCap := cfg.MaxOutputTokens - cfg.AnswerReserve
+		if reserveCap < 0 {
+			reserveCap = 0
+		}
+		if effectiveBudget < 0 || reserveCap < effectiveBudget {
+			effectiveBudget = reserveCap
+		}
+	}
+
+	var (
+		loopN      int
+		tokenRing  []int
+		hashRing   []uint64
+		hashCounts map[uint64]int
+	)
+	if cfg.LoopNgramTokens > 0 {
+		loopN = cfg.LoopNgramTokens
+		if loopN < minThinkingLoopNgramTokens {
+			loopN = minThinkingLoopNgramTokens
+		}
+		if loopN > maxThinkingLoopNgramTokens {
+			loopN = maxThinkingLoopNgramTokens
+		}
+		loopW := cfg.LoopWindowTokens
+		if loopW <= 0 {
+			loopW = defaultThinkingLoopWindowTokens
+		}
+		tokenRing = make([]int, loopN)
+		hashRing = make([]uint64, loopW)
+		hashCounts = make(map[uint64]int, loopW)
+	}
+
+	c := &ThinkingBudgetConstraint{
+		openTokenID:     cfg.OpenTokenID,
+		closeTokenID:    cfg.CloseTokenID,
+		closeNote:       closeNote,
+		effectiveBudget: effectiveBudget,
+		maxOutputTokens: cfg.MaxOutputTokens,
+		loopN:           loopN,
+		phase:           ThinkingPhaseWaitingOpen,
+		tokenRing:       tokenRing,
+		hashRing:        hashRing,
+		hashCounts:      hashCounts,
+	}
+	if cfg.StartInThinking {
+		if effectiveBudget == 0 {
+			c.enterForcingClose(ThinkingTriggerBudget)
+		} else {
+			c.phase = ThinkingPhaseThinking
+		}
+	}
+	return c, nil
+}
+
+// Phase returns the current thinking lifecycle phase.
+func (c *ThinkingBudgetConstraint) Phase() ThinkingPhase {
+	if c == nil {
+		return ThinkingPhaseDone
+	}
+	return c.phase
+}
+
+// Trigger returns the reason forced close was entered, or ThinkingTriggerNone.
+func (c *ThinkingBudgetConstraint) Trigger() ThinkingTrigger {
+	if c == nil {
+		return ThinkingTriggerNone
+	}
+	return c.trigger
+}
+
+// ThinkTokens returns the number of tokens generated while in ThinkingPhaseThinking.
+func (c *ThinkingBudgetConstraint) ThinkTokens() int {
+	if c == nil {
+		return 0
+	}
+	return c.thinkTokens
+}
+
+// TotalTokens returns the total number of tokens stepped through this constraint.
+func (c *ThinkingBudgetConstraint) TotalTokens() int {
+	if c == nil {
+		return 0
+	}
+	return c.totalTokens
+}
+
+// ForcedClosePending reports whether the constraint is actively forcing a close sequence.
+func (c *ThinkingBudgetConstraint) ForcedClosePending() bool {
+	return c != nil && c.phase == ThinkingPhaseForcingClose
+}
+
+// NextForcedToken returns the next token required during ThinkingPhaseForcingClose.
+func (c *ThinkingBudgetConstraint) NextForcedToken() (int, bool) {
+	if c == nil || c.phase != ThinkingPhaseForcingClose {
+		return 0, false
+	}
+	if c.truncateToBareClose {
+		if c.forcePos == 0 {
+			return c.closeTokenID, true
+		}
+		return 0, false
+	}
+	if c.forcePos < len(c.closeNote) {
+		return c.closeNote[c.forcePos], true
+	}
+	if c.forcePos == len(c.closeNote) {
+		return c.closeTokenID, true
+	}
+	return 0, false
+}
+
+// ApplyBitmask restricts dst to ONLY the next forced-close token while in
+// ThinkingPhaseForcingClose, and leaves dst unchanged in all other phases.
+func (c *ThinkingBudgetConstraint) ApplyBitmask(dst []uint64, vocabSize int) error {
+	if c == nil {
+		return nil
+	}
+	if vocabSize <= 0 {
+		return fmt.Errorf("%w: invalid vocab size %d", ErrBatchFSMRefusal, vocabSize)
+	}
+	words := (vocabSize + 63) / 64
+	if len(dst) < words {
+		return fmt.Errorf("%w: bitmask dst len %d < %d", ErrBatchFSMRefusal, len(dst), words)
+	}
+	if c.phase != ThinkingPhaseForcingClose {
+		return nil
+	}
+	clear(dst[:words])
+	if tok, ok := c.NextForcedToken(); ok && tok >= 0 && tok < vocabSize {
+		dst[tok>>6] |= 1 << (uint(tok) & 63)
+	}
+	return nil
+}
+
+// Step advances the constraint by one sampled tokenID.
+func (c *ThinkingBudgetConstraint) Step(tokenID int) error {
+	if c == nil {
+		return nil
+	}
+	if tokenID < 0 {
+		return fmt.Errorf("%w: negative token %d", ErrBatchFSMRefusal, tokenID)
+	}
+	switch c.phase {
+	case ThinkingPhaseWaitingOpen:
+		c.totalTokens++
+		if c.openTokenID >= 0 && tokenID == c.openTokenID {
+			if c.effectiveBudget == 0 {
+				c.enterForcingClose(ThinkingTriggerBudget)
+			} else {
+				c.phase = ThinkingPhaseThinking
+			}
+		}
+		return nil
+	case ThinkingPhaseThinking:
+		c.totalTokens++
+		if tokenID == c.closeTokenID {
+			c.phase = ThinkingPhaseDone
+			return nil
+		}
+		c.thinkTokens++
+		loopHit := c.recordThinkingToken(tokenID)
+		if c.effectiveBudget >= 0 && c.thinkTokens >= c.effectiveBudget {
+			c.enterForcingClose(ThinkingTriggerBudget)
+		} else if loopHit {
+			c.enterForcingClose(ThinkingTriggerLoop)
+		}
+		return nil
+	case ThinkingPhaseForcingClose:
+		want, ok := c.NextForcedToken()
+		if !ok || tokenID != want {
+			return fmt.Errorf("%w: forced close requires token %d, got %d", ErrBatchFSMRefusal, want, tokenID)
+		}
+		c.totalTokens++
+		c.forcePos++
+		seqLen := 1
+		if !c.truncateToBareClose {
+			seqLen = len(c.closeNote) + 1
+		}
+		if c.forcePos >= seqLen {
+			c.phase = ThinkingPhaseDone
+		}
+		return nil
+	case ThinkingPhaseDone:
+		c.totalTokens++
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid thinking phase %d", ErrBatchFSMRefusal, c.phase)
+	}
+}
+
+// Checkpoint captures an immutable snapshot of c for speculative rollback.
+func (c *ThinkingBudgetConstraint) Checkpoint() ThinkingBudgetCheckpoint {
+	if c == nil {
+		return ThinkingBudgetCheckpoint{}
+	}
+	var tokenRing []int
+	if len(c.tokenRing) > 0 && c.tokenCount > 0 {
+		tokenRing = make([]int, len(c.tokenRing))
+		copy(tokenRing, c.tokenRing)
+	}
+	var hashRing []uint64
+	if c.hashLen > 0 {
+		hashRing = make([]uint64, c.hashLen)
+		copy(hashRing, c.hashRing[:c.hashLen])
+	}
+	return ThinkingBudgetCheckpoint{
+		owner:               c,
+		phase:               c.phase,
+		trigger:             c.trigger,
+		thinkTokens:         c.thinkTokens,
+		totalTokens:         c.totalTokens,
+		forcePos:            c.forcePos,
+		truncateToBareClose: c.truncateToBareClose,
+		tokenRing:           tokenRing,
+		tokenPos:            c.tokenPos,
+		tokenCount:          c.tokenCount,
+		hashRing:            hashRing,
+		hashPos:             c.hashPos,
+		hashLen:             c.hashLen,
+		valid:               true,
+	}
+}
+
+// Rollback restores c to cp bit-exactly.
+func (c *ThinkingBudgetConstraint) Rollback(cp ThinkingBudgetCheckpoint) error {
+	if c == nil || !cp.valid || cp.owner != c {
+		return fmt.Errorf("%w: invalid thinking budget checkpoint", ErrBatchFSMRefusal)
+	}
+	c.phase = cp.phase
+	c.trigger = cp.trigger
+	c.thinkTokens = cp.thinkTokens
+	c.totalTokens = cp.totalTokens
+	c.forcePos = cp.forcePos
+	c.truncateToBareClose = cp.truncateToBareClose
+	c.tokenPos = cp.tokenPos
+	c.tokenCount = cp.tokenCount
+	c.hashPos = cp.hashPos
+	c.hashLen = cp.hashLen
+	if len(c.tokenRing) > 0 {
+		clear(c.tokenRing)
+		copy(c.tokenRing, cp.tokenRing)
+	}
+	if len(c.hashRing) > 0 {
+		clear(c.hashRing)
+		copy(c.hashRing, cp.hashRing)
+		clear(c.hashCounts)
+		for i := 0; i < c.hashLen; i++ {
+			c.hashCounts[c.hashRing[i]]++
+		}
+	}
+	return nil
+}
+
+func (c *ThinkingBudgetConstraint) enterForcingClose(trigger ThinkingTrigger) {
+	c.phase = ThinkingPhaseForcingClose
+	c.trigger = trigger
+	c.forcePos = 0
+	c.truncateToBareClose = c.maxOutputTokens > 0 && (c.maxOutputTokens-c.totalTokens) < len(c.closeNote)+1
+}
+
+func (c *ThinkingBudgetConstraint) recordThinkingToken(tokenID int) bool {
+	if c.loopN <= 0 {
+		return false
+	}
+	c.tokenRing[c.tokenPos] = tokenID
+	c.tokenPos++
+	if c.tokenPos == c.loopN {
+		c.tokenPos = 0
+	}
+	c.tokenCount++
+	if c.tokenCount < c.loopN {
+		return false
+	}
+	h := hashThinkingNgram(c.tokenRing, c.tokenPos)
+	repeated := c.hashCounts[h] > 0
+	if c.hashLen == len(c.hashRing) {
+		evict := c.hashRing[c.hashPos]
+		c.hashCounts[evict]--
+		if c.hashCounts[evict] <= 0 {
+			delete(c.hashCounts, evict)
+		}
+	} else {
+		c.hashLen++
+	}
+	c.hashRing[c.hashPos] = h
+	c.hashPos++
+	if c.hashPos == len(c.hashRing) {
+		c.hashPos = 0
+	}
+	c.hashCounts[h]++
+	return repeated
+}
+
+func hashThinkingNgram(ring []int, head int) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	mix := func(tok int) {
+		v := uint64(tok)
+		for shift := 0; shift < 64; shift += 8 {
+			h ^= (v >> uint(shift)) & 0xff
+			h *= prime64
+		}
+	}
+	for i := head; i < len(ring); i++ {
+		mix(ring[i])
+	}
+	for i := 0; i < head; i++ {
+		mix(ring[i])
+	}
+	return h
 }

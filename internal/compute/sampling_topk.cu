@@ -649,7 +649,9 @@ __device__ __forceinline__ double bitplane_block_sum_f64(double v, double* scrat
   for (int off = 16; off > 0; off >>= 1) total += __shfl_down_sync(mask, total, off);
   if (threadIdx.x == 0) scratch[0] = total;
   __syncthreads();
-  return scratch[0];
+  const double out = scratch[0];
+  __syncthreads();
+  return out;
 }
 
 __device__ __forceinline__ double bitplane_block_max_f64(double v, double* scratch) {
@@ -670,7 +672,9 @@ __device__ __forceinline__ double bitplane_block_max_f64(double v, double* scrat
   }
   if (threadIdx.x == 0) scratch[0] = best;
   __syncthreads();
-  return scratch[0];
+  const double out = scratch[0];
+  __syncthreads();
+  return out;
 }
 
 __device__ __forceinline__ int bitplane_block_any_int(int flag, int* scratch) {
@@ -685,7 +689,9 @@ __device__ __forceinline__ int bitplane_block_any_int(int flag, int* scratch) {
   for (int off = 16; off > 0; off >>= 1) any |= __shfl_down_sync(mask, any, off);
   if (threadIdx.x == 0) scratch[0] = any;
   __syncthreads();
-  return scratch[0];
+  const int out = scratch[0];
+  __syncthreads();
+  return out;
 }
 
 __device__ __forceinline__ double* bitplane_ws_bounds(void* ws) {

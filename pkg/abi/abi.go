@@ -3,7 +3,7 @@
 // trantor's spine lives in internal/abi (the "Linux-syscall-table-shaped stable
 // spine"): a frozen, additive-only contract that every in-tree subsystem codes
 // against. Go's internal/ rule seals that package — no module outside
-// github.com/anthony-chaudhary/trantor may import it — which is correct for the
+// github.com/firstfoundation-labs/trantor may import it — which is correct for the
 // kernel's own consumers but blocks the ONE audience the freeze exists to serve:
 // an OUT-OF-TREE driver author who wants to claim a vendor OpCode / VerdictKind
 // and attach their own Adjudicator, ResultAdmitter, engine, or backend.

@@ -3,10 +3,13 @@ package codetools
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -61,7 +64,12 @@ func (t *Toolset) write(ctx context.Context, body []byte) ([]byte, bool) {
 	if int64(len(a.Content)) > t.limits.MaxWriteBytes {
 		return refuse(CodeTooLarge, "Write content exceeds byte bound").JSON(), true
 	}
-	initial, r := t.resolveMutation(a.FilePath)
+	root, releaseRoot, r := t.acquireMutationRoot()
+	if r != nil {
+		return r.JSON(), true
+	}
+	defer releaseRoot()
+	initial, r := t.resolveMutationRoot(root, a.FilePath)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -69,21 +77,24 @@ func (t *Toolset) write(ctx context.Context, body []byte) ([]byte, bool) {
 		return r.JSON(), true
 	}
 	return t.withMutationLock(initial.Key, func() ([]byte, bool) {
-		target, r := t.resolveMutation(a.FilePath)
+		target, r := t.resolveMutationRoot(root, a.FilePath)
 		if r != nil {
 			return r.JSON(), true
 		}
 		if target.Key != initial.Key {
 			return staleVersion("Write target identity changed before mutation")
 		}
-		return t.writeLocked(ctx, a, target)
+		return t.writeLocked(ctx, root, a, target)
 	})
 }
 
-func (t *Toolset) writeLocked(ctx context.Context, a WriteArgs, target mutationTarget) ([]byte, bool) {
-	info, statErr := os.Lstat(target.Abs)
+func (t *Toolset) writeLocked(ctx context.Context, root *os.Root, a WriteArgs, target mutationTarget) ([]byte, bool) {
+	info, statErr := root.Lstat(target.Rel)
 	exists := statErr == nil
 	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		if isRootEscapeErr(statErr) {
+			return refuse(CodeSymlinkEscape, statErr.Error()).JSON(), true
+		}
 		return refuse(CodeIO, statErr.Error()).JSON(), true
 	}
 	if exists && info.IsDir() {
@@ -108,7 +119,7 @@ func (t *Toolset) writeLocked(ctx context.Context, a WriteArgs, target mutationT
 	var observed fileObservation
 	if exists {
 		var r *Refusal
-		observed, r = observeFile(ctx, target.Abs, 0)
+		observed, r = observeFileRoot(ctx, root, target.Rel, 0)
 		if r != nil {
 			return r.JSON(), true
 		}
@@ -119,7 +130,7 @@ func (t *Toolset) writeLocked(ctx context.Context, a WriteArgs, target mutationT
 	if r := canceled(ctx); r != nil {
 		return r.JSON(), true
 	}
-	fresh, r := t.resolveMutation(a.FilePath)
+	fresh, r := t.resolveMutationRoot(root, a.FilePath)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -127,22 +138,28 @@ func (t *Toolset) writeLocked(ctx context.Context, a WriteArgs, target mutationT
 		return staleVersion("Write target identity changed before publication")
 	}
 	if exists {
-		current, r := observeFile(ctx, fresh.Abs, 0)
+		current, r := observeFileRoot(ctx, root, fresh.Rel, 0)
 		if r != nil {
 			return r.JSON(), true
 		}
 		if current.Version != observed.Version {
 			return staleVersion("Write target changed before publication")
 		}
-	} else if _, err := os.Lstat(fresh.Abs); err == nil {
+	} else if _, err := root.Lstat(fresh.Rel); err == nil {
 		if a.Mode == "create" {
 			return refuse(CodeExists, "Write create target already exists").JSON(), true
 		}
 		return staleVersion("Write target appeared before publication")
 	} else if !errors.Is(err, fs.ErrNotExist) {
+		if isRootEscapeErr(err) {
+			return refuse(CodeSymlinkEscape, err.Error()).JSON(), true
+		}
 		return refuse(CodeIO, err.Error()).JSON(), true
 	}
-	if err := atomicReplace(fresh.Abs, []byte(a.Content), exists, 0); err != nil {
+	if err := atomicReplaceRoot(root, fresh.Rel, []byte(a.Content), exists, 0); err != nil {
+		if isRootEscapeErr(err) {
+			return refuse(CodeSymlinkEscape, err.Error()).JSON(), true
+		}
 		if !exists && errors.Is(err, fs.ErrExist) {
 			if a.Mode == "create" {
 				return refuse(CodeExists, "Write create target already exists").JSON(), true
@@ -151,7 +168,7 @@ func (t *Toolset) writeLocked(ctx context.Context, a WriteArgs, target mutationT
 		}
 		return refuse(CodeIO, err.Error()).JSON(), true
 	}
-	after, r := observeFile(context.WithoutCancel(ctx), fresh.Abs, 0)
+	after, r := observeFileRoot(context.WithoutCancel(ctx), root, fresh.Rel, 0)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -172,7 +189,12 @@ func (t *Toolset) edit(ctx context.Context, body []byte) ([]byte, bool) {
 	if r := a.Validate(); r != nil {
 		return r.JSON(), true
 	}
-	initial, r := t.resolveMutation(a.FilePath)
+	root, releaseRoot, r := t.acquireMutationRoot()
+	if r != nil {
+		return r.JSON(), true
+	}
+	defer releaseRoot()
+	initial, r := t.resolveMutationRoot(root, a.FilePath)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -180,23 +202,26 @@ func (t *Toolset) edit(ctx context.Context, body []byte) ([]byte, bool) {
 		return r.JSON(), true
 	}
 	return t.withMutationLock(initial.Key, func() ([]byte, bool) {
-		target, r := t.resolveMutation(a.FilePath)
+		target, r := t.resolveMutationRoot(root, a.FilePath)
 		if r != nil {
 			return r.JSON(), true
 		}
 		if target.Key != initial.Key {
 			return staleVersion("Edit target identity changed before mutation")
 		}
-		return t.editLocked(ctx, a, target)
+		return t.editLocked(ctx, root, a, target)
 	})
 }
 
-func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTarget) ([]byte, bool) {
-	info, err := os.Lstat(target.Abs)
+func (t *Toolset) editLocked(ctx context.Context, root *os.Root, a EditArgs, target mutationTarget) ([]byte, bool) {
+	info, err := root.Lstat(target.Rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return staleVersion("Edit target no longer exists")
 	}
 	if err != nil {
+		if isRootEscapeErr(err) {
+			return refuse(CodeSymlinkEscape, err.Error()).JSON(), true
+		}
 		return refuse(CodeIO, err.Error()).JSON(), true
 	}
 	if info.IsDir() {
@@ -205,7 +230,7 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 	if info.Mode()&os.ModeSymlink != 0 {
 		return refuse(CodeSymlinkEscape, "Edit refuses a symlink target").JSON(), true
 	}
-	observed, r := observeFile(ctx, target.Abs, t.limits.MaxWriteBytes)
+	observed, r := observeFileRoot(ctx, root, target.Rel, t.limits.MaxWriteBytes)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -231,7 +256,7 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 		if r := canceled(ctx); r != nil {
 			return r.JSON(), true
 		}
-		return t.finishEdit(ctx, a, target, info, observed, next, 1)
+		return t.finishEdit(ctx, root, a, target, info, observed, next, 1)
 	}
 	if a.StartLine > 0 {
 		next, err := mddoc.ApplyLineRangeEdit(b, a.StartLine, a.EndLine, a.NewString)
@@ -244,7 +269,7 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 		if r := canceled(ctx); r != nil {
 			return r.JSON(), true
 		}
-		return t.finishEdit(ctx, a, target, info, observed, next, 1)
+		return t.finishEdit(ctx, root, a, target, info, observed, next, 1)
 	}
 	oldBytes := []byte(a.OldString)
 	newBytes := []byte(a.NewString)
@@ -261,7 +286,7 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 			if int64(len(next)) > t.limits.MaxWriteBytes {
 				return refuse(CodeTooLarge, "Edit result exceeds byte bound").JSON(), true
 			}
-			return t.finishEdit(ctx, a, target, info, observed, next, 1)
+			return t.finishEdit(ctx, root, a, target, info, observed, next, 1)
 		}
 		if count, comparable := strmatch.RelativeIndentMatchCount(string(b), a.OldString); comparable && count >= 2 {
 			r := refuse(CodeEditConflict, fmt.Sprintf("Edit old_string matched 0 exact bytes and %d relative-indentation-tolerant candidates; want exactly 1, so the edit is too ambiguous to apply; file not changed. Extend old_string with more unique surrounding context for one explicit Edit retry. If unresolved, stop; do not guess.", count)+nearestHint(string(b), a.OldString))
@@ -317,7 +342,7 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 	w += len(rem)
 	next := buf[:w]
 
-	return t.finishEdit(ctx, a, target, info, observed, next, repCount)
+	return t.finishEdit(ctx, root, a, target, info, observed, next, repCount)
 }
 
 // finishEdit performs the shared publication tail for every admitted Edit: reject a
@@ -325,15 +350,15 @@ func (t *Toolset) editLocked(ctx context.Context, a EditArgs, target mutationTar
 // guard), atomically replace the bytes, then observe the result to return its new
 // version. The exact-match path and the tolerant relative-indentation path converge
 // here so neither can bypass the safety checks.
-func (t *Toolset) finishEdit(ctx context.Context, a EditArgs, target mutationTarget, info fs.FileInfo, observed fileObservation, next []byte, repCount int) ([]byte, bool) {
-	fresh, r := t.resolveMutation(a.FilePath)
+func (t *Toolset) finishEdit(ctx context.Context, root *os.Root, a EditArgs, target mutationTarget, info fs.FileInfo, observed fileObservation, next []byte, repCount int) ([]byte, bool) {
+	fresh, r := t.resolveMutationRoot(root, a.FilePath)
 	if r != nil {
 		return r.JSON(), true
 	}
 	if fresh.Key != target.Key {
 		return staleVersion("Edit target identity changed before publication")
 	}
-	current, r := observeFile(ctx, fresh.Abs, 0)
+	current, r := observeFileRoot(ctx, root, fresh.Rel, 0)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -341,10 +366,13 @@ func (t *Toolset) finishEdit(ctx context.Context, a EditArgs, target mutationTar
 		return staleVersion("Edit target changed before publication")
 	}
 
-	if err := atomicReplace(fresh.Abs, next, true, info.Mode().Perm()); err != nil {
+	if err := atomicReplaceRoot(root, fresh.Rel, next, true, info.Mode().Perm()); err != nil {
+		if isRootEscapeErr(err) {
+			return refuse(CodeSymlinkEscape, err.Error()).JSON(), true
+		}
 		return refuse(CodeIO, err.Error()).JSON(), true
 	}
-	after, r := observeFile(context.WithoutCancel(ctx), fresh.Abs, 0)
+	after, r := observeFileRoot(context.WithoutCancel(ctx), root, fresh.Rel, 0)
 	if r != nil {
 		return r.JSON(), true
 	}
@@ -426,17 +454,40 @@ func staleVersion(detail string) ([]byte, bool) {
 	return refuse(CodeStaleVersion, detail).JSON(), true
 }
 
-func atomicReplace(path string, body []byte, existed bool, perm fs.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+func createTempRoot(root *os.Root, dir string) (*os.File, string, error) {
+	var raw [8]byte
+	for range 16 {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return nil, "", err
+		}
+		name := ".trantor-write-" + hex.EncodeToString(raw[:])
+		rel := name
+		if dir != "." && dir != "" {
+			rel = path.Join(dir, name)
+		}
+		f, err := root.OpenFile(rel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, rel, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, "", err
+		}
 	}
-	f, err := os.CreateTemp(dir, ".trantor-write-*")
+	return nil, "", fs.ErrExist
+}
+
+func atomicReplaceRoot(root *os.Root, rel string, body []byte, existed bool, perm fs.FileMode) error {
+	dir := path.Dir(rel)
+	if dir != "." && dir != "" {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	f, tmpRel, err := createTempRoot(root, dir)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
+	defer root.Remove(tmpRel)
 	ok := false
 	defer func() {
 		if !ok {
@@ -456,16 +507,14 @@ func atomicReplace(path string, body []byte, existed bool, perm fs.FileMode) err
 		return err
 	}
 	if existed {
-		if err = renameReplacing(tmp, path); err != nil {
+		if err = renameReplacingRoot(root, tmpRel, rel); err != nil {
 			return err
 		}
 	} else {
-		// Linking an already-synced temp file publishes a create atomically without the
-		// overwrite-on-Rename race that would violate create-if-absent semantics.
-		if err = os.Link(tmp, path); err != nil {
+		if err = root.Link(tmpRel, rel); err != nil {
 			return err
 		}
-		_ = os.Remove(tmp)
+		_ = root.Remove(tmpRel)
 	}
 	ok = true
 	return nil

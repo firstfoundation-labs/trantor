@@ -169,7 +169,7 @@ func loadModelQ4KMappedResidentWithHostCheck(ctx context.Context, path string, p
 		m.SetWeightCloser(ws)
 		return m, nil
 	}
-	streamed := append(append([]Q4KLoadOption(nil), opts...), WithStreamedDenseQ4K(true))
+	streamed := mappedQwen4LoadOptions(cfg, opts)
 	m, err := ws.QuantModelQ4KProfileOptionsContext(ctx, p, streamed...)
 	if err != nil {
 		_ = ws.Close()
@@ -183,4 +183,65 @@ func loadModelQ4KMappedResidentWithHostCheck(ctx context.Context, path string, p
 		return nil, err
 	}
 	return m, nil
+}
+
+func mappedQwen4LoadOptions(cfg model.Config, opts []Q4KLoadOption) []Q4KLoadOption {
+	streamed := append(append([]Q4KLoadOption(nil), opts...), WithStreamedDenseQ4K(true))
+	if cfg.IsQwen4Family() {
+		streamed = append(streamed, func(o *q4kLoadOptions) { o.mappedQwen4Experts = true })
+	}
+	return streamed
+}
+
+// mappedQwen4Experts gives RetainMappedQ4KResidency one range per expert.
+func (s *WeightSource) mappedQwen4Experts(info TensorInfo, layer int, proj string, cfg model.Config, tw *tensorWork) bool {
+	switch info.Type {
+	case TensorQ4_K, TensorQ5_K, TensorQ6_K:
+	default:
+		return false
+	}
+	shape, err := modelShapeFromGGUFDims(info.Name, info.Dims)
+	if err != nil {
+		tw.err = err
+		return true
+	}
+	count, out, in, err := parseGLMMoeDsaExpertShape(shape)
+	if err != nil {
+		tw.err = err
+		return true
+	}
+	block, _, ok := residentExpertBlockGeometry(info.Type)
+	if !ok || in%block != 0 || !model.ResidentKQuantEligible(cfg, batchedExpertCanonicalName(cfg.ModelType, layer, 0, proj)) {
+		return false
+	}
+	n, err := tensorPayloadBytes(info)
+	if err != nil || n > math.MaxInt || n%uint64(count) != 0 {
+		tw.err = fmt.Errorf("gguf: invalid packed expert payload for %s", info.Name)
+		return true
+	}
+	r, size, err := s.tensorReader(info)
+	if err != nil {
+		tw.err = err
+		return true
+	}
+	span, base, ok := s.mappedShardSpan(info, size, int(n))
+	stride := int(n) / count
+	if !ok || stride%32 != 0 {
+		return false
+	}
+	tw.pending = make([]pendingTensor, count)
+	for i := range tw.pending {
+		part := info
+		part.Dims = info.Dims[:2:2]
+		part.FileOffset += int64(i * stride)
+		tw.pending[i] = pendingTensor{
+			name:  batchedExpertCanonicalName(cfg.ModelType, layer, i, proj),
+			shape: []int{out, in}, sourceInfo: part,
+			lazyQ4K: info.Type == TensorQ4_K, lazyKQuant: info.Type != TensorQ4_K,
+			lazyReader: &mappedQ4KReaderAt{ReaderAt: r, span: span, offset: base + i*stride},
+		}
+	}
+	tw.acctType, tw.acctExpert, tw.acctBytes = info.Type.String(), true, tensorOnDiskBytes(info)
+	tw.acctResident, tw.acctTensors = true, count
+	return true
 }

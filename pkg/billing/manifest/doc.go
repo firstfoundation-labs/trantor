@@ -7,7 +7,7 @@
 // reports live.
 //
 // It is a PUBLIC package
-// (github.com/anthony-chaudhary/trantor/pkg/billing/manifest) on purpose, beside
+// (github.com/firstfoundation-labs/trantor/pkg/billing/manifest) on purpose, beside
 // the neutral usage record in pkg/billing and the price book in
 // pkg/billing/pricebook. Placement follows Plan C ("off-the-shelf public
 // spine"), billing-modularization lane, Phase 3 item 10 (companion private

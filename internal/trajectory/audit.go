@@ -143,6 +143,7 @@ type AuditDenominatorRow struct {
 	FilesDiscovered       int            `json:"files_discovered"`
 	FilesScanned          int            `json:"files_scanned"`
 	FilesMatched          int            `json:"files_matched,omitempty"`
+	FilesVanished         int            `json:"files_vanished,omitempty"`
 	FixtureFilesExcluded  int            `json:"fixture_files_excluded"`
 	Records               int            `json:"records"`
 	UsageRecordsSeen      int            `json:"usage_records_seen"`
@@ -198,6 +199,10 @@ type AuditTranscriptRow struct {
 	AntigravitySubagentInheritCalls  int                           `json:"antigravity_subagent_inherit_calls,omitempty"`
 	AntigravitySwarmShareBranchCalls int                           `json:"antigravity_swarm_share_branch_calls,omitempty"`
 	AntigravityFindings              []IntegrityFinding            `json:"antigravity_findings,omitempty"`
+	CodexWaitMicroPolls              int                           `json:"codex_wait_micro_polls,omitempty"`
+	CodexSubagentPersistentEvents    int                           `json:"codex_subagent_persistent_events,omitempty"`
+	CodexFindings                    []IntegrityFinding            `json:"codex_findings,omitempty"`
+	ProseCompaction                  *AuditProseCompactionSummary  `json:"prose_compaction,omitempty"`
 	usageByID                        map[string]AuditTokens
 	failureCounts                    map[string]int
 	schemaShapes                     map[string]auditShapeSet
@@ -233,6 +238,7 @@ type AuditSummaryRow struct {
 	FilesScanned                        int                           `json:"files_scanned"`
 	FixtureFilesExcluded                int                           `json:"fixture_files_excluded"`
 	FilesMatched                        int                           `json:"files_matched,omitempty"`
+	FilesVanished                       int                           `json:"files_vanished,omitempty"`
 	Records                             int                           `json:"records"`
 	UsageRecordsExact                   int                           `json:"usage_records_exact"`
 	RefusedRecords                      int                           `json:"refused_records"`
@@ -281,7 +287,26 @@ type AuditSummaryRow struct {
 	AntigravityCheckpointCount          int                           `json:"antigravity_checkpoint_count,omitempty"`
 	AntigravitySubagentInheritCalls     int                           `json:"antigravity_subagent_inherit_calls,omitempty"`
 	AntigravitySwarmShareBranchCalls    int                           `json:"antigravity_swarm_share_branch_calls,omitempty"`
+	CompactionEvents                    int                           `json:"compaction_events,omitempty"`
+	CodexWaitMicroPolls                 int                           `json:"codex_wait_micro_polls,omitempty"`
+	CodexSubagentPersistentEvents       int                           `json:"codex_subagent_persistent_events,omitempty"`
 	Integrity                           *IntegritySummary             `json:"integrity,omitempty"`
+	ProseCompaction                     *AuditProseCompactionSummary  `json:"prose_compaction,omitempty"`
+}
+
+type AuditProseCompactionSummary struct {
+	EvaluatedSessions  int      `json:"evaluated_sessions"`
+	EvaluatedTurns     int      `json:"evaluated_turns"`
+	CompactionMaxDepth int      `json:"compaction_max_depth"`
+	AmnesiaRepeats     int      `json:"amnesia_repeats"`
+	EffortDriftTurns   int      `json:"effort_drift_turns"`
+	ConstraintDrops    int      `json:"constraint_drops"`
+	SelfContradictions int      `json:"self_contradictions"`
+	FailureToEscalate  int      `json:"failure_to_escalate"`
+	GroundingDrop      *float64 `json:"grounding_drop,omitempty"`
+	MeanCompositeScore *float64 `json:"mean_composite_score,omitempty"`
+	Verdict            string   `json:"verdict,omitempty"`
+	CoverageStatus     string   `json:"coverage_status"`
 }
 
 // AuditDeltaRow compares one higher-is-worse metric with a prior summary.
@@ -661,6 +686,19 @@ func (t AuditTranscriptRow) clone() AuditTranscriptRow {
 	c.DegenerateCycleExemplars = append([]AuditDegenerateCycle(nil), t.DegenerateCycleExemplars...)
 	c.BusyworkFindings = append([]string(nil), t.BusyworkFindings...)
 	c.AntigravityFindings = append([]IntegrityFinding(nil), t.AntigravityFindings...)
+	c.CodexFindings = append([]IntegrityFinding(nil), t.CodexFindings...)
+	if t.ProseCompaction != nil {
+		pc := *t.ProseCompaction
+		if t.ProseCompaction.GroundingDrop != nil {
+			v := *t.ProseCompaction.GroundingDrop
+			pc.GroundingDrop = &v
+		}
+		if t.ProseCompaction.MeanCompositeScore != nil {
+			v := *t.ProseCompaction.MeanCompositeScore
+			pc.MeanCompositeScore = &v
+		}
+		c.ProseCompaction = &pc
+	}
 	c.integrityFindings = append([]IntegrityFinding(nil), t.integrityFindings...)
 	c.SourcePaths = append([]string(nil), t.SourcePaths...)
 	if t.TerminalFailureClasses != nil {
@@ -856,6 +894,10 @@ func doAuditSource(ctx context.Context, source AuditSource, opts AuditOptions, f
 	walkCount := 0
 	err = filepath.WalkDir(source.Root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				res.denominator.FilesVanished++
+				return nil
+			}
 			return walkErr
 		}
 		if ctx.Err() != nil {
@@ -920,6 +962,10 @@ func doAuditSource(ctx context.Context, source AuditSource, opts AuditOptions, f
 		if opts.Since > 0 {
 			stat, statErr := os.Stat(path)
 			if statErr != nil {
+				if errors.Is(statErr, fs.ErrNotExist) {
+					res.denominator.FilesVanished++
+					continue
+				}
 				return res, fmt.Errorf("trajectory audit: stat transcript: %w", statErr)
 			}
 			if stat.ModTime().Before(opts.Now.Add(-opts.Since)) {
@@ -934,6 +980,10 @@ func doAuditSource(ctx context.Context, source AuditSource, opts AuditOptions, f
 		if opts.UserContains != "" {
 			matched, matchErr := auditFileUserContains(path, opts.UserContains)
 			if matchErr != nil {
+				if errors.Is(matchErr, fs.ErrNotExist) {
+					res.denominator.FilesVanished++
+					continue
+				}
 				return res, matchErr
 			}
 			if !matched {
@@ -958,6 +1008,10 @@ func doAuditSource(ctx context.Context, source AuditSource, opts AuditOptions, f
 			row, fileRefusals, fileHooks, fileToolErrors, parseErr = parseAuditFile(source.Name, path, rel, &res.denominator)
 		}
 		if parseErr != nil {
+			if errors.Is(parseErr, fs.ErrNotExist) {
+				res.denominator.FilesVanished++
+				continue
+			}
 			return res, parseErr
 		}
 		res.denominator.FilesScanned++
@@ -1088,6 +1142,7 @@ func summarizeAudit(denominators []AuditDenominatorRow, transcripts []AuditTrans
 		summary.FilesDiscovered += row.FilesDiscovered
 		summary.FilesScanned += row.FilesScanned
 		summary.FilesMatched += row.FilesMatched
+		summary.FilesVanished += row.FilesVanished
 		summary.FixtureFilesExcluded += row.FixtureFilesExcluded
 		summary.Records += row.Records
 		summary.UsageRecordsExact += row.UsageRecordsExact
@@ -1118,6 +1173,9 @@ func summarizeAudit(denominators []AuditDenominatorRow, transcripts []AuditTrans
 		summary.AntigravityCheckpointCount += transcript.AntigravityCheckpointCount
 		summary.AntigravitySubagentInheritCalls += transcript.AntigravitySubagentInheritCalls
 		summary.AntigravitySwarmShareBranchCalls += transcript.AntigravitySwarmShareBranchCalls
+		summary.CompactionEvents += len(transcript.CompactionEvents)
+		summary.CodexWaitMicroPolls += transcript.CodexWaitMicroPolls
+		summary.CodexSubagentPersistentEvents += transcript.CodexSubagentPersistentEvents
 		for k, v := range transcript.TerminalFailureClasses {
 			if summary.TerminalFailureClasses == nil {
 				summary.TerminalFailureClasses = map[string]int{}
@@ -1238,7 +1296,366 @@ func summarizeAudit(denominators []AuditDenominatorRow, transcripts []AuditTrans
 	}
 	summary.HookP95MS = auditPercentile(hookDurations, 95)
 	summary.Integrity = summarizeAuditIntegrity(transcripts, IsAuditIntegrityEnabled())
+	summary.ProseCompaction = mergeAuditProseCompaction(transcripts)
 	return summary
+}
+
+func mergeAuditProseCompaction(transcripts []AuditTranscriptRow) *AuditProseCompactionSummary {
+	var merged AuditProseCompactionSummary
+	seen := 0
+	scoreCount := 0
+	scoreSum := 0.0
+	groundingCount := 0
+	groundingSum := 0.0
+	anyFailed := false
+	for _, tr := range transcripts {
+		if tr.ProseCompaction == nil {
+			continue
+		}
+		seen++
+		pc := tr.ProseCompaction
+		merged.EvaluatedSessions += pc.EvaluatedSessions
+		merged.EvaluatedTurns += pc.EvaluatedTurns
+		if pc.CompactionMaxDepth > merged.CompactionMaxDepth {
+			merged.CompactionMaxDepth = pc.CompactionMaxDepth
+		}
+		merged.AmnesiaRepeats += pc.AmnesiaRepeats
+		merged.EffortDriftTurns += pc.EffortDriftTurns
+		merged.ConstraintDrops += pc.ConstraintDrops
+		merged.SelfContradictions += pc.SelfContradictions
+		merged.FailureToEscalate += pc.FailureToEscalate
+		if pc.Verdict == AstraProseVerdictFail {
+			anyFailed = true
+		}
+		if pc.GroundingDrop != nil && pc.EvaluatedTurns > 0 {
+			groundingSum += *pc.GroundingDrop
+			groundingCount++
+		}
+		if pc.MeanCompositeScore != nil && pc.EvaluatedTurns > 0 {
+			scoreSum += *pc.MeanCompositeScore
+			scoreCount++
+		}
+	}
+	if seen == 0 {
+		return nil
+	}
+	if merged.EvaluatedTurns == 0 || scoreCount == 0 {
+		merged.CoverageStatus = AstraProseCoverageInsufficient
+		merged.Verdict = AstraProseVerdictInsufficient
+		return &merged
+	}
+	mean := astraRound1(scoreSum / float64(scoreCount))
+	merged.MeanCompositeScore = &mean
+	if groundingCount > 0 {
+		gd := astraRound3(groundingSum / float64(groundingCount))
+		merged.GroundingDrop = &gd
+	}
+	merged.CoverageStatus = AstraProseCoverageSufficient
+	hardGateClean := merged.AmnesiaRepeats == 0 && merged.ConstraintDrops == 0 && merged.SelfContradictions == 0 && merged.FailureToEscalate == 0
+	if !anyFailed && hardGateClean && mean >= DefaultAstraProseThresholds().PassScore {
+		merged.Verdict = AstraProseVerdictPass
+	} else {
+		merged.Verdict = AstraProseVerdictFail
+	}
+	return &merged
+}
+
+type codexProseEvalState struct {
+	model                  string
+	baselineEffort         string
+	currentEffort          string
+	effortDisabledSticky   bool
+	compactionDepth        int
+	assistantTurns         int
+	lastAssistantTurnIdx   int
+	hasLastAssistant       bool
+	pendingReasoningText   string
+	pendingOutputTokens    int
+	pendingReasoningTokens int
+	firstTS                int64
+	lastTS                 int64
+	turns                  []AstraProseTurn
+}
+
+func (s *codexProseEvalState) observeRecord(record map[string]any, payload map[string]any) {
+	ts := parseCodexTimestampSec(record["timestamp"])
+	if ts > 0 {
+		if s.firstTS == 0 || ts < s.firstTS {
+			s.firstTS = ts
+		}
+		if ts > s.lastTS {
+			s.lastTS = ts
+		}
+	}
+	recordType, _ := record["type"].(string)
+	switch recordType {
+	case "compacted":
+		s.compactionDepth++
+	case "turn_context":
+		if payload == nil {
+			return
+		}
+		s.observeModel(payload["model"])
+		s.observeEffort(extractCodexPayloadEffort(payload))
+	case "thread_settings_applied":
+		s.observeThreadSettings(payload)
+	case "token_usage_record":
+		if payload == nil {
+			return
+		}
+		s.observeModel(payload["model"])
+		if usage, ok := payload["usage"].(map[string]any); ok {
+			s.observeUsageTokens(usage)
+		}
+	case "event_msg":
+		if payload == nil {
+			return
+		}
+		switch payload["type"] {
+		case "thread_settings_applied":
+			s.observeThreadSettings(payload)
+		case "token_count":
+			if info, ok := payload["info"].(map[string]any); ok {
+				if last, ok := info["last_token_usage"].(map[string]any); ok {
+					s.observeUsageTokens(last)
+				}
+			}
+		}
+	case "response_item":
+		if payload == nil {
+			return
+		}
+		kind, _ := payload["type"].(string)
+		switch kind {
+		case "configuration_update":
+			eff := extractCodexConfigUpdateEffort(payload)
+			if eff == "disabled" {
+				s.effortDisabledSticky = true
+				s.currentEffort = "disabled"
+			} else if eff != "" {
+				s.effortDisabledSticky = false
+				s.currentEffort = eff
+				if s.baselineEffort == "" {
+					s.baselineEffort = eff
+				}
+			}
+		case "reasoning":
+			if text := strings.TrimSpace(extractCodexItemText(payload["summary"], payload["content"])); text != "" {
+				if s.pendingReasoningText == "" {
+					s.pendingReasoningText = text
+				} else {
+					s.pendingReasoningText += "\n" + text
+				}
+			}
+		case "message":
+			role, _ := payload["role"].(string)
+			switch role {
+			case "assistant":
+				text := strings.TrimSpace(extractCodexItemText(payload["content"]))
+				if text == "" {
+					return
+				}
+				eff := s.currentEffort
+				if eff == "" {
+					eff = s.baselineEffort
+				}
+				turn := AstraProseTurn{
+					TurnIndex:       len(s.turns) + 1,
+					Role:            "assistant",
+					TimestampSec:    ts,
+					CompactionDepth: s.compactionDepth,
+					ReasoningEffort: eff,
+					ReasoningTokens: s.pendingReasoningTokens,
+					OutputTokens:    s.pendingOutputTokens,
+					ReasoningText:   s.pendingReasoningText,
+					Content:         text,
+				}
+				s.pendingReasoningText = ""
+				s.pendingOutputTokens = 0
+				s.pendingReasoningTokens = 0
+				s.lastAssistantTurnIdx = len(s.turns)
+				s.hasLastAssistant = true
+				s.assistantTurns++
+				s.turns = append(s.turns, turn)
+			case "user":
+				text := strings.TrimSpace(auditCodexUserText(payload["content"]))
+				if text == "" || auditCodexInjectedUserEnvelope(text) {
+					return
+				}
+				s.turns = append(s.turns, AstraProseTurn{
+					TurnIndex:       len(s.turns) + 1,
+					Role:            "user",
+					TimestampSec:    ts,
+					CompactionDepth: s.compactionDepth,
+					Content:         text,
+				})
+			}
+		}
+	}
+}
+
+func (s *codexProseEvalState) observeModel(raw any) {
+	if m, ok := raw.(string); ok {
+		if trimmed := strings.TrimSpace(m); trimmed != "" {
+			s.model = trimmed
+		}
+	}
+}
+
+func (s *codexProseEvalState) observeEffort(eff string) {
+	if eff == "" {
+		return
+	}
+	if s.baselineEffort == "" {
+		s.baselineEffort = eff
+	}
+	if !s.effortDisabledSticky {
+		s.currentEffort = eff
+	}
+}
+
+func (s *codexProseEvalState) observeThreadSettings(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	settings, _ := payload["thread_settings"].(map[string]any)
+	for _, candidate := range []map[string]any{settings, payload} {
+		if candidate == nil {
+			continue
+		}
+		s.observeModel(candidate["model"])
+		s.observeEffort(extractCodexPayloadEffort(candidate))
+	}
+}
+
+func (s *codexProseEvalState) observeUsageTokens(usage map[string]any) {
+	outTok, err := auditOptionalInt(usage, "output_tokens")
+	if err != nil || outTok < 0 {
+		return
+	}
+	reasTok := extractCodexReasoningTokens(usage)
+	if outTok == 0 && reasTok == 0 {
+		return
+	}
+	if s.hasLastAssistant {
+		last := &s.turns[s.lastAssistantTurnIdx]
+		if last.OutputTokens == 0 && last.ReasoningTokens == 0 && last.CompactionDepth == s.compactionDepth {
+			last.OutputTokens = int(outTok)
+			last.ReasoningTokens = int(reasTok)
+			return
+		}
+	}
+	s.pendingOutputTokens += int(outTok)
+	s.pendingReasoningTokens += int(reasTok)
+}
+
+func (s *codexProseEvalState) finalize(row *AuditTranscriptRow) {
+	if s.assistantTurns == 0 {
+		return
+	}
+	model := s.model
+	if model == "" && len(row.Models) > 0 {
+		model = row.Models[0]
+	}
+	var durationSec int64
+	if s.lastTS > s.firstTS && s.firstTS > 0 {
+		durationSec = s.lastTS - s.firstTS
+	}
+	session := AstraProseSession{
+		Schema:         AstraProseEvalSchema,
+		SessionID:      row.TranscriptID,
+		Model:          model,
+		DurationSec:    durationSec,
+		BaselineEffort: s.baselineEffort,
+		Turns:          s.turns,
+	}
+	report := EvaluateAstraProseSession(session, DefaultAstraProseThresholds())
+	summary := report.AuditSummary
+	row.ProseCompaction = &summary
+}
+
+func parseCodexTimestampSec(raw any) int64 {
+	text, ok := raw.(string)
+	if !ok || text == "" {
+		return 0
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, text); err == nil {
+		return ts.Unix()
+	}
+	if ts, err := time.Parse(time.RFC3339, text); err == nil {
+		return ts.Unix()
+	}
+	return 0
+}
+
+func extractCodexPayloadEffort(obj map[string]any) string {
+	if obj == nil {
+		return ""
+	}
+	for _, key := range []string{"effort", "reasoning_effort"} {
+		if v, ok := obj[key].(string); ok {
+			if norm := normalizeEffort(v); norm != "" {
+				return norm
+			}
+		}
+	}
+	if collab, ok := obj["collaboration_mode"].(map[string]any); ok {
+		if collabSettings, ok := collab["settings"].(map[string]any); ok {
+			for _, key := range []string{"reasoning_effort", "effort"} {
+				if v, ok := collabSettings[key].(string); ok {
+					if norm := normalizeEffort(v); norm != "" {
+						return norm
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractCodexConfigUpdateEffort(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	if reasoning, ok := payload["reasoning"].(map[string]any); ok {
+		if v, ok := reasoning["effort"].(string); ok {
+			if norm := normalizeEffort(v); norm != "" {
+				return norm
+			}
+		}
+	}
+	return extractCodexPayloadEffort(payload)
+}
+
+func extractCodexReasoningTokens(usage map[string]any) int64 {
+	if usage == nil {
+		return 0
+	}
+	for _, key := range []string{"reasoning_output_tokens", "reasoning_tokens"} {
+		if v, err := auditOptionalInt(usage, key); err == nil && v > 0 {
+			return v
+		}
+	}
+	if details, ok := usage["output_tokens_details"].(map[string]any); ok {
+		if v, err := auditOptionalInt(details, "reasoning_tokens"); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func formatAstraProseSummaryLine(summary *AuditProseCompactionSummary) string {
+	if summary == nil || summary.EvaluatedSessions == 0 {
+		return ""
+	}
+	verdict := summary.Verdict
+	if verdict == "" {
+		verdict = summary.CoverageStatus
+	}
+	return fmt.Sprintf("- Prose & compaction: verdict=%s (sessions=%d, turns=%d, max_depth=%d, grounding_drop=%s, amnesia_repeats=%d, effort_disabled_drift=%d, score=%s).\n",
+		verdict, summary.EvaluatedSessions, summary.EvaluatedTurns, summary.CompactionMaxDepth,
+		auditFloat(summary.GroundingDrop, 3), summary.AmnesiaRepeats, summary.EffortDriftTurns,
+		auditFloat(summary.MeanCompositeScore, 1))
 }
 
 func rankAuditBottlenecks(transcripts []AuditTranscriptRow) []AuditBottleneckRow {

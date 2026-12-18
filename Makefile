@@ -38,7 +38,7 @@ build:
 	# `trantor version` is honest. Set GCFLAGS='all=-N -l' for pristine stepping.
 	# The shipped stripped/reproducible binary is `make release`; the race variant is
 	# `make build-race`; see docs/dev-tooling.md for the profile flag-delta table.
-	OUT=trantor PROFILE=dev sh scripts/build.sh
+	$(GO) run ./internal/releasebuild/trantorbuild --profile dev --out trantor
 	# Drop the repo-guard PreToolUse hook binary into the (gitignored) tools/.bin so
 	# the Claude Code hook runs the Go guard instead of spawning Python per tool call
 	# (.claude/settings.json prefers this binary, falling back to tools/repo_guard.py
@@ -77,7 +77,7 @@ install-trantor:
 # -trimpath/-ldflags/stamp invocation the Dockerfiles and the release-artifacts
 # workflow ship. Plain `build:` above stays the fast dev build.
 release:
-	sh scripts/build.sh
+	$(GO) run ./internal/releasebuild/trantorbuild --profile release
 
 # build-race (#3710): the opt-in race-instrumented dev binary, built through the ONE
 # entrypoint (scripts/build.sh, PROFILE=race). -race REQUIRES cgo (CGO_ENABLED=1), so
@@ -90,8 +90,8 @@ build-race:
 		echo "build-race: BLOCKED -- no working C compiler (cc); the Go race detector needs cgo (CGO_ENABLED=1)." >&2; \
 		echo "  Building -race without it silently produces a race-BLIND binary. Run on a cgo-capable box (WSL/Linux/macOS)." >&2; \
 		exit 2; }
-	CGO_ENABLED=1 OUT=trantor PROFILE=race sh scripts/build.sh
-	@echo "build-race OK (race-instrumented ./trantor via scripts/build.sh PROFILE=race; NOT the static binary)"
+	CGO_ENABLED=1 $(GO) run ./internal/releasebuild/trantorbuild --profile race --out trantor
+	@echo "build-race OK (race-instrumented ./trantor via internal/releasebuild/trantorbuild --profile race; NOT the static binary)"
 
 # clean: prune the stray go-build binaries that pile up at the module root across
 # bench/demo builds (hundreds of MB of gitignored *.exe / bare cmd/<name> outputs).

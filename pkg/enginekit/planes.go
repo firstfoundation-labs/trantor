@@ -36,12 +36,14 @@ func isSupportedPlane(p EnginePlane) bool {
 
 // HardwareTarget declares the physical compute target for the engine.
 type HardwareTarget struct {
-	Backend      string            `json:"backend"`
-	Device       string            `json:"device,omitempty"`
-	VRAMGB       int               `json:"vram_gb,omitempty"`
-	Count        int               `json:"count,omitempty"`
-	Interconnect string            `json:"interconnect,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	Backend      string              `json:"backend"`
+	Device       string              `json:"device,omitempty"`
+	VRAMGB       int                 `json:"vram_gb,omitempty"`
+	Count        int                 `json:"count,omitempty"`
+	Interconnect string              `json:"interconnect,omitempty"`
+	Metadata     map[string]string   `json:"metadata,omitempty"`
+	Driver       *DriverProvenance   `json:"driver,omitempty"`
+	DriverCaps   *DriverCapabilities `json:"driver_caps,omitempty"`
 }
 
 // ModelTarget declares the model artifact and serving format.

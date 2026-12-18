@@ -31,6 +31,29 @@ func observeFile(ctx context.Context, path string, captureLimit int64) (fileObse
 		return fileObservation{}, refuse(CodeIO, err.Error())
 	}
 	defer f.Close()
+	return observeOpenedFile(ctx, f, captureLimit)
+}
+
+func observeFileRoot(ctx context.Context, root *os.Root, rel string, captureLimit int64) (fileObservation, *Refusal) {
+	RecordSubprocessAvoided()
+	if root == nil {
+		return fileObservation{}, refuse(CodeDefaultDeny, "toolset closed")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fileObservation{}, refuse(CodeNotFound, "file no longer exists")
+		}
+		if isRootEscapeErr(err) {
+			return fileObservation{}, refuse(CodeSymlinkEscape, err.Error())
+		}
+		return fileObservation{}, refuse(CodeIO, err.Error())
+	}
+	defer f.Close()
+	return observeOpenedFile(ctx, f, captureLimit)
+}
+
+func observeOpenedFile(ctx context.Context, f *os.File, captureLimit int64) (fileObservation, *Refusal) {
 
 	info, err := f.Stat()
 	if err != nil {

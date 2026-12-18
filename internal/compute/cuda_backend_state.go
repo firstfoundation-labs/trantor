@@ -348,12 +348,21 @@ func (c *cudaBackend) HostMemory() (total, free int64, known bool) {
 }
 
 func (c *cudaBackend) accountWeightPlacement(buf *cudaBuf, nbytes int) {
-	if c.budgetBytes == 0 || buf == nil || buf.ptr == nil {
+	if buf == nil || buf.ptr == nil {
 		return
 	}
 	if buf.managed {
-		c.managedN++
-		buf.managedWeight = true
+		if err := LoadUVMSpillConfig().CheckSpill(int64(nbytes)); err != nil {
+			panic(err)
+		}
+		RecordUVMSpill(int64(nbytes))
+		if c.budgetBytes != 0 {
+			c.managedN++
+			buf.managedWeight = true
+		}
+		return
+	}
+	if c.budgetBytes == 0 {
 		return
 	}
 	c.dlUsed += int64(nbytes)

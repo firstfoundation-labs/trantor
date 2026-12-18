@@ -21,4 +21,7 @@
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}
 {"type":"response_item","payload":"not-an-object"}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"future_message_block_v99","content":"unknown block"}]}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"codex-fixture","model_provider_id":"openai"}}}
+{"type":"thread_settings_applied","payload":{"thread_settings":{"model":"codex-fixture","model_provider_id":"openai"}}}
+{"type":"token_usage_record","payload":{"model":"codex-fixture","thread_token_usage":{"input_tokens":30,"cached_input_tokens":5,"cache_write_input_tokens":2,"output_tokens":7,"total_tokens":37}}}
 {"type":"response_item","payload":

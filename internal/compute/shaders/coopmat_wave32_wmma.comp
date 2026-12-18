@@ -6,7 +6,7 @@
 // MIT License
 // Ported and adapted from Nathanw1014/strix-halo-llamacpp@45bec945
 // Copyright (c) 2025 Nathanw1014
-// Copyright (c) 2026 anthony-chaudhary/trantor contributors
+// Copyright (c) 2026 firstfoundation-labs/trantor contributors
 //
 // Attribution & Micro-Architectural Explanation:
 // AMD RDNA 3.5 (gfx1151 / AMD Strix Halo / Ryzen AI MAX+ 395 APU) features native Wave32

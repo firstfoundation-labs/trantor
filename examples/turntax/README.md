@@ -12,7 +12,7 @@ demo: that one shows the *mechanism* that deletes one turn (a positional→named
 repair); this one shows how to *count* the turns a whole workload saves and put a dollar
 figure on them.
 
-> Note on the [issue #330](https://github.com/anthony-chaudhary/trantor/issues/330) text: the
+> Note on the [issue #330](https://github.com/firstfoundation-labs/trantor/issues/330) text: the
 > ticket sketched a `run.sh` and a Go-build prerequisite. This example runs against the
 > prebuilt `trantor` binary directly (no `run.sh`, no Go toolchain needed at run time) and the
 > witness module is `internal/turnbench` — not the `cmd/turntaxdemo`/`cmd/trantor/main.go:66`

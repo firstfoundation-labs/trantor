@@ -248,7 +248,7 @@ func unitFileText(s *servicespec.Spec, in SystemdInput, n NotifyWiring) string {
 
 	w("[Unit]")
 	w("Description=trantor workload %s (service %s) on node %s", s.Identity.Workload, s.Identity.Service, s.Identity.Node)
-	w("Documentation=https://github.com/anthony-chaudhary/trantor")
+	w("Documentation=https://github.com/firstfoundation-labs/trantor")
 	after := "network-online.target"
 	var binds []string
 	for _, d := range s.DependsOn {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"log"
 
 	"firstfoundation.si/trantor/internal/ctxmmu"
@@ -40,10 +41,16 @@ func historyBudgetForWindow(window, maxTokens, toolDefTokens int) int {
 // context_length_exceeded. A per-request WithCompactHistoryBudget override
 // wins; an unknown window (0) leaves the messages untouched.
 func (p *HTTPPlanner) compactHistoryToWindow(messages []Message, tools []ToolDef, sp SampleParams) []Message {
+	return p.compactHistoryToWindowWithContext(context.Background(), messages, tools, sp)
+}
+
+func (p *HTTPPlanner) compactHistoryToWindowWithContext(ctx context.Context, messages []Message, tools []ToolDef, sp SampleParams) []Message {
+	compactedAny := false
 	if twoTierOut, twoTierRes, err := RunTwoTierRollover(messages, ctxmmu.DefaultTwoTierConfig(), "", ""); err == nil && twoTierRes.Tier != ctxmmu.RolloverTierNone {
 		log.Printf("history two-tier compact: tier=%s tokens_before=%d tokens_after=%d cleared_outputs=%d cleared_batches=%d dropped_turns=%d",
 			twoTierRes.Tier, twoTierRes.TokensBefore, twoTierRes.TokensAfter, twoTierRes.ClearedToolOutputs, twoTierRes.ClearedBatches, twoTierRes.DroppedTurns)
 		messages = twoTierOut
+		compactedAny = true
 	}
 	budget := 0
 	if sp.CompactHistoryBudget != nil && *sp.CompactHistoryBudget > 0 {
@@ -58,14 +65,22 @@ func (p *HTTPPlanner) compactHistoryToWindow(messages []Message, tools []ToolDef
 		}
 		budget = historyBudgetForWindow(p.ContextWindow, maxTokens, estimateToolDefTokens(tools))
 	}
-	if budget <= 0 {
-		return messages
+	if budget > 0 {
+		compacted, outcome := CompactMessagesWithOptions(messages, CompactOptions{Budget: budget})
+		if outcome.Reason == CompactReasonNone && outcome.Dropped > 0 {
+			log.Printf("history compact: budget=%d context_window=%d dropped_messages=%d shed_tokens=%d",
+				budget, p.ContextWindow, outcome.Dropped, outcome.ShedTokens)
+			messages = compacted
+			compactedAny = true
+		}
 	}
-	compacted, outcome := CompactMessagesWithOptions(messages, CompactOptions{Budget: budget})
-	if outcome.Reason == CompactReasonNone && outcome.Dropped > 0 {
-		log.Printf("history compact: budget=%d context_window=%d dropped_messages=%d shed_tokens=%d",
-			budget, p.ContextWindow, outcome.Dropped, outcome.ShedTokens)
-		return compacted
+	if compactedAny {
+		if pc := persistentControllerFromContext(ctx); pc != nil {
+			pc.RecordCompaction()
+			if anchor := pc.CompactionReanchor(); anchor != "" {
+				messages = append(append([]Message(nil), messages...), Message{Role: RoleUser, Content: anchor})
+			}
+		}
 	}
 	return messages
 }

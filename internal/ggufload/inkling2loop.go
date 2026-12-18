@@ -14,10 +14,204 @@ import (
 )
 
 const (
-	qkNVFP4         = 64
-	qkNVFP4Sub      = 16
-	blockNVFP4Bytes = qkNVFP4/qkNVFP4Sub + qkNVFP4/2
+	qkNVFP4                        = 64
+	qkNVFP4Sub                     = 16
+	blockNVFP4Bytes                = qkNVFP4/qkNVFP4Sub + qkNVFP4/2
+	Inkling2NVFP4ScaleGroupTriples = 64
+	Inkling2NVFP4ScaleEscape       = 0x1F
 )
+
+type Inkling2NVFP4ScaleGroup struct {
+	Base0 uint8
+	Base1 uint8
+}
+
+type Inkling2NVFP4ScaleSideEntry struct {
+	Index uint32
+	Value uint8
+}
+
+type Inkling2PackedNVFP4Scales struct {
+	Count     int
+	Groups    []Inkling2NVFP4ScaleGroup
+	Words     []uint16
+	SideTable []Inkling2NVFP4ScaleSideEntry
+}
+
+func (p Inkling2PackedNVFP4Scales) PackedBytes() int {
+	return len(p.Words)*2 + len(p.Groups)*2 + len(p.SideTable)*5
+}
+
+func (p Inkling2PackedNVFP4Scales) BytesSaved() int64 {
+	return int64(p.Count) - int64(p.PackedBytes())
+}
+
+func PackInkling2NVFP4Scales(scales []uint8) Inkling2PackedNVFP4Scales {
+	n := len(scales)
+	if n == 0 {
+		return Inkling2PackedNVFP4Scales{}
+	}
+	numTriples := (n + 2) / 3
+	numGroups := (numTriples + Inkling2NVFP4ScaleGroupTriples - 1) / Inkling2NVFP4ScaleGroupTriples
+	out := Inkling2PackedNVFP4Scales{
+		Count:  n,
+		Groups: make([]Inkling2NVFP4ScaleGroup, numGroups),
+		Words:  make([]uint16, numTriples),
+	}
+	const groupScales = Inkling2NVFP4ScaleGroupTriples * 3
+	for g := 0; g < numGroups; g++ {
+		start := g * groupScales
+		end := min(n, start+groupScales)
+		var hist [256]int
+		for i := start; i < end; i++ {
+			hist[scales[i]]++
+		}
+		best0 := uint8(0)
+		best0Hits := -1
+		for b0 := 0; b0 <= 255-30; b0++ {
+			hits := 0
+			for v := b0; v <= b0+30; v++ {
+				hits += hist[v]
+			}
+			if hits > best0Hits {
+				best0Hits = hits
+				best0 = uint8(b0)
+			}
+		}
+		best1 := best0
+		best1Hits := -1
+		for b1 := 0; b1 <= 255-30; b1++ {
+			hits := 0
+			for v := b1; v <= b1+30; v++ {
+				if v >= int(best0) && v <= int(best0)+30 {
+					continue
+				}
+				hits += hist[v]
+			}
+			if hits > best1Hits {
+				best1Hits = hits
+				best1 = uint8(b1)
+			}
+		}
+		out.Groups[g] = Inkling2NVFP4ScaleGroup{Base0: best0, Base1: best1}
+
+		tStart := g * Inkling2NVFP4ScaleGroupTriples
+		tEnd := min(numTriples, tStart+Inkling2NVFP4ScaleGroupTriples)
+		for t := tStart; t < tEnd; t++ {
+			idx0 := t * 3
+			esc0, esc1 := 0, 0
+			for k := 0; k < 3; k++ {
+				idx := idx0 + k
+				if idx >= n {
+					continue
+				}
+				s := scales[idx]
+				if s < best0 || int(s)-int(best0) >= Inkling2NVFP4ScaleEscape {
+					esc0++
+				}
+				if s < best1 || int(s)-int(best1) >= Inkling2NVFP4ScaleEscape {
+					esc1++
+				}
+			}
+			baseBit := uint16(0)
+			base := best0
+			if esc1 < esc0 {
+				baseBit = 1
+				base = best1
+			}
+			var word uint16 = baseBit << 15
+			for k := 0; k < 3; k++ {
+				idx := idx0 + k
+				var off uint16
+				if idx < n {
+					s := scales[idx]
+					if s >= base && int(s)-int(base) < Inkling2NVFP4ScaleEscape {
+						off = uint16(s - base)
+					} else {
+						off = Inkling2NVFP4ScaleEscape
+						out.SideTable = append(out.SideTable, Inkling2NVFP4ScaleSideEntry{
+							Index: uint32(idx),
+							Value: s,
+						})
+					}
+				}
+				word |= (off & 0x1F) << uint(k*5)
+			}
+			out.Words[t] = word
+		}
+	}
+	return out
+}
+
+func lookupInkling2NVFP4ScaleSide(side []Inkling2NVFP4ScaleSideEntry, idx uint32) uint8 {
+	lo, hi := 0, len(side)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if side[mid].Index < idx {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(side) && side[lo].Index == idx {
+		return side[lo].Value
+	}
+	return 0
+}
+
+func UnpackInkling2NVFP4ScaleAt(p Inkling2PackedNVFP4Scales, idx int) uint8 {
+	if idx < 0 || idx >= p.Count {
+		return 0
+	}
+	t := idx / 3
+	lane := idx % 3
+	word := p.Words[t]
+	off := (word >> uint(lane*5)) & 0x1F
+	if off == Inkling2NVFP4ScaleEscape {
+		return lookupInkling2NVFP4ScaleSide(p.SideTable, uint32(idx))
+	}
+	grp := p.Groups[t/Inkling2NVFP4ScaleGroupTriples]
+	base := grp.Base0
+	if (word & 0x8000) != 0 {
+		base = grp.Base1
+	}
+	return base + uint8(off)
+}
+
+func UnpackInkling2NVFP4Scales(p Inkling2PackedNVFP4Scales) []uint8 {
+	if p.Count == 0 {
+		return nil
+	}
+	out := make([]uint8, p.Count)
+	sidePos := 0
+	for t, word := range p.Words {
+		grp := p.Groups[t/Inkling2NVFP4ScaleGroupTriples]
+		base := grp.Base0
+		if (word & 0x8000) != 0 {
+			base = grp.Base1
+		}
+		idx0 := t * 3
+		for k := 0; k < 3; k++ {
+			idx := idx0 + k
+			if idx >= p.Count {
+				break
+			}
+			off := (word >> uint(k*5)) & 0x1F
+			if off == Inkling2NVFP4ScaleEscape {
+				for sidePos < len(p.SideTable) && p.SideTable[sidePos].Index < uint32(idx) {
+					sidePos++
+				}
+				if sidePos < len(p.SideTable) && p.SideTable[sidePos].Index == uint32(idx) {
+					out[idx] = p.SideTable[sidePos].Value
+					sidePos++
+				}
+			} else {
+				out[idx] = base + uint8(off)
+			}
+		}
+	}
+	return out
+}
 
 // kvaluesFP4 is ggml's E2M1 table doubled; ue4m3ToF32 halves the scale to match.
 var kvaluesFP4 = [16]float32{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}

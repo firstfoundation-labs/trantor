@@ -19,10 +19,11 @@ type PhysicalPage struct {
 
 // PagePool manages an allocation pool of fixed-size physical pages.
 type PagePool struct {
-	pages   map[int64]*PhysicalPage
-	freeIDs []int64
-	nextID  atomic.Int64
-	mu      sync.RWMutex
+	pages    map[int64]*PhysicalPage
+	freeIDs  []int64
+	nextID   atomic.Int64
+	maxPages int
+	mu       sync.RWMutex
 }
 
 // NewPagePool initializes and returns an empty physical page pool.
@@ -33,12 +34,24 @@ func NewPagePool() *PagePool {
 	}
 }
 
+func (p *PagePool) SetMaxPages(maxPages int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.maxPages = maxPages
+}
+
 // AllocatePage allocates a physical page from the pool with RefCount initialized to 1.
 // If reusable pages exist in the free list, one is recycled; otherwise a new page is allocated.
 func (p *PagePool) AllocatePage() *PhysicalPage {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.maxPages > 0 && (len(p.pages)-len(p.freeIDs)) >= p.maxPages {
+		return nil
+	}
 	if len(p.freeIDs) > 0 {
 		lastIdx := len(p.freeIDs) - 1
 		id := p.freeIDs[lastIdx]

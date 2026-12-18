@@ -30,6 +30,46 @@ static inline void fcuda_hr_run_graph_resets(void) {
   }
 }
 
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_DECODE_GATE_UP        0
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_DECODE_DOWN           1
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_ALLVRAM_GATE_UP       2
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_ALLVRAM_DOWN          3
+#define FCUDA_HR_ARGPACK_QWEN4_MHC_INJECT_RMSNORM        4
+#define FCUDA_HR_ARGPACK_QWEN4_MHC_SILU_UP_COLLAPSE_Q8   5
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_SHARED_GATE_UP        6
+#define FCUDA_HR_ARGPACK_QWEN4_Q6K_LM_HEAD               7
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_PREFILL_PTRS_GATE_UP  8
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_PREFILL_PTRS_DOWN     9
+#define FCUDA_HR_ARGPACK_QWEN4_PREFILL_Q8_GEMM          10
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_BATCH_DECODE_GATE_UP 11
+#define FCUDA_HR_ARGPACK_QWEN4_MOE_BATCH_DECODE_DOWN    12
+#define FCUDA_HR_ARGPACK_QWEN4_QSA_DECODE_ATTEND        13
+#define FCUDA_HR_ARGPACK_SLOT_COUNT                     14
+
+typedef struct FakQwen4PrefillMoEMeta {
+  const int *tile_eid;
+  const int *tile_start;
+  const int *tile_len;
+  const int *num_tiles;
+  const int *sorted_tok;
+  const int *tok_slot;
+  const float *pair_weights;
+} FakQwen4PrefillMoEMeta;
+
+#pragma pack(push, 4)
+typedef struct FakSlotArgPack {
+  uint64_t a0;
+  uint64_t a1;
+  uint64_t a2;
+  uint64_t a3;
+  uint64_t a4;
+  uint64_t a5;
+  uint64_t a6;
+  uint32_t a7;
+} FakSlotArgPack;
+#pragma pack(pop)
+static_assert(sizeof(FakSlotArgPack) == 60, "FakSlotArgPack must be 60 bytes");
+
 #ifdef __linux__
 #include <dlfcn.h>
 
@@ -47,6 +87,13 @@ typedef fcuda_hr_result_t (*pfn_hr_cuLaunchKernel)(
     unsigned int, unsigned int, unsigned int,
     unsigned int, void *, void **, void **);
 typedef fcuda_hr_result_t (*pfn_hr_cuGetErrorString)(fcuda_hr_result_t, const char **);
+typedef fcuda_hr_result_t (*pfn_hr_cuFuncGetAttribute)(int *, int, fcuda_hr_function_t);
+
+enum {
+  FCUDA_HR_FUNC_ATTR_SHARED_SIZE_BYTES = 1,
+  FCUDA_HR_FUNC_ATTR_LOCAL_SIZE_BYTES  = 3,
+  FCUDA_HR_FUNC_ATTR_NUM_REGS          = 4
+};
 
 struct fcuda_hr_driver_api {
   int loaded;
@@ -57,6 +104,7 @@ struct fcuda_hr_driver_api {
   pfn_hr_cuModuleGetFunction module_get_function;
   pfn_hr_cuLaunchKernel launch_kernel;
   pfn_hr_cuGetErrorString get_error_string;
+  pfn_hr_cuFuncGetAttribute func_get_attribute;
 };
 
 struct fcuda_hr_slot {
@@ -74,6 +122,63 @@ static fcuda_hr_slot g_hr_slots[FCUDA_HR_SLOT_COUNT] = {};
 static uint64_t g_hr_graph_generation = 0;
 static uint32_t g_hr_active_mask = 0;
 static uint64_t g_hr_launch_errors[FCUDA_HR_SLOT_COUNT] = {};
+static fcuda_hr_slot g_hr_argpack_slots[FCUDA_HR_ARGPACK_SLOT_COUNT] = {};
+static uint32_t g_hr_argpack_active_mask = 0;
+static uint64_t g_hr_argpack_launch_errors[FCUDA_HR_ARGPACK_SLOT_COUNT] = {};
+static unsigned long long *g_hr_slot_replay_dev = nullptr;
+static unsigned long long *g_hr_argpack_replay_dev = nullptr;
+
+static __global__ void fcuda_hr_bump_replay_counter_kernel(unsigned long long *counters, int slot) {
+  if (threadIdx.x == 0 && blockIdx.x == 0 && counters && slot >= 0) {
+    atomicAdd(&counters[slot], 1ULL);
+  }
+}
+
+static inline void fcuda_hr_ensure_replay_counters(void) {
+  if (g_capture_open) return;
+  if (!g_hr_slot_replay_dev) {
+    unsigned long long *ptr = nullptr;
+    if (fcuda_alloc_status(cudaMalloc((void **)&ptr, (size_t)FCUDA_HR_SLOT_COUNT * sizeof(unsigned long long))) == cudaSuccess && ptr) {
+      cudaMemset(ptr, 0, (size_t)FCUDA_HR_SLOT_COUNT * sizeof(unsigned long long));
+      g_hr_slot_replay_dev = ptr;
+    }
+  }
+  if (!g_hr_argpack_replay_dev) {
+    unsigned long long *ptr = nullptr;
+    if (fcuda_alloc_status(cudaMalloc((void **)&ptr, (size_t)FCUDA_HR_ARGPACK_SLOT_COUNT * sizeof(unsigned long long))) == cudaSuccess && ptr) {
+      cudaMemset(ptr, 0, (size_t)FCUDA_HR_ARGPACK_SLOT_COUNT * sizeof(unsigned long long));
+      g_hr_argpack_replay_dev = ptr;
+    }
+  }
+}
+
+static inline void fcuda_hr_zero_replay_counter(unsigned long long *dev_arr, int slot) {
+  if (!dev_arr || slot < 0 || g_capture_open) return;
+  cudaMemsetAsync(dev_arr + slot, 0, sizeof(unsigned long long), g_stream);
+}
+
+static inline uint64_t fcuda_hr_read_replay_counter(const unsigned long long *dev_arr, int slot, uint64_t host_launches) {
+  if (!dev_arr || slot < 0 || g_capture_open) return host_launches;
+  unsigned long long dev_val = 0;
+  if (cudaMemcpy(&dev_val, dev_arr + slot, sizeof(dev_val), cudaMemcpyDeviceToHost) == cudaSuccess) {
+    if ((uint64_t)dev_val > host_launches) {
+      return (uint64_t)dev_val;
+    }
+  }
+  return host_launches;
+}
+
+static inline void fcuda_hr_record_slot_replay(int slot) {
+  if (g_hr_slot_replay_dev && slot >= 0 && slot < FCUDA_HR_SLOT_COUNT) {
+    fcuda_hr_bump_replay_counter_kernel<<<1, 1, 0, g_stream>>>(g_hr_slot_replay_dev, slot);
+  }
+}
+
+static inline void fcuda_hr_record_argpack_replay(int slot) {
+  if (g_hr_argpack_replay_dev && slot >= 0 && slot < FCUDA_HR_ARGPACK_SLOT_COUNT) {
+    fcuda_hr_bump_replay_counter_kernel<<<1, 1, 0, g_stream>>>(g_hr_argpack_replay_dev, slot);
+  }
+}
 
 static int fcuda_hr_ensure_loaded(void) {
   if (g_hr_api.loaded) {
@@ -90,6 +195,7 @@ static int fcuda_hr_ensure_loaded(void) {
   g_hr_api.module_get_function = (pfn_hr_cuModuleGetFunction)dlsym(lib, "cuModuleGetFunction");
   g_hr_api.launch_kernel = (pfn_hr_cuLaunchKernel)dlsym(lib, "cuLaunchKernel");
   g_hr_api.get_error_string = (pfn_hr_cuGetErrorString)dlsym(lib, "cuGetErrorString");
+  g_hr_api.func_get_attribute = (pfn_hr_cuFuncGetAttribute)dlsym(lib, "cuFuncGetAttribute");
   if (g_hr_api.module_load_data && g_hr_api.module_unload &&
       g_hr_api.module_get_function && g_hr_api.launch_kernel) {
     g_hr_api.available = 1;
@@ -199,6 +305,8 @@ extern "C" int fcuda_hotreload_load_ptx(
     return 1000 + (int)sync_err;
   }
 
+  fcuda_hr_ensure_replay_counters();
+  fcuda_hr_zero_replay_counter(g_hr_slot_replay_dev, slot);
   fcuda_hr_set_slot(slot, new_mod, new_fn, block_dim, shared_mem_bytes, 1);
   return 0;
 }
@@ -250,14 +358,33 @@ extern "C" uint64_t fcuda_hotreload_launches(int slot) {
   return g_hr_slots[slot].launches;
 }
 
+extern "C" uint64_t fcuda_hotreload_replay_launches(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_SLOT_COUNT) return 0;
+  return fcuda_hr_read_replay_counter(g_hr_slot_replay_dev, slot, g_hr_slots[slot].launches);
+}
+
 extern "C" void fcuda_hotreload_reset_launches(int slot) {
   if (slot < 0 || slot >= FCUDA_HR_SLOT_COUNT) return;
   g_hr_slots[slot].launches = 0;
+  fcuda_hr_zero_replay_counter(g_hr_slot_replay_dev, slot);
 }
 
 extern "C" int fcuda_hotreload_active(int slot) {
   if (slot < 0 || slot >= FCUDA_HR_SLOT_COUNT) return 0;
   return g_hr_slots[slot].fn != nullptr ? 1 : 0;
+}
+
+extern "C" int fcuda_hotreload_func_attrs(int slot, int *local_bytes, int *num_regs, int *shared_bytes) {
+  if (slot < 0 || slot >= FCUDA_HR_SLOT_COUNT) return -1;
+  if (!g_hr_slots[slot].fn || !g_hr_api.func_get_attribute) return -2;
+  int local = 0, regs = 0, smem = 0;
+  if (g_hr_api.func_get_attribute(&local, FCUDA_HR_FUNC_ATTR_LOCAL_SIZE_BYTES, g_hr_slots[slot].fn) != 0) return -3;
+  if (g_hr_api.func_get_attribute(&regs, FCUDA_HR_FUNC_ATTR_NUM_REGS, g_hr_slots[slot].fn) != 0) return -4;
+  if (g_hr_api.func_get_attribute(&smem, FCUDA_HR_FUNC_ATTR_SHARED_SIZE_BYTES, g_hr_slots[slot].fn) != 0) return -5;
+  if (local_bytes) *local_bytes = local;
+  if (num_regs) *num_regs = regs;
+  if (shared_bytes) *shared_bytes = smem;
+  return 0;
 }
 
 extern "C" uint32_t fcuda_hotreload_active_mask(void) {
@@ -281,6 +408,7 @@ static inline int fcuda_hotreload_try_rmsnorm(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -303,6 +431,7 @@ static inline int fcuda_hotreload_try_swiglu(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -324,7 +453,27 @@ static inline int fcuda_hotreload_try_add(float *dDst, const float *dSrc, int n)
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
+}
+
+static inline int fcuda_hotreload_try_add3(
+    const float *dA, const float *dB, float *dOut, int n) {
+  if (__builtin_expect((g_hr_active_mask & (1u << FCUDA_HR_ADD)) == 0, 1)) return 0;
+  fcuda_hr_slot *s = &g_hr_slots[FCUDA_HR_ADD];
+  if (!s->fn || n <= 0) return 0;
+  if (dOut == dA) return fcuda_hotreload_try_add(dOut, dB, n);
+  if (dOut == dB) return fcuda_hotreload_try_add(dOut, dA, n);
+  if (!dA || !dB || !dOut) return 0;
+  cudaError_t ce = cudaMemcpyAsync(dOut, dA, (size_t)n * sizeof(float), cudaMemcpyDeviceToDevice, g_stream);
+  if (ce != cudaSuccess) {
+    g_hr_launch_errors[FCUDA_HR_ADD]++;
+    if (!g_capture_open) {
+      fprintf(stderr, "trantor-cuda: hotreload add3 memcpy failed (%d)\n", (int)ce);
+    }
+    return 0;
+  }
+  return fcuda_hotreload_try_add(dOut, dB, n);
 }
 
 static inline int fcuda_hotreload_try_argmax(const float *dLogits, int n, int *outIdx) {
@@ -343,6 +492,7 @@ static inline int fcuda_hotreload_try_argmax(const float *dLogits, int n, int *o
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -366,6 +516,7 @@ static inline int fcuda_hotreload_try_q4k_gemv(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -390,6 +541,7 @@ static inline int fcuda_hotreload_try_q8_0_gemv(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -413,6 +565,7 @@ static inline int fcuda_hotreload_try_rope(float *dX, int pos, int nHeads, int h
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -439,6 +592,7 @@ static inline int fcuda_hotreload_try_flash_attention(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -465,6 +619,7 @@ static inline int fcuda_hotreload_try_gdn_decode(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -495,6 +650,7 @@ static inline int fcuda_hotreload_try_routed_expert_gemv(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -530,6 +686,7 @@ static inline int fcuda_hotreload_try_qknorm_rope_cache(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -562,6 +719,7 @@ extern "C" int fcuda_hotreload_try_ple_hash(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -584,6 +742,7 @@ static inline int fcuda_hotreload_try_q4k_mmvq(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -607,6 +766,7 @@ static inline int fcuda_hotreload_try_q6k_lm_head(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -640,6 +800,7 @@ static inline int fcuda_hotreload_try_gdn_ssm_decode(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -663,6 +824,7 @@ static inline int fcuda_hotreload_try_q4k_mmq_prefill(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -694,6 +856,7 @@ static inline int fcuda_hotreload_try_cascade_attend(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -718,6 +881,7 @@ static inline int fcuda_hotreload_try_q8_0_mmq_prefill(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -748,6 +912,7 @@ static inline int fcuda_hotreload_try_inkling2_iq_expert_gemv(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -782,6 +947,7 @@ static inline int fcuda_hotreload_try_inkling2_attend_decode(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -809,6 +975,7 @@ static inline int fcuda_hotreload_try_qwen4_gdn_prefill(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -835,6 +1002,7 @@ static inline int fcuda_hotreload_try_qwen4_qsa_flash_prefill(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
   return 1;
 }
 
@@ -864,6 +1032,163 @@ static inline int fcuda_hotreload_try_qwen4_moe_grouped_prefill(
     return 0;
   }
   s->launches++;
+  fcuda_hr_record_slot_replay((int)(s - g_hr_slots));
+  return 1;
+}
+
+extern "C" int fcuda_hotreload_argpack_load(
+    int slot, const void *image, size_t image_bytes, const char *symbol,
+    int block_dim, int shared_mem_bytes, char *err_buf, int err_cap) {
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) {
+    fcuda_hr_write_err(err_buf, err_cap, "invalid argpack hotreload slot", 0);
+    return -1;
+  }
+  if (!image || image_bytes == 0 || !symbol || symbol[0] == '\0') {
+    fcuda_hr_write_err(err_buf, err_cap, "image and symbol are required", 0);
+    return -1;
+  }
+  if (block_dim <= 0) block_dim = 128;
+  if (block_dim < 32 || block_dim > 1024 || shared_mem_bytes < 0) {
+    fcuda_hr_write_err(err_buf, err_cap, "invalid block_dim or shared_mem_bytes", 0);
+    return -1;
+  }
+  if (g_capture_open) {
+    fcuda_hr_write_err(err_buf, err_cap, "refused: cuda graph capture open", 0);
+    return -2;
+  }
+  if (!fcuda_hr_ensure_loaded()) {
+    fcuda_hr_write_err(err_buf, err_cap, "libcuda.so.1 driver API unavailable", 0);
+    return -3;
+  }
+
+  cudaFree(0);
+
+  std::vector<char> nul_img(image_bytes + 1);
+  memcpy(nul_img.data(), image, image_bytes);
+  nul_img[image_bytes] = '\0';
+
+  fcuda_hr_module_t new_mod = nullptr;
+  fcuda_hr_result_t rc = 0;
+  char jit_err[512] = {0};
+  if (g_hr_api.module_load_data_ex) {
+    int opts[2] = {5, 6};
+    void *opt_vals[2] = {(void *)jit_err, (void *)(uintptr_t)(sizeof(jit_err) - 1)};
+    rc = g_hr_api.module_load_data_ex(&new_mod, nul_img.data(), 2, opts, opt_vals);
+  } else {
+    rc = g_hr_api.module_load_data(&new_mod, nul_img.data());
+  }
+  if (rc != 0 || !new_mod) {
+    if (jit_err[0] != '\0') {
+      snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "cuModuleLoadDataEx failed (code %d): %s", rc, jit_err);
+    } else {
+      fcuda_hr_write_err(err_buf, err_cap, "cuModuleLoadData failed", rc);
+    }
+    return rc != 0 ? rc : -4;
+  }
+
+  fcuda_hr_function_t new_fn = nullptr;
+  rc = g_hr_api.module_get_function(&new_fn, new_mod, symbol);
+  if (rc != 0 || !new_fn) {
+    g_hr_api.module_unload(new_mod);
+    fcuda_hr_write_err(err_buf, err_cap, "cuModuleGetFunction failed", rc);
+    return rc != 0 ? rc : -5;
+  }
+
+  cudaError_t sync_err = cudaStreamSynchronize(g_stream);
+  if (sync_err != cudaSuccess) {
+    g_hr_api.module_unload(new_mod);
+    fcuda_hr_write_err(err_buf, err_cap, "cudaStreamSynchronize failed", (int)sync_err);
+    return 1000 + (int)sync_err;
+  }
+
+  fcuda_hr_ensure_replay_counters();
+  fcuda_hr_zero_replay_counter(g_hr_argpack_replay_dev, slot);
+  if (g_hr_argpack_slots[slot].mod && g_hr_argpack_slots[slot].owns_mod && g_hr_api.module_unload) {
+    g_hr_api.module_unload(g_hr_argpack_slots[slot].mod);
+  }
+  g_hr_argpack_slots[slot].mod = new_mod;
+  g_hr_argpack_slots[slot].fn = new_fn;
+  g_hr_argpack_slots[slot].block_dim = block_dim;
+  g_hr_argpack_slots[slot].shared_mem_bytes = shared_mem_bytes;
+  g_hr_argpack_slots[slot].owns_mod = 1;
+  g_hr_argpack_slots[slot].launches = 0;
+  ++g_hr_graph_generation;
+  g_hr_argpack_slots[slot].generation = g_hr_graph_generation;
+  g_hr_argpack_active_mask |= (1u << (unsigned int)slot);
+  return 0;
+}
+
+extern "C" int fcuda_hotreload_argpack_unload(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) return -1;
+  if (g_capture_open) return -2;
+  cudaStreamSynchronize(g_stream);
+  fcuda_hr_ensure_replay_counters();
+  fcuda_hr_zero_replay_counter(g_hr_argpack_replay_dev, slot);
+  if (g_hr_argpack_slots[slot].mod && g_hr_argpack_slots[slot].owns_mod && g_hr_api.module_unload) {
+    g_hr_api.module_unload(g_hr_argpack_slots[slot].mod);
+  }
+  g_hr_argpack_slots[slot].mod = nullptr;
+  g_hr_argpack_slots[slot].fn = nullptr;
+  g_hr_argpack_slots[slot].block_dim = 0;
+  g_hr_argpack_slots[slot].shared_mem_bytes = 0;
+  g_hr_argpack_slots[slot].owns_mod = 0;
+  g_hr_argpack_slots[slot].launches = 0;
+  ++g_hr_graph_generation;
+  g_hr_argpack_slots[slot].generation = g_hr_graph_generation;
+  g_hr_argpack_active_mask &= ~(1u << (unsigned int)slot);
+  return 0;
+}
+
+extern "C" int fcuda_hotreload_argpack_active(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) return 0;
+  return g_hr_argpack_slots[slot].fn != nullptr ? 1 : 0;
+}
+
+extern "C" uint64_t fcuda_hotreload_argpack_launches(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) return 0;
+  return g_hr_argpack_slots[slot].launches;
+}
+
+extern "C" uint64_t fcuda_hotreload_argpack_replay_launches(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) return 0;
+  return fcuda_hr_read_replay_counter(g_hr_argpack_replay_dev, slot, g_hr_argpack_slots[slot].launches);
+}
+
+extern "C" void fcuda_hotreload_argpack_reset_launches(int slot) {
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT) return;
+  g_hr_argpack_slots[slot].launches = 0;
+  fcuda_hr_zero_replay_counter(g_hr_argpack_replay_dev, slot);
+}
+
+extern "C" uint32_t fcuda_hotreload_argpack_active_mask(void) {
+  return g_hr_argpack_active_mask;
+}
+
+static inline int fcuda_hotreload_try_argpack_slot(
+    int slot, unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int default_block_dim, const FakSlotArgPack *pack) {
+  if (__builtin_expect((g_hr_argpack_active_mask & (1u << (unsigned int)slot)) == 0, 1)) return 0;
+  if (slot < 0 || slot >= FCUDA_HR_ARGPACK_SLOT_COUNT || !pack) return 0;
+  fcuda_hr_slot *s = &g_hr_argpack_slots[slot];
+  if (!s->fn || grid_x == 0 || grid_y == 0 || grid_z == 0) return 0;
+  unsigned int bdim = s->block_dim > 0 ? (unsigned int)s->block_dim : default_block_dim;
+  FakSlotArgPack args = *pack;
+  void *params[] = {
+      (void *)&args.a0, (void *)&args.a1, (void *)&args.a2, (void *)&args.a3,
+      (void *)&args.a4, (void *)&args.a5, (void *)&args.a6, (void *)&args.a7};
+  fcuda_hr_result_t rc = g_hr_api.launch_kernel(
+      s->fn, grid_x, grid_y, grid_z, bdim, 1, 1,
+      (unsigned int)s->shared_mem_bytes, (void *)g_stream, params, nullptr);
+  if (rc != 0) {
+    g_hr_argpack_launch_errors[slot]++;
+    if (!g_capture_open) {
+      fprintf(stderr, "trantor-cuda: hotreload argpack slot %d launch failed (%d)\n", slot, rc);
+    }
+    return 0;
+  }
+  s->launches++;
+  fcuda_hr_record_argpack_replay(slot);
   return 1;
 }
 
@@ -878,14 +1203,17 @@ extern "C" int fcuda_hotreload_load_ptx(
 extern "C" int fcuda_hotreload_unload(int) { return -3; }
 extern "C" int fcuda_hotreload_bind_slot(int, void *, void *, int, int) { return -3; }
 extern "C" uint64_t fcuda_hotreload_launches(int) { return 0; }
+extern "C" uint64_t fcuda_hotreload_replay_launches(int) { return 0; }
 extern "C" void fcuda_hotreload_reset_launches(int) {}
 extern "C" int fcuda_hotreload_active(int) { return 0; }
+extern "C" int fcuda_hotreload_func_attrs(int, int *, int *, int *) { return -3; }
 extern "C" uint32_t fcuda_hotreload_active_mask(void) { return 0; }
 extern "C" uint64_t fcuda_hotreload_graph_generation(void) { return 0; }
 extern "C" uint64_t fcuda_hotreload_slot_generation(int) { return 0; }
 static inline int fcuda_hotreload_try_rmsnorm(const float *, const float *, float *, int, int, float) { return 0; }
 static inline int fcuda_hotreload_try_swiglu(const float *, const float *, float *, int) { return 0; }
 static inline int fcuda_hotreload_try_add(float *, const float *, int) { return 0; }
+static inline int fcuda_hotreload_try_add3(const float *, const float *, float *, int) { return 0; }
 static inline int fcuda_hotreload_try_argmax(const float *, int, int *) { return 0; }
 static inline int fcuda_hotreload_try_q4k_gemv(const unsigned char *, const float2 *, const float *, float *, int, int, int) { return 0; }
 static inline int fcuda_hotreload_try_q8_0_gemv(const signed char *, const float *, const signed char *, const float *, float *, int, int, int, int) { return 0; }
@@ -906,6 +1234,19 @@ static inline int fcuda_hotreload_try_inkling2_attend_decode(const float *, cons
 static inline int fcuda_hotreload_try_qwen4_gdn_prefill(const float *, const float *, const float *, const float *, const float *, const float *, float *, float *, int, int, int, int, int, int) { return 0; }
 static inline int fcuda_hotreload_try_qwen4_qsa_flash_prefill(const float *, const float *, const float *, const float *, const int *, const int *, int, float *, int, int, int, int, int) { return 0; }
 static inline int fcuda_hotreload_try_qwen4_moe_grouped_prefill(const uint8_t *, const uint8_t *, size_t, size_t, const int *, const int *, const int *, const int *, const int *, const void *, float *, int, int, int) { return 0; }
+extern "C" int fcuda_hotreload_argpack_load(
+    int, const void *, size_t, const char *, int, int, char *err_buf, int err_cap) {
+  if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "hotreload PTX requires Linux CUDA driver");
+  return -3;
+}
+extern "C" int fcuda_hotreload_argpack_unload(int) { return -3; }
+extern "C" int fcuda_hotreload_argpack_active(int) { return 0; }
+extern "C" uint64_t fcuda_hotreload_argpack_launches(int) { return 0; }
+extern "C" uint64_t fcuda_hotreload_argpack_replay_launches(int) { return 0; }
+extern "C" void fcuda_hotreload_argpack_reset_launches(int) {}
+extern "C" uint32_t fcuda_hotreload_argpack_active_mask(void) { return 0; }
+static inline int fcuda_hotreload_try_argpack_slot(
+    int, unsigned int, unsigned int, unsigned int, unsigned int, const FakSlotArgPack *) { return 0; }
 
 #endif
 #endif

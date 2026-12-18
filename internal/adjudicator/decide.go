@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 
 	"firstfoundation.si/trantor/internal/abi"
+	"firstfoundation.si/trantor/internal/doomloop"
 	"firstfoundation.si/trantor/internal/egressfloor"
 	"firstfoundation.si/trantor/internal/egresslist"
 )
@@ -465,52 +466,87 @@ func (a *Adjudicator) evaluateCircuitBreaker(ctx context.Context, c *abi.ToolCal
 
 	// The verdict is VerdictDeny.
 	argHash := callArgFingerprint(c.Tool, c)
+	step := doomloop.CallStep{
+		Tool:   c.Tool,
+		ArgFP:  argHash,
+		Reason: abi.ReasonName(v.Reason),
+		Denied: true,
+	}
 	entry, exists := cb.sessions[sessionID]
-	if !exists || entry.tool != c.Tool || entry.reason != v.Reason || entry.argHash != argHash {
-		if !exists {
-			maxSessions := cb.maxSessions
-			if maxSessions <= 0 {
-				maxSessions = DefaultCircuitBreakerMaxSessions
-			}
-			for len(cb.sessions) >= maxSessions {
-				for k := range cb.sessions {
-					delete(cb.sessions, k)
-					break
-				}
+	if !exists {
+		maxSessions := cb.maxSessions
+		if maxSessions <= 0 {
+			maxSessions = DefaultCircuitBreakerMaxSessions
+		}
+		for len(cb.sessions) >= maxSessions {
+			for k := range cb.sessions {
+				delete(cb.sessions, k)
+				break
 			}
 		}
-		// Non-repeating tool call (different tool, reason, or adapted arguments): reset counter to 1
-		cb.sessions[sessionID] = &sessionRefusalState{
+		entry = &sessionRefusalState{
 			tool:    c.Tool,
 			reason:  v.Reason,
 			argHash: argHash,
 			count:   1,
 			tripped: false,
 		}
+		entry.appendStep(step)
+		cb.sessions[sessionID] = entry
 		return
 	}
 
-	// Consecutive identical refusal
-	entry.count++
-	if entry.count >= cb.threshold {
-		entry.tripped = true
-		originalReason := entry.reason
-		v.Kind = abi.VerdictDeny
-		v.Reason = ReasonDoomLoop
-		v.Disposition = "DOOM_LOOP"
-		if v.By == "" {
-			v.By = "adjudicator"
-		}
-		if v.Meta == nil {
-			v.Meta = make(map[string]string)
-		}
-		v.Meta["circuit_breaker"] = "tripped"
-		v.Meta["remedy"] = "pivot to a different tool, adapt arguments, or emit a structured refusal"
-		v.Meta["fix"] = "consecutive identical refusals detected; stop repeating this tool call and reconsider approach"
-		v.Meta["streak"] = strconv.Itoa(entry.count)
-		v.Meta["tool"] = c.Tool
-		v.Meta["original_reason"] = abi.ReasonName(originalReason)
+	entry.appendStep(step)
+	if entry.tool != c.Tool || entry.reason != v.Reason || entry.argHash != argHash {
+		entry.tool = c.Tool
+		entry.reason = v.Reason
+		entry.argHash = argHash
+		entry.count = 1
+		entry.tripped = false
+	} else {
+		entry.count++
 	}
+
+	invClass := classifyReasonInvariant(v.Reason, v.By)
+	assessment := doomloop.ClassifyCycle(entry.recent, invClass)
+	consecutiveTrip := entry.count >= cb.threshold
+	oscillationTrip := assessment.Pattern == doomloop.PatternOscillation
+	if !consecutiveTrip && !oscillationTrip {
+		return
+	}
+	if consecutiveTrip && assessment.Pattern == doomloop.PatternNone {
+		assessment = doomloop.AssessPattern(doomloop.PatternRepeat, 1, entry.count, invClass)
+	}
+
+	entry.tripped = true
+	originalReason := entry.reason
+	v.Kind = abi.VerdictDeny
+	v.Reason = ReasonDoomLoop
+	v.Disposition = "DOOM_LOOP"
+	if v.By == "" {
+		v.By = "adjudicator"
+	}
+	if v.Meta == nil {
+		v.Meta = make(map[string]string)
+	}
+	v.Meta["circuit_breaker"] = "tripped"
+	v.Meta["remedy"] = assessment.Guidance
+	if assessment.Pattern == doomloop.PatternOscillation {
+		v.Meta["fix"] = "oscillating refusal loop detected; stop alternating blocked tool calls and reconsider approach"
+	} else {
+		v.Meta["fix"] = "consecutive identical refusals detected; stop repeating this tool call and reconsider approach"
+	}
+	streak := entry.count
+	if assessment.Pattern == doomloop.PatternOscillation && assessment.Repeats > streak {
+		streak = assessment.Repeats
+	}
+	v.Meta["streak"] = strconv.Itoa(streak)
+	v.Meta["tool"] = c.Tool
+	v.Meta["original_reason"] = abi.ReasonName(originalReason)
+	v.Meta["loop_pattern"] = string(assessment.Pattern)
+	v.Meta["invariant_class"] = string(assessment.Invariant)
+	v.Meta["pivot_kind"] = assessment.PivotKind
+	v.Meta["pivot_rung"] = strconv.Itoa(assessment.PivotRung)
 }
 
 // recordRecovery feeds this call's outcome to the refusal-effectiveness ledger.

@@ -65,3 +65,8 @@ type Qwen4MoeKernelOps interface {
 type Qwen4MoeZeroAllocOps interface {
 	Qwen4MoeAllocZeroF32(shape []int, class MemoryClass, site string) (Tensor, error)
 }
+
+type Qwen4MoeMappedLRUFastOps interface {
+	Qwen4MoeMoEQ4KMappedLRUStepReuseQ8(layer int, gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int, dIDs, dWeights Tensor, k int, x, out, scratchMid, scratchDown Tensor, inter, hidden int, reuseQ8 bool) error
+	Qwen4MoeMoEQ4KMappedLRUStepMode(layer int, gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int, dIDs, dWeights Tensor, k int, x, out, scratchMid, scratchDown Tensor, inter, hidden int, reuseQ8, forceScalar bool) error
+}

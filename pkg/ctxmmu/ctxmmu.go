@@ -20,7 +20,7 @@
 // package to avoid the radixkv -> ctxmmu import cycle). A value from
 // pkg/ctxmmu is IDENTICAL (same underlying type) to its internal counterpart.
 // Private platform code imports THIS package
-// (github.com/anthony-chaudhary/trantor/pkg/ctxmmu) and never internal/ctxmmu,
+// (github.com/firstfoundation-labs/trantor/pkg/ctxmmu) and never internal/ctxmmu,
 // satisfying the core import invariant: private code imports ONLY trantor/pkg/*.
 // This shim adds no behavior and holds no state; it is a stable, zero-cost
 // re-export for Gate 3 of the architecture boundary.

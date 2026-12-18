@@ -216,15 +216,23 @@ type RevokeResponse struct {
 
 // Model is one entry of the OpenAI-style model list.
 type Model struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	OwnedBy string `json:"owned_by"`
+	ID              string           `json:"id"`
+	Object          string           `json:"object"`
+	OwnedBy         string           `json:"owned_by"`
+	ContextLength   int              `json:"context_length,omitempty"`
+	ContextWindow   int              `json:"context_window,omitempty"`
+	KVDtype         string           `json:"kv_dtype,omitempty"`
+	IsAlias         bool             `json:"is_alias,omitempty"`
+	TargetModel     string           `json:"target_model,omitempty"`
+	KeyringHeadroom *KeyringHeadroom `json:"keyring_headroom,omitempty"`
 }
 
 // ModelsResponse is the body of GET /v1/models.
 type ModelsResponse struct {
-	Object string  `json:"object"`
-	Data   []Model `json:"data"`
+	Object          string            `json:"object"`
+	Data            []Model           `json:"data"`
+	Aliases         map[string]string `json:"aliases,omitempty"`
+	KeyringHeadroom *KeyringHeadroom  `json:"keyring_headroom,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

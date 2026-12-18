@@ -25,18 +25,20 @@ const (
 type RefusalReason string
 
 const (
-	RefusalManifestInvalid              RefusalReason = "MANIFEST_INVALID"
-	RefusalPinInvalid                   RefusalReason = "PIN_INVALID"
-	RefusalUnknownSemanticDelta         RefusalReason = "UNKNOWN_SEMANTIC_DELTA"
-	RefusalContradictorySemantic        RefusalReason = "CONTRADICTORY_SEMANTIC_DELTA"
-	RefusalDescriptorInvalid            RefusalReason = "DESCRIPTOR_INVALID"
-	RefusalObligationsIncomplete        RefusalReason = "OBLIGATIONS_INCOMPLETE"
-	RefusalUnknownNativeOperation       RefusalReason = "UNKNOWN_NATIVE_OPERATION"
-	RefusalUnknownNativeLayout          RefusalReason = "UNKNOWN_NATIVE_LAYOUT"
-	RefusalUnknownNativeQuantization    RefusalReason = "UNKNOWN_NATIVE_QUANTIZATION"
-	RefusalUnsupportedNativeCombination RefusalReason = "UNSUPPORTED_NATIVE_COMBINATION"
-	RefusalHardwareEnvelopeInvalid      RefusalReason = "HARDWARE_ENVELOPE_INVALID"
-	RefusalNativeEngineMismatch         RefusalReason = "NATIVE_ENGINE_MISMATCH"
+	RefusalManifestInvalid                 RefusalReason = "MANIFEST_INVALID"
+	RefusalPinInvalid                      RefusalReason = "PIN_INVALID"
+	RefusalUnknownSemanticDelta            RefusalReason = "UNKNOWN_SEMANTIC_DELTA"
+	RefusalContradictorySemantic           RefusalReason = "CONTRADICTORY_SEMANTIC_DELTA"
+	RefusalDescriptorInvalid               RefusalReason = "DESCRIPTOR_INVALID"
+	RefusalObligationsIncomplete           RefusalReason = "OBLIGATIONS_INCOMPLETE"
+	RefusalUnknownNativeOperation          RefusalReason = "UNKNOWN_NATIVE_OPERATION"
+	RefusalUnknownNativeLayout             RefusalReason = "UNKNOWN_NATIVE_LAYOUT"
+	RefusalUnknownNativeQuantization       RefusalReason = "UNKNOWN_NATIVE_QUANTIZATION"
+	RefusalUnsupportedNativeCombination    RefusalReason = "UNSUPPORTED_NATIVE_COMBINATION"
+	RefusalHardwareEnvelopeInvalid         RefusalReason = "HARDWARE_ENVELOPE_INVALID"
+	RefusalNativeEngineMismatch            RefusalReason = "NATIVE_ENGINE_MISMATCH"
+	RefusalPrefixUnstableOp                RefusalReason = "PREFIX_UNSTABLE_OP"
+	RefusalWindowPositionNotShiftInvariant RefusalReason = "WINDOW_POSITION_NOT_SHIFT_INVARIANT"
 
 	// Header-preflight reasons: a GGUF header checked against trantor's readers, the
 	// HF config, the arch's tensor consumers, and the host kernel registry.
@@ -475,6 +477,9 @@ func isHexLen(s string, lengths ...int) bool {
 func validateSemanticDeltas(deltas []SemanticDelta) error {
 	if len(deltas) == 0 {
 		return refuse(RefusalManifestInvalid, "semantic_deltas", "at least one semantic delta is required")
+	}
+	if err := CheckIncrementalAdmission(deltas); err != nil {
+		return err
 	}
 	seen := map[string]string{}
 	for _, delta := range deltas {

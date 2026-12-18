@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build cgo && (trantor_cuda_mock || cuda)
 
 // internal/compute/graphswapc/cuda_graph_swap.c
 #include "cuda_graph_swap.h"
@@ -92,6 +92,9 @@ CUresult trantor_cuda_apply_bundle_shadow(
 
     for (uint32_t i = 0; i < num_ops; i++) {
         const FakGraphPatchOp* op = &ops[i];
+        if (op->layer_mask < -1) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
         uint32_t matched_regions = 0;
 
         for (uint32_t r = 0; r < g->num_regions; r++) {
@@ -145,5 +148,94 @@ CUresult trantor_cuda_apply_bundle_shadow(
             return CUDA_ERROR_INVALID_VALUE;
         }
     }
+    return CUDA_SUCCESS;
+}
+
+CUresult trantor_cuda_swap_commit_bank(
+    FakBucketGraph* g,
+    int shadow_bank,
+    CUstream stream,
+    CUmodule prev_module
+) {
+    if (!g || shadow_bank < 0 || shadow_bank > 1) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    CUresult rc = cuCtxSetCurrent(g->ctx);
+    if (rc != CUDA_SUCCESS) return rc;
+
+    int prev_bank = 1 - shadow_bank;
+    if (g->retire_event[prev_bank] != NULL) {
+        CUresult qrc = cuEventQuery(g->retire_event[prev_bank]);
+        if (qrc == CUDA_ERROR_NOT_READY) {
+            return CUDA_ERROR_NOT_READY;
+        }
+        if (qrc != CUDA_SUCCESS) {
+            return qrc;
+        }
+        if (g->retired_mod[prev_bank] != NULL) {
+            rc = cuModuleUnload(g->retired_mod[prev_bank]);
+            if (rc != CUDA_SUCCESS) return rc;
+            g->retired_mod[prev_bank] = NULL;
+        }
+        (void)cuEventDestroy(g->retire_event[prev_bank]);
+        g->retire_event[prev_bank] = NULL;
+    }
+
+    if (prev_module != NULL) {
+        CUevent ev = NULL;
+        rc = cuEventCreate(&ev, 0);
+        if (rc != CUDA_SUCCESS) return rc;
+        rc = cuEventRecord(ev, stream);
+        if (rc != CUDA_SUCCESS) {
+            (void)cuEventDestroy(ev);
+            return rc;
+        }
+        g->retire_event[prev_bank] = ev;
+        g->retired_mod[prev_bank] = prev_module;
+        g->retired_epoch[prev_bank] = g->epoch;
+    }
+
+    g->active_bank = shadow_bank;
+    g->epoch += 1;
+    g->bank_dirty[prev_bank] = 1;
+    g->bank_dirty[shadow_bank] = 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult trantor_cuda_rcu_reclaim_drained(FakBucketGraph* g, uint32_t* out_unloaded) {
+    if (!g) return CUDA_ERROR_INVALID_VALUE;
+    if (out_unloaded) *out_unloaded = 0;
+    CUresult rc = cuCtxSetCurrent(g->ctx);
+    if (rc != CUDA_SUCCESS) return rc;
+
+    uint32_t unloaded = 0;
+    for (int b = 0; b < 2; b++) {
+        if (g->retire_event[b] == NULL) continue;
+        CUresult qrc = cuEventQuery(g->retire_event[b]);
+        if (qrc == CUDA_ERROR_NOT_READY) continue;
+        if (qrc != CUDA_SUCCESS) return qrc;
+        if (g->retired_mod[b] != NULL) {
+            rc = cuModuleUnload(g->retired_mod[b]);
+            if (rc != CUDA_SUCCESS) return rc;
+            g->retired_mod[b] = NULL;
+            unloaded++;
+        }
+        (void)cuEventDestroy(g->retire_event[b]);
+        g->retire_event[b] = NULL;
+    }
+    if (out_unloaded) *out_unloaded = unloaded;
+    return CUDA_SUCCESS;
+}
+
+CUresult trantor_cuda_lazy_sync_shadow_if_dirty(FakBucketGraph* g) {
+    if (!g) return CUDA_ERROR_INVALID_VALUE;
+    int active = g->active_bank & 1;
+    int shadow = 1 - active;
+    if (!g->bank_dirty[shadow]) {
+        return CUDA_SUCCESS;
+    }
+    CUresult rc = trantor_cuda_clone_bank_state(g, active, shadow);
+    if (rc != CUDA_SUCCESS) return rc;
+    g->bank_dirty[shadow] = 0;
     return CUDA_SUCCESS;
 }

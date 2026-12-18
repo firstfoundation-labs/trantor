@@ -157,18 +157,44 @@ type msa2KVCache struct {
 	Lookahead    [][]float32
 	FlashKV      *MFlashKVStore
 	AsyncFlashKV *AsyncMFlashKV
+	PureLRU      *PureLRUCache
 }
 
 func (c *msa2KVCache) prefetchSelectedBlocks(layer int, blocks []int) {
 	if c == nil || len(blocks) == 0 {
 		return
 	}
-	if c.AsyncFlashKV != nil {
-		c.AsyncFlashKV.PrefetchAsync(layer, blocks)
-		return
+	targetBlocks := blocks
+	if c.PureLRU != nil {
+		keys := make([]int, len(blocks))
+		for i, b := range blocks {
+			keys[i] = int(mflashKey(layer, b))
+		}
+		_, missMask, _ := c.PureLRU.AccessBatch(keys)
+		missed := make([]int, 0, len(blocks))
+		for i, miss := range missMask {
+			if miss {
+				missed = append(missed, blocks[i])
+			}
+		}
+		if len(missed) == 0 {
+			return
+		}
+		targetBlocks = missed
 	}
-	if c.FlashKV != nil {
-		_ = c.FlashKV.Prefetch(layer, blocks)
+	for start := 0; start < len(targetBlocks); start += PureLRUMaxSafeBatchKeys {
+		end := start + PureLRUMaxSafeBatchKeys
+		if end > len(targetBlocks) {
+			end = len(targetBlocks)
+		}
+		chunk := targetBlocks[start:end]
+		if c.AsyncFlashKV != nil {
+			c.AsyncFlashKV.PrefetchAsync(layer, chunk)
+			continue
+		}
+		if c.FlashKV != nil {
+			_ = c.FlashKV.Prefetch(layer, chunk)
+		}
 	}
 }
 

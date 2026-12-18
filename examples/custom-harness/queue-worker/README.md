@@ -1,7 +1,7 @@
 # BYO-queue worker adapter
 
 This example shows the smallest useful queue boundary for a durable worker built on the public
-`github.com/anthony-chaudhary/trantor/pkg/harnesskit` semantic envelope. The builder owns the queue
+`firstfoundation.si/trantor/pkg/harnesskit` semantic envelope. The builder owns the queue
 transport, leases, persistence, retries, and domain effects; trantor supplies stable semantic event
 contracts and governance.
 

@@ -14,18 +14,20 @@ import (
 const (
 	ctxRestoreCASEnvDir = "TRANTOR_CTXRESTORE_CAS_DIR"
 
-	ctxRestoreCASDirRel = ".trantor/ctxrestore/cas"
+	ctxRestoreCASDirRel        = ".trantor/ctxrestore/cas"
+	ctxRestoreTrantorCASDirRel = ".trantor/ctxrestore/cas"
 
 	maxCtxRestoreCASEntries = 64
 )
 
 func ctxRestoreCASDir() string {
-	dir := strings.TrimSpace(os.Getenv(ctxRestoreCASEnvDir))
+	dir := gatewayEnvForFak(os.Getenv, ctxRestoreCASEnvDir)
 	switch strings.ToLower(dir) {
 	case "off", "0", "none":
 		return ""
 	case "":
-		resolved, err := runtimestate.Join(ctxRestoreCASDirRel)
+		rel := preferTrantorStateRel(ctxRestoreTrantorCASDirRel, ctxRestoreCASDirRel)
+		resolved, err := runtimestate.Join(rel)
 		if err != nil {
 			return ""
 		}

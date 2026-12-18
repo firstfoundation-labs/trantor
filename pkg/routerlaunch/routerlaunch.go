@@ -14,14 +14,35 @@ import (
 // local router; discovery checks it before the on-disk gateway key file.
 const EnvRouterGatewayKey = "TRANTOR_ROUTER_GATEWAY_KEY"
 
-// UserGatewayKeyFile is the supervised router's gateway key location relative
-// to the user home dir. Forward slashes keep it a constant expression and are
-// accepted by filepath.Join on every platform.
 const UserGatewayKeyFile = ".trantor/router/gateway.key"
 
-// userRoutingTableFile is the supervised router's routing table location
-// relative to the user home dir.
+const trantorUserGatewayKeyFile = ".trantor/router/gateway.key"
+
 const userRoutingTableFile = ".trantor/router/routing.json"
+
+const trantorUserRoutingTableFile = ".trantor/router/routing.json"
+
+func getenvWithFallback(getenv func(string) string, primary, legacy string) string {
+	if getenv == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(getenv(legacy))
+}
+
+func resolveHomeDualFile(home, primaryRel, legacyRel string) string {
+	primary := filepath.Join(home, primaryRel)
+	if _, err := os.Stat(primary); err == nil {
+		return primary
+	}
+	legacy := filepath.Join(home, legacyRel)
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return primary
+}
 
 // userHomeFunc is the hermetic seam over os.UserHomeDir: every home-relative
 // read in this package goes through it so tests can point at a temp dir.
@@ -41,12 +62,15 @@ func normalizeOrigin(origin string) string {
 	return strings.TrimSuffix(v, "/v1")
 }
 
-// ResolveGatewayCredential returns the first non-empty value among the named
-// env vars (checked in order), then the trimmed contents of
-// <home>/UserGatewayKeyFile. "" when nothing is found. Never logs values.
 func ResolveGatewayCredential(envVarNames ...string) string {
 	for _, name := range envVarNames {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		var v string
+		if strings.HasPrefix(name, "TRANTOR_") {
+			v = getenvWithFallback(os.Getenv, "TRANTOR_"+strings.TrimPrefix(name, "TRANTOR_"), name)
+		} else {
+			v = strings.TrimSpace(os.Getenv(name))
+		}
+		if v != "" {
 			return v
 		}
 	}
@@ -54,7 +78,7 @@ func ResolveGatewayCredential(envVarNames ...string) string {
 	if err != nil || home == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(home, UserGatewayKeyFile))
+	raw, err := os.ReadFile(resolveHomeDualFile(home, trantorUserGatewayKeyFile, UserGatewayKeyFile))
 	if err != nil {
 		return ""
 	}
@@ -116,13 +140,12 @@ func AdvertisedModels(origin, bearer string, timeout time.Duration) []string {
 	return ids
 }
 
-// UserRoutingTable reads <home>/.trantor/router/routing.json best-effort.
 func UserRoutingTable() ([]byte, error) {
 	home, err := userHomeFunc()
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(filepath.Join(home, userRoutingTableFile))
+	return os.ReadFile(resolveHomeDualFile(home, trantorUserRoutingTableFile, userRoutingTableFile))
 }
 
 // routingTable is the subset of the user routing table this package consumes;

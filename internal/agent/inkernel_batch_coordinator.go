@@ -164,8 +164,9 @@ func (p *InKernelPlanner) coalescesQwenDecode() bool {
 	if p == nil || !p.batchDecode || p.m == nil {
 		return false
 	}
-	if p.m.Cfg.IsQwen4Family() && p.backend != nil {
-		if _, specOn := model.Qwen4MoeSpecConfigFromEnv(model.HasQwen4MoeMTPLayer0(p.m)); specOn {
+	caps := p.m.Cfg.StateCapabilities()
+	if caps.SupportsQwen4BatchCoalesce && p.backend != nil {
+		if _, specOn := p.qwen4SpecConfig(); specOn {
 			return false
 		}
 		if _, ok := p.backend.(compute.Qwen4MoeKernelOps); ok {
@@ -173,7 +174,7 @@ func (p *InKernelPlanner) coalescesQwenDecode() bool {
 		}
 		return false
 	}
-	if !p.m.Cfg.IsQwen35Hybrid() {
+	if !caps.SupportsHybridBatchCoalesce {
 		return false
 	}
 	// A dense layer split runs a host tail per lane; the device cohort covers every layer.

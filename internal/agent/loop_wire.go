@@ -117,6 +117,11 @@ func (c runConfig) seedSystemPrompt() string {
 			base = codeAgentFinishSystemPrompt
 		}
 	}
+	if c.persistent != nil {
+		if addon := c.persistent.SystemPromptAddon(); addon != "" {
+			base = base + "\n\n" + addon
+		}
+	}
 	block := BuildOwnedSystemBlock([][]byte{[]byte(base)}, func(syspromptmmu.BaseEdit) bool { return true })
 	if len(block.Value) == 0 {
 		return base
@@ -253,6 +258,21 @@ func (c runConfig) seedTools() []ToolDef {
 				ccDefs = contextControlToolDefs()
 			}
 			base = append(append([]ToolDef(nil), base...), ccDefs...)
+		}
+	}
+	if c.persistent != nil {
+		existing := make(map[string]bool, len(base))
+		for _, t := range base {
+			existing[t.Function.Name] = true
+		}
+		var extra []ToolDef
+		for _, td := range persistentToolDefs() {
+			if !existing[td.Function.Name] {
+				extra = append(extra, td)
+			}
+		}
+		if len(extra) > 0 {
+			base = append(append([]ToolDef(nil), base...), extra...)
 		}
 	}
 	return base

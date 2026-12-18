@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -104,12 +105,15 @@ func torchDumpTag(name string) (torchDumpEntry, error) {
 
 // ConvertTorchDump converts the DUMPER_* non-intrusive layout entirely offline.
 // Each mapped stage must agree bit-for-bit across all observed ranks.
+// Qwen3-Next accepts one cold, single-rank sequence. A matching GDN
+// activation says nothing about the unobserved convolution or recurrent cache.
 func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error) {
 	result := TorchDumpResult{Unmapped: map[string]string{}}
 	m, ok := TorchStageMapFor(opts.Engine, opts.Architecture)
 	if !ok {
 		return result, fmt.Errorf("%w: %s:%s", ErrUnknownStageMap, opts.Engine, opts.Architecture)
 	}
+	hybrid := opts.Architecture == qwen3Next
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return result, err
@@ -164,8 +168,14 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		if !ok {
 			return nil, torchDumpErr("missing value")
 		}
-		if _, ok := d["meta"].(map[string]any); !ok {
+		meta, ok := d["meta"].(map[string]any)
+		if !ok {
 			return nil, torchDumpErr("missing meta")
+		}
+		// The SGLang row-parallel projection has reduce_results=false.
+		// Even identical observed ranks cannot prove a complete sum.
+		if hybrid && (e.rank != 0 || meta["world_size"] != int64(1) || meta["rank"] != int64(0) || meta["step"] != int64(e.step) || meta["name"] != e.name) {
+			return nil, fmt.Errorf("%w: Qwen3-Next requires matching single-rank metadata for %s", ErrTorchUnsupportedLayout, e.name)
 		}
 		return value, nil
 	}
@@ -185,6 +195,9 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		if !ok || len(tensor.IDs) == 0 {
 			return result, torchDumpErr("input_ids must be int64")
 		}
+		if hybrid && len(tensor.Shape) != 1 {
+			return result, fmt.Errorf("%w: expected one input_ids vector", ErrTorchUnsupportedLayout)
+		}
 		materialized += len(tensor.IDs)
 		if materialized > torchMaxItems {
 			return result, torchDumpErr("dump element limit")
@@ -199,7 +212,11 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		if ids[e.step] == nil {
 			ids[e.step] = map[int][]int{}
 		}
-		if _, exists := ids[e.step][e.rank]; exists {
+		if prior, exists := ids[e.step][e.rank]; exists {
+			// Both a named input and the root ForwardBatch can expose IDs.
+			if hybrid && slices.Equal(prior, tokens) {
+				continue
+			}
 			return result, torchDumpErr("duplicate input_ids")
 		}
 		ids[e.step][e.rank] = tokens
@@ -260,7 +277,7 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		if !ok || len(tensor.Values) == 0 {
 			return torchDumpErr("mapped output is not a floating tensor: %s", name)
 		}
-		if len(tensor.Shape) < 2 || tensor.Shape[0] != len(tokens) {
+		if len(tensor.Shape) < 2 || tensor.Shape[0] != len(tokens) || (hybrid && len(tensor.Shape) != 2) {
 			return torchDumpErr("mapped output token axis: %s", name)
 		}
 		summary := torchSummarize(tensor, len(tokens))
@@ -280,21 +297,68 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		maxLayer = max(maxLayer, layer)
 		return nil
 	}
+	seenPositions := false
 	for _, e := range entries {
 		if e.step != result.Step || e.name == "input_ids" {
 			continue
+		}
+		if hybrid && e.name != "positions" {
+			// Unrelated hook payloads (e.g. int32 seq_lens) need not be
+			// materialized. Their names remain in the conversion report.
+			if stage, _, reason := m.classify(e.name); stage == "" {
+				result.Unmapped[e.name] = reason
+				continue
+			}
 		}
 		v, err := readValue(e)
 		if err != nil {
 			return result, err
 		}
+		if hybrid && e.name == "positions" {
+			// Event.Token is a zero-based prompt offset. Do not silently
+			// rebase a continuation, a padded batch or a second sequence.
+			t, ok := v.(TorchTensor)
+			// ForwardBatch and layer kwargs can repeat the vector. Validate
+			// every copy, including those after the first mapped activation.
+			materialized += len(t.IDs)
+			if !ok || len(t.Shape) != 1 || len(t.IDs) != len(tokens) || materialized > torchMaxItems {
+				return result, fmt.Errorf("%w: expected bounded positions vector", ErrTorchUnsupportedLayout)
+			}
+			for i, pos := range t.IDs {
+				if pos != int64(i) {
+					return result, fmt.Errorf("%w: expected cold positions 0..T-1", ErrTorchUnsupportedLayout)
+				}
+			}
+			seenPositions = true
+			continue
+		}
 		if err = add(e.name, v, e.rank); err != nil {
 			return result, err
 		}
 	}
+	if hybrid && !seenPositions {
+		return result, fmt.Errorf("%w: missing positions", ErrTorchUnsupportedLayout)
+	}
 	keys := make([]torchDumpKey, 0, len(group))
+	seenGDN := false
 	for key := range group {
+		if hybrid {
+			switch key.stage {
+			case "gdn_core_normed", "attention_projected":
+				seenGDN = true
+			case "attn_post_norm", "attn_residual":
+				norm := group[torchDumpKey{key.layer, "attn_post_norm"}][0]
+				res := group[torchDumpKey{key.layer, "attn_residual"}][0]
+				proj := group[torchDumpKey{key.layer, "attention_projected"}][0]
+				if norm.width != res.width || (proj.width != 0 && norm.width != proj.width) {
+					return result, fmt.Errorf("%w: expected aligned post-attention norm and residual at layer %d", ErrTorchUnsupportedLayout, key.layer)
+				}
+			}
+		}
 		keys = append(keys, key)
+	}
+	if hybrid && !seenGDN {
+		return result, fmt.Errorf("%w: missing GDN readout or projection", ErrTorchUnsupportedLayout)
 	}
 	if len(keys) > (1<<16)/len(tokens) {
 		return result, torchDumpErr("retained event limit")
@@ -302,6 +366,9 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].layer != keys[j].layer {
 			return keys[i].layer < keys[j].layer
+		}
+		if hybrid {
+			return slices.Index(qwen3NextOrder, keys[i].stage) < slices.Index(qwen3NextOrder, keys[j].stage)
 		}
 		return keys[i].stage < keys[j].stage
 	})
@@ -319,10 +386,15 @@ func ConvertTorchDump(dir string, opts TorchDumpOptions) (TorchDumpResult, error
 		}
 		width := tensor.width
 		indices := tensor.indices
+		var dtype string
+		if hybrid {
+			dtype = map[string]string{"torch.FloatStorage": "f32", "torch.HalfStorage": "f16", "torch.BFloat16Storage": "bf16"}[tensor.kind]
+		}
 		for token := range tokens {
 			values := make([]float32, len(indices))
 			copy(values, tensor.values[token*len(indices):(token+1)*len(indices)])
 			a.Events = append(a.Events, Event{Sequence: int64(len(a.Events) + 1), Operation: opts.Engine + ".dump", Phase: key.stage, Backend: opts.Engine, Device: "reference", Layer: key.layer, Token: token, InputDigest: Digest("torch-dump-input", fmt.Sprint(tokens)), Shapes: [][]int{{width}}, SampleIndices: append([]int(nil), indices...), SampleValues: values, ProvenanceDigest: Digest(opts.Engine+"-dump", sources[key], strconv.Itoa(result.Step)), Status: "ok"})
+			a.Events[len(a.Events)-1].OutputDType = dtype
 			a.RetainedSampleValues += uint64(len(values))
 		}
 	}

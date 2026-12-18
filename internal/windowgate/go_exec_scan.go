@@ -10,9 +10,10 @@ import (
 // ---- Go background helper window-suppression rules ---------------------- //
 
 var (
-	reGoExecAssign = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(?:exec|sysproc)\.Command(?:Context)?\s*\(`)
-	reGoCommandLit = regexp.MustCompile(`(?:exec|sysproc)\.Command\s*\(\s*"([^"]+)"|(?:exec|sysproc)\.CommandContext\s*\([^,]+,\s*"([^"]+)"`)
-	reGoInlineTerm = regexp.MustCompile(`exec\.Command(?:Context)?\s*\([^)]*\)\.(Run|Output|CombinedOutput|Start)\s*\(`)
+	reGoExecAssign   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(?:exec|sysproc)\.Command(?:Context)?\s*\(`)
+	reGoCommandLit   = regexp.MustCompile(`(?:exec|sysproc)\.Command\s*\(\s*"([^"]+)"|(?:exec|sysproc)\.CommandContext\s*\([^,]+,\s*"([^"]+)"`)
+	reGoCommandIdent = regexp.MustCompile(`(?:exec|sysproc)\.Command\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b|(?:exec|sysproc)\.CommandContext\s*\([^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\b`)
+	reGoInlineTerm   = regexp.MustCompile(`exec\.Command(?:Context)?\s*\([^)]*\)\.(Run|Output|CombinedOutput|Start)\s*\(`)
 )
 
 var hardGoBackgroundFiles = map[string]bool{
@@ -44,7 +45,9 @@ var hardGoBackgroundFiles = map[string]bool{
 	"cmd/trantor/benchloop_fleet.go":                        true,
 	"cmd/trantor/benchpost.go":                              true,
 	"cmd/trantor/codequalityscore.go":                       true,
+	"cmd/trantor/debtlane.go":                               true,
 	"cmd/rsiloop/dosobserve.go":                         true,
+	"pkg/injectionhunt/scanner.go":                      true,
 }
 
 var candidateConsoleTools = map[string]bool{
@@ -125,6 +128,9 @@ func hardGoBackgroundPath(rel string) bool {
 		strings.HasPrefix(rel, "cmd/trantor/resume_watchdog") ||
 		strings.HasPrefix(rel, "cmd/trantor/cron") ||
 		strings.HasPrefix(rel, "cmd/trantor/bench") ||
+		strings.HasPrefix(rel, "pkg/rootguard/") ||
+		strings.HasPrefix(rel, "pkg/wipreg/") ||
+		strings.HasPrefix(rel, "cmd/repoguard/") ||
 		hardGoBackgroundFiles[rel]
 }
 
@@ -199,16 +205,25 @@ func literalGoTool(line string) bool {
 }
 
 func literalConsoleTool(line string) bool {
-	m := reGoCommandLit.FindStringSubmatch(line)
-	if m == nil {
-		return false
+	if m := reGoCommandLit.FindStringSubmatch(line); m != nil {
+		name := strings.TrimSpace(m[1])
+		if name == "" && len(m) > 2 {
+			name = strings.TrimSpace(m[2])
+		}
+		name = strings.ToLower(filepath.Base(strings.ReplaceAll(name, "\\", "/")))
+		return candidateConsoleTools[name]
 	}
-	name := strings.TrimSpace(m[1])
-	if name == "" && len(m) > 2 {
-		name = strings.TrimSpace(m[2])
+	if im := reGoCommandIdent.FindStringSubmatch(line); im != nil {
+		ident := strings.TrimSpace(im[1])
+		if ident == "" && len(im) > 2 {
+			ident = strings.TrimSpace(im[2])
+		}
+		switch strings.ToLower(ident) {
+		case "git", "gitbin", "gitexe", "gitpath":
+			return true
+		}
 	}
-	name = strings.ToLower(filepath.Base(strings.ReplaceAll(name, "\\", "/")))
-	return candidateConsoleTools[name]
+	return false
 }
 
 func stripGoLineComment(line string) string {

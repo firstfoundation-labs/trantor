@@ -6,7 +6,7 @@
 //
 // The package is SELF-CONTAINED: it imports only the standard library plus
 // pkg/sysproc (console suppression for the helper subprocesses), so any module
-// can import github.com/anthony-chaudhary/trantor/pkg/gpubinding directly. The
+// can import github.com/firstfoundation-labs/trantor/pkg/gpubinding directly. The
 // historical internal/compute names (GPUBinding*, DiagnoseGPUBinding) remain as
 // thin aliases/wrappers into this package for in-repo callers.
 package gpubinding

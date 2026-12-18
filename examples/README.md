@@ -36,6 +36,44 @@ The rest of `examples/` is intentionally specialized and grouped by job:
 That split keeps the first-run path small while preserving the heavier research,
 security, and framework demos for readers who came for those tracks.
 
+## Replay a Qwen4 CPU change
+
+[The trial runner](qwen4-trial/main.go) compares warm, fresh-session prefill
+on Qwen4-35B-A3B-Q4_K_M. Use a reserved Linux worker with a working user
+systemd manager, memory controls, eight available threads and enough headroom
+for a 21 GiB job with swap disabled. Keep the full checkout and weights stable.
+Set `GGUF` to the first of the three shards and `SCORE` to the trusted TIR
+`examples/qwen4-score` executable. Both locations are supplied by the operator.
+
+```sh
+export GOWORK=off
+out=$(mktemp -d)
+go build -o "$out/trial" ./examples/qwen4-trial
+"$out/trial" -score "$SCORE" -gguf "$GGUF" -out "$out" -profile
+"$out/trial" -score "$SCORE" -gguf "$GGUF" -out "$out" -blocks 30
+```
+
+Run from the source root. Each call incrementally builds the production code
+with only the opt-in collector, leaving tracked files intact. Each uses a new
+directory. Keep `runs.json` from a checked baseline. Add `-reference /path/to/runs.json`
+to check every prompt, logit digest and greedy ID against that run, even if
+both implementations change identically. A longer reference can cover the
+same prefix of prompts. The scorer validates both raw receipts. It receives
+the same bytes used for digest and output checks via Linux standard input.
+Only the scorer decides the statistical verdict. Run package and race tests
+separately.
+
+The default screen uses three four-token prefixes from [the panel](qwen4-trial/prompts.txt).
+Its first line is reserved for warmup. Use `-tokens 16` for longer prefixes
+or `-panel` to supply your own text. Inspect `collector.log`, `score.json`
+and `iteration.json` for execution, speed and time through validation.
+The clock excludes queueing, the one-time tool builds and edits. Profiles
+include model loading, both controls, the candidate and weight hashes.
+Profiling is disabled for confirmation. A valid screen exits 0 without
+claiming a win. Confirmation exits 0 only for a passing 30-prompt comparison,
+or 3 when it misses the conservative 1.5× target. Evidence and execution
+errors return a nonzero status.
+
 ## Tombstoned examples
 
 Retired by operator decision 2026-11-08: the hive-ai provider is retired

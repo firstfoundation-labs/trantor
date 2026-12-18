@@ -9,13 +9,14 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"firstfoundation.si/trantor/pkg/sysproc"
 )
 
 const defaultMaxFileBytes int64 = 2 * 1024 * 1024
@@ -205,7 +206,7 @@ func ScanGitCommits(root string, lastN int, opts Options) (*Report, error) {
 	if lastN <= 0 {
 		lastN = 10
 	}
-	cmd := exec.Command("git", "-C", root, "log", "-n", strconv.Itoa(lastN), "-p", "--no-color")
+	cmd := sysproc.Command("git", "-C", root, "log", "-n", strconv.Itoa(lastN), "-p", "--no-color")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

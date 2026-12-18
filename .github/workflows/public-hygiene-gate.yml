@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'release' }}
+
 jobs:
   hygiene-and-tests:
     runs-on: ubuntu-latest
@@ -17,7 +21,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check whether nightly matches release
+        id: nightly_check
+        if: github.event_name == 'push' && github.ref_name == 'nightly'
+        run: |
+          git fetch --no-tags origin release
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/release)" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping redundant nightly hygiene gate: HEAD matches origin/release."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Enforce max 5 root Markdown files
+        if: steps.nightly_check.outputs.skip != 'true'
         run: |
           count=$(find . -maxdepth 1 -type f -iname '*.md' | wc -l | tr -d ' ')
           if [ "$count" -gt 5 ]; then
@@ -27,6 +44,7 @@ jobs:
           fi
 
       - name: Block unexpected top-level dot-directories and raw /main/ URLs
+        if: steps.nightly_check.outputs.skip != 'true'
         run: |
           bad_dots=$(find . -maxdepth 1 -mindepth 1 -type d -name '.*' ! -name '.git' ! -name '.github')
           if [ -n "$bad_dots" ]; then
@@ -66,7 +84,7 @@ jobs:
           fi
 
       - name: Verify DCO Signed-off-by on pull request commits
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.nightly_check.outputs.skip != 'true'
         run: |
           git log --format='%H %B' "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" | grep -q '^Signed-off-by: ' || {
             echo "::error::Pull request commits must include a DCO Signed-off-by trailer (git commit -s)."
@@ -74,6 +92,7 @@ jobs:
           }
 
       - name: Block legacy internal identifiers and loop jargon
+        if: steps.nightly_check.outputs.skip != 'true'
         run: |
           REGEX='(\b[f]ak\b|lib[f]ak|\.[f]ak/|[f]ak_adjudicate|[f]ak_syscall|[f]ak_admit|[f]ak_|[f]ak-policy|anthony-chaudhary/[f]ak|[f]ak-private|trantor-private|trantor-story|BoostRunPrivate|NetraPrivate|aegis3-[f]ak|guard-[h]op rsi|RSI loop|five-[r]ing ladder|super[l]oop|super-[l]oop|dos [c]ommit-audit|keep-[b]it|Idea-scout|oss-[m]aintainer)'
           if grep -RIniE --exclude-dir=.git --exclude='public-hygiene-gate.yml' "$REGEX" .; then
@@ -82,12 +101,13 @@ jobs:
           fi
 
       - name: Setup Go & run tests
+        if: steps.nightly_check.outputs.skip != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Check gofmt formatting on changed Go files
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.nightly_check.outputs.skip != 'true'
         run: |
           changed=$(git diff --name-only --diff-filter=ACMR "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" -- '*.go')
           if [ -n "$changed" ]; then
@@ -99,5 +119,7 @@ jobs:
             fi
           fi
 
-      - run: go vet ./...
-      - run: go test -short ./cmd/... ./pkg/...
+      - if: steps.nightly_check.outputs.skip != 'true'
+        run: go vet ./...
+      - if: steps.nightly_check.outputs.skip != 'true'
+        run: go test -short ./cmd/... ./pkg/...

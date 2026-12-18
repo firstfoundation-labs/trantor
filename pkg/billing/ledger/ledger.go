@@ -2,7 +2,7 @@
 // usage accounting: an append-only, replayable log of balance events, and
 // the reserve / settle / release state machine built on top of it.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/billing/ledger)
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/billing/ledger)
 // on purpose. Placement follows Plan C ("off-the-shelf public spine"),
 // billing-modularization lane, Phase 1 item 4 (companion private repository,
 // docs/tickets/billing-modularization/PLAN-C-off-the-shelf-public-spine.md):

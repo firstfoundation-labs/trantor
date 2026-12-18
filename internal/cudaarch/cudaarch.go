@@ -36,7 +36,13 @@ func Validate(root string) ([]string, error) {
 		}},
 		{"native legacy route", []string{"internal", "devcmd", "build_cuda.go"}, []string{`if sub == "legacy" {`, `return runCUDALegacy(stdout, stderr, flagArgs, run, command)`}},
 		{"windows", []string{"tools", "build_cuda_windows.ps1"}, []string{"cuda_arch.txt", "code=${item}", "code=compute_${cc}"}},
-		{"docker", []string{"Dockerfile.cuda"}, []string{"cuda_arch.txt", "code=${arch}", "code=compute_${cc}"}},
+		{"docker", []string{"Dockerfile.cuda"}, []string{"cuda_arch.txt", "go run ./internal/releasebuild/trantorbuild --cuda-only"}},
+		{"releasebuild", []string{"internal", "releasebuild", "cuda.go"}, []string{
+			`"cuda_arch.txt"`,
+			`fmt.Sprintf("arch=compute_%s,code=%s", cc, arch)`,
+			`"arch=compute_120f,code=sm_120f"`,
+			`fmt.Sprintf("arch=compute_%s,code=compute_%s", lastCC, lastCC)`,
+		}},
 		{"docs", []string{"docs", "cuda-dev.md"}, []string{"internal/compute/cuda_arch.txt", "cuda-build-sm100", "cuda-build-sm120"}},
 	}
 	for _, file := range files {

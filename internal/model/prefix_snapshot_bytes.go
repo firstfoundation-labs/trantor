@@ -95,7 +95,14 @@ func (c *KVCache) residentBytes() int64 {
 	}
 	if c.linear != nil {
 		for i := range c.linear.layers {
-			f32 += int64(len(c.linear.layers[i].conv) + len(c.linear.layers[i].recurrent))
+			layer := &c.linear.layers[i]
+			// Each host history entry and recurrent head owns a row of FP32 values.
+			for _, row := range layer.conv {
+				f32 += int64(len(row))
+			}
+			for _, row := range layer.recurrent {
+				f32 += int64(len(row))
+			}
 		}
 	}
 	if c.glm != nil {

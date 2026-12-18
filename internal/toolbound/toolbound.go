@@ -21,12 +21,24 @@ type BoundedOutput struct {
 	Truncated     bool   // whether bounding / truncation was applied
 }
 
+const (
+	DefaultMaxLines = 256
+	DefaultMaxBytes = 32768
+)
+
 // Options configures output bounding limits and spill locations.
 type Options struct {
 	MaxLines    int    // maximum allowed lines before truncation (0 = unconstrained)
 	MaxBytes    int    // maximum allowed UTF-8 bytes before truncation (0 = unconstrained)
 	SpillDir    string // directory for managed spill files (if empty, defaults to os.TempDir())
 	SpillPrefix string // file prefix (defaults to "trantor-tool-output-")
+}
+
+func DefaultOptions() Options {
+	return Options{
+		MaxLines: DefaultMaxLines,
+		MaxBytes: DefaultMaxBytes,
+	}
 }
 
 // Bounder bounds tool output strings and manages spill files.

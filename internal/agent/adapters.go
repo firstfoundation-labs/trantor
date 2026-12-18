@@ -104,6 +104,7 @@ type adapterRequest struct {
 	OpenAIToolMessagesAsText bool
 	SystemPlacement          SystemPlacement
 	ReasoningEffort          string
+	PersistentDeadline       string
 	ThinkingBudget           *int
 	LocalEndpoint            bool
 }
@@ -973,7 +974,16 @@ type openAIResponsesRequest struct {
 }
 
 type openAIResponsesReasoning struct {
-	Effort string `json:"effort,omitempty"`
+	Effort       string                                `json:"effort,omitempty"`
+	Experimental *openAIResponsesReasoningExperimental `json:"experimental,omitempty"`
+}
+
+type openAIResponsesReasoningExperimental struct {
+	Persistent *openAIResponsesPersistent `json:"persistent,omitempty"`
+}
+
+type openAIResponsesPersistent struct {
+	Deadline string `json:"deadline,omitempty"`
 }
 
 // openAIResponsesText is the `text` envelope on the Responses API; only its
@@ -991,8 +1001,18 @@ type openAIResponsesItem struct {
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	Input     string `json:"input,omitempty"`
 	Output    string `json:"output,omitempty"`
 	Summary   any    `json:"summary,omitempty"`
+	raw       json.RawMessage
+}
+
+func (it openAIResponsesItem) MarshalJSON() ([]byte, error) {
+	if len(it.raw) > 0 {
+		return it.raw, nil
+	}
+	type openAIResponsesItemAlias openAIResponsesItem
+	return json.Marshal(openAIResponsesItemAlias(it))
 }
 
 type openAIResponsesTool struct {
@@ -1016,6 +1036,7 @@ type openAIResponsesResponse struct {
 		Name      string          `json:"name,omitempty"`
 		Namespace string          `json:"namespace,omitempty"`
 		Arguments string          `json:"arguments,omitempty"`
+		Input     string          `json:"input,omitempty"`
 		Text      string          `json:"text,omitempty"`
 		Summary   json.RawMessage `json:"summary,omitempty"`
 		Content   []struct {
@@ -1069,6 +1090,13 @@ func (openAIResponsesAdapter) MarshalRequest(r adapterRequest) ([]byte, error) {
 	var reasoning *openAIResponsesReasoning
 	if r.ReasoningEffort != "" {
 		reasoning = &openAIResponsesReasoning{Effort: r.ReasoningEffort}
+		if r.ReasoningEffort == EffortTierPersistent && strings.TrimSpace(r.PersistentDeadline) != "" {
+			reasoning.Experimental = &openAIResponsesReasoningExperimental{
+				Persistent: &openAIResponsesPersistent{
+					Deadline: strings.TrimSpace(r.PersistentDeadline),
+				},
+			}
+		}
 	}
 	return marshalWithExtraBody(openAIResponsesRequest{
 		Model:           r.Model,
@@ -1118,6 +1146,11 @@ func responsesPromptCacheKey(model string, messages []Message, tools []ToolDef) 
 	_, _ = h.Write([]byte(strings.TrimSpace(model)))
 	_, _ = h.Write([]byte{0})
 	for _, m := range messages {
+		if len(m.ResponsesRawInput) > 0 {
+			_, _ = h.Write(m.ResponsesRawInput)
+			_, _ = h.Write([]byte{0})
+			continue
+		}
 		// Only the LEADING contiguous run of system/developer turns is the instruction
 		// head; the first non-system/non-developer message anchors it. Everything after — including a
 		// late RoleSystem or RoleDeveloper steering item spliced mid-conversation — is conversation suffix
@@ -1150,7 +1183,12 @@ func responsesPromptCacheKey(model string, messages []Message, tools []ToolDef) 
 
 func openAIResponsesInput(messages []Message) []openAIResponsesItem {
 	out := make([]openAIResponsesItem, 0, len(messages))
+	customCallIDs := make(map[string]bool)
 	for _, m := range messages {
+		if len(m.ResponsesRawInput) > 0 {
+			out = append(out, openAIResponsesItem{raw: m.ResponsesRawInput})
+			continue
+		}
 		switch m.Role {
 		case RoleAssistant:
 			if m.ReasoningContent != "" {
@@ -1168,6 +1206,17 @@ func openAIResponsesInput(messages []Message) []openAIResponsesItem {
 			}
 			for _, tc := range m.ToolCalls {
 				callID := tc.ID
+				if tc.Type == "custom" {
+					customCallIDs[callID] = true
+					out = append(out, openAIResponsesItem{
+						Type:      "custom_tool_call",
+						CallID:    callID,
+						Name:      tc.Function.Name,
+						Namespace: tc.Function.Namespace,
+						Input:     tc.Function.Arguments,
+					})
+					continue
+				}
 				out = append(out, openAIResponsesItem{
 					Type:      "function_call",
 					CallID:    callID,
@@ -1177,8 +1226,12 @@ func openAIResponsesInput(messages []Message) []openAIResponsesItem {
 				})
 			}
 		case RoleTool:
+			typ := "function_call_output"
+			if m.ResponsesCustomOutput || customCallIDs[m.ToolCallID] {
+				typ = "custom_tool_call_output"
+			}
 			out = append(out, openAIResponsesItem{
-				Type:   "function_call_output",
+				Type:   typ,
 				CallID: m.ToolCallID,
 				Output: m.Content,
 			})
@@ -1299,6 +1352,12 @@ func (a openAIResponsesAdapter) parseResponseFields(raw []byte) (*Completion, er
 				args = "{}"
 			}
 			calls = append(calls, ToolCall{ID: id, Type: "function", Function: Func{Name: item.Name, Namespace: item.Namespace, Arguments: args}})
+		case "custom_tool_call":
+			id := item.CallID
+			if id == "" {
+				id = item.ID
+			}
+			calls = append(calls, ToolCall{ID: id, Type: "custom", Function: Func{Name: item.Name, Namespace: item.Namespace, Arguments: item.Input}})
 		}
 	}
 	if len(content) == 0 && rr.OutputText != "" {

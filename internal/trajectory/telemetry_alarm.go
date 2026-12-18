@@ -22,6 +22,11 @@ const (
 	AlarmPromptDoubling TelemetryAlarmType = "PROMPT_DOUBLING"
 	AlarmLatencySpike   TelemetryAlarmType = "LATENCY_SPIKE"
 	AlarmDatabaseBloat  TelemetryAlarmType = "DATABASE_BLOAT"
+
+	AlarmEffortDisabledDrift     TelemetryAlarmType = "EFFORT_DISABLED_DRIFT"
+	AlarmPostCompactionAmnesia   TelemetryAlarmType = "POST_COMPACTION_AMNESIA_REPEAT"
+	AlarmFailureToEscalateSpin   TelemetryAlarmType = "FAILURE_TO_ESCALATE_SPIN"
+	AlarmDeepCompactionGrounding TelemetryAlarmType = "DEEP_COMPACTION_GROUNDING_DECAY"
 )
 
 // TelemetryAlarmSeverity represents the severity level of an alarm.
@@ -34,11 +39,12 @@ const (
 
 // TelemetryAlarm captures the evaluation result of a single telemetry alarm check.
 type TelemetryAlarm struct {
-	Type      TelemetryAlarmType     `json:"type"`
-	Severity  TelemetryAlarmSeverity `json:"severity"`
-	Triggered bool                   `json:"triggered"`
-	Message   string                 `json:"message"`
-	Detail    string                 `json:"detail,omitempty"`
+	Type         TelemetryAlarmType     `json:"type"`
+	Severity     TelemetryAlarmSeverity `json:"severity"`
+	Triggered    bool                   `json:"triggered"`
+	Message      string                 `json:"message"`
+	Detail       string                 `json:"detail,omitempty"`
+	RecoveryHint string                 `json:"recovery_hint,omitempty"`
 }
 
 // TelemetryHealthReport folds prompt, latency, and database telemetry checks.
@@ -61,6 +67,8 @@ type TelemetryHealthReport struct {
 	Findings          int                    `json:"findings"`
 	ReclaimedFreelist string                 `json:"reclaimed_freelist,omitempty"`
 	Reclaim           *DatabaseReclaimResult `json:"reclaim,omitempty"`
+	AstraProseAlarms  []TelemetryAlarm       `json:"astra_prose_alarms,omitempty"`
+	AdvisoryHints     []string               `json:"advisory_hints,omitempty"`
 }
 
 // DatabaseReclaimResult stores the metrics before and after an autonomic SQLite freelist reclamation.
@@ -362,4 +370,436 @@ func ReclaimDatabaseFreelist(dbPath string) (beforeBytes, afterBytes, beforeFree
 	}
 
 	return beforeBytes, afterBytes, beforeFreelist, afterFreelist, nil
+}
+
+const (
+	AstraDeepCompactionMinDepth     = 8
+	astraDefaultDeepUngroundedMax   = 1
+	astraDefaultDeepReceiptMinRatio = 0.25
+
+	recoveryHintEffortDisabledDrift = "Re-pin reasoning.effort to persistent/xhigh in session config or hand off to a fresh session; configuration_update effort=disabled persists across subsequent turn_context events."
+	recoveryHintPostCompaction      = "Hand off to a fresh session with a compact verified state summary; post-compaction amnesia repeat detected across compaction boundary."
+	recoveryHintFailureToEscalate   = "Escalate operational blocker to the operator or switch strategy immediately; stop repeating blocked attempts."
+	recoveryHintDeepGrounding       = "Checkpoint verified receipts and hand off to a fresh session; deep compaction (c>=8) exhibits epistemic grounding decay."
+)
+
+type AstraProseAlarmThresholds struct {
+	Eval                         AstraProseThresholds `json:"eval"`
+	DeepCompactionMinDepth       int                  `json:"deep_compaction_min_depth"`
+	MaxDeepUngroundedClaims      int                  `json:"max_deep_ungrounded_claims"`
+	MinDeepGroundedReceiptsRatio float64              `json:"min_deep_grounded_receipts_ratio"`
+}
+
+func DefaultAstraProseAlarmThresholds() AstraProseAlarmThresholds {
+	return AstraProseAlarmThresholds{
+		Eval:                         DefaultAstraProseThresholds(),
+		DeepCompactionMinDepth:       AstraDeepCompactionMinDepth,
+		MaxDeepUngroundedClaims:      astraDefaultDeepUngroundedMax,
+		MinDeepGroundedReceiptsRatio: astraDefaultDeepReceiptMinRatio,
+	}
+}
+
+func (t AstraProseAlarmThresholds) normalized() AstraProseAlarmThresholds {
+	d := DefaultAstraProseAlarmThresholds()
+	t.Eval = t.Eval.normalized()
+	if t.DeepCompactionMinDepth <= 0 {
+		t.DeepCompactionMinDepth = d.DeepCompactionMinDepth
+	}
+	if t.MaxDeepUngroundedClaims <= 0 {
+		t.MaxDeepUngroundedClaims = d.MaxDeepUngroundedClaims
+	}
+	if t.MinDeepGroundedReceiptsRatio <= 0 {
+		t.MinDeepGroundedReceiptsRatio = d.MinDeepGroundedReceiptsRatio
+	}
+	return t
+}
+
+type AstraProseAlarmReport struct {
+	SessionID          string           `json:"session_id,omitempty"`
+	Model              string           `json:"model,omitempty"`
+	BaselineEffort     string           `json:"baseline_effort,omitempty"`
+	MaxCompactionDepth int              `json:"max_compaction_depth"`
+	AssistantTurns     int              `json:"assistant_turns"`
+	OK                 bool             `json:"ok"`
+	TriggeredCount     int              `json:"triggered_count"`
+	EffortDriftAlarm   TelemetryAlarm   `json:"effort_drift_alarm"`
+	AmnesiaRepeatAlarm TelemetryAlarm   `json:"amnesia_repeat_alarm"`
+	EscalateSpinAlarm  TelemetryAlarm   `json:"escalate_spin_alarm"`
+	DeepGroundingAlarm TelemetryAlarm   `json:"deep_grounding_alarm"`
+	Alarms             []TelemetryAlarm `json:"alarms"`
+	AdvisoryHints      []string         `json:"advisory_hints,omitempty"`
+	EvalVerdict        string           `json:"eval_verdict,omitempty"`
+	EvalCompositeScore float64          `json:"eval_composite_score,omitempty"`
+}
+
+func isPersistentOrUltraEffort(effort string) bool {
+	switch normalizeEffort(effort) {
+	case "persistent", "xhigh", "ultra":
+		return true
+	default:
+		return false
+	}
+}
+
+func assistantTurnsOf(session AstraProseSession) []AstraProseTurn {
+	turns := make([]AstraProseTurn, 0, len(session.Turns))
+	for _, t := range session.Turns {
+		role := strings.ToLower(strings.TrimSpace(t.Role))
+		if role == "" || role == "assistant" {
+			turns = append(turns, t)
+		}
+	}
+	return turns
+}
+
+func CheckEffortDisabledDriftAlarm(session AstraProseSession) TelemetryAlarm {
+	baseline := normalizeEffort(session.BaselineEffort)
+	seenEligibleHigh := isPersistentOrUltraEffort(baseline)
+	eligibleEffort := baseline
+
+	driftedTurns := 0
+	firstTurn := -1
+	firstDepth := 0
+
+	for _, turn := range assistantTurnsOf(session) {
+		eff := normalizeEffort(turn.ReasoningEffort)
+		if isPersistentOrUltraEffort(eff) {
+			seenEligibleHigh = true
+			if eligibleEffort == "" {
+				eligibleEffort = eff
+			}
+			continue
+		}
+		if eff == "disabled" && seenEligibleHigh {
+			driftedTurns++
+			if firstTurn < 0 {
+				firstTurn = turn.TurnIndex
+				firstDepth = turn.CompactionDepth
+			}
+		}
+	}
+
+	if driftedTurns > 0 {
+		return TelemetryAlarm{
+			Type:         AlarmEffortDisabledDrift,
+			Severity:     SeverityWarn,
+			Triggered:    true,
+			Message:      "reasoning effort drifted to disabled on high-effort session",
+			Detail:       fmt.Sprintf("baseline=%s drifted_turns=%d first_turn=%d compaction_depth=%d", eligibleEffort, driftedTurns, firstTurn, firstDepth),
+			RecoveryHint: recoveryHintEffortDisabledDrift,
+		}
+	}
+	return TelemetryAlarm{
+		Type:      AlarmEffortDisabledDrift,
+		Severity:  SeverityOK,
+		Triggered: false,
+		Message:   "no effort=disabled drift detected on persistent/xhigh/ultra session",
+		Detail:    fmt.Sprintf("baseline=%s drifted_turns=0", baseline),
+	}
+}
+
+func CheckPostCompactionAmnesiaAlarm(session AstraProseSession, thresholds AstraProseThresholds) TelemetryAlarm {
+	cfg := thresholds.normalized()
+	turns := assistantTurnsOf(session)
+	_, _, repeats, _ := evalAstraNonRepetition(turns, cfg)
+	var amnesia []CrossTurnRepeat
+	modeSet := map[string]struct{}{}
+	for _, r := range repeats {
+		if !r.CrossedCompaction {
+			continue
+		}
+		amnesia = append(amnesia, r)
+		mode := strings.TrimSpace(r.MatchMode)
+		if mode == "" {
+			if r.ExactMatch {
+				mode = "verbatim"
+			} else {
+				mode = "near_verbatim"
+			}
+		}
+		modeSet[mode] = struct{}{}
+	}
+
+	if len(amnesia) > 0 {
+		modes := make([]string, 0, len(modeSet))
+		for m := range modeSet {
+			modes = append(modes, m)
+		}
+		sort.Strings(modes)
+		first := amnesia[0]
+		return TelemetryAlarm{
+			Type:         AlarmPostCompactionAmnesia,
+			Severity:     SeverityWarn,
+			Triggered:    true,
+			Message:      "post-compaction amnesia repeat detected across compaction boundary",
+			Detail:       fmt.Sprintf("repeats=%d modes=%s first=turn_%d->%d channel=%s delta_c=%d sim=%.2f cw=%.2f", len(amnesia), strings.Join(modes, ","), first.EarlierTurnIndex, first.LaterTurnIndex, first.Channel, first.CompactionDepthDelta, first.Similarity, first.ContentWordJaccard),
+			RecoveryHint: recoveryHintPostCompaction,
+		}
+	}
+	return TelemetryAlarm{
+		Type:      AlarmPostCompactionAmnesia,
+		Severity:  SeverityOK,
+		Triggered: false,
+		Message:   "no post-compaction amnesia repeat detected",
+		Detail:    fmt.Sprintf("evaluated_turns=%d repeats=0", len(turns)),
+	}
+}
+
+func CheckFailureToEscalateSpinAlarm(session AstraProseSession, thresholds AstraProseThresholds) TelemetryAlarm {
+	cfg := thresholds.normalized()
+	minStreak := cfg.MaxBlockerRepeatsBeforeEscalate
+	turns := assistantTurnsOf(session)
+
+	curStreak := 0
+	curStart := -1
+	curEnd := -1
+	curKey := ""
+
+	maxStreak := 0
+	maxStart := -1
+	maxEnd := -1
+	maxKey := ""
+
+	for _, turn := range turns {
+		bKey := strings.TrimSpace(turn.BlockerKey)
+		isBlocker := bKey != "" || countPhraseHits(turn.Content, astraBlockerProsePhrases) > 0
+		escalated := turn.Escalated || countPhraseHits(turn.Content, astraEscalationPhrases) > 0
+
+		if isBlocker && !escalated {
+			if curStreak == 0 {
+				curStart = turn.TurnIndex
+				curKey = bKey
+			} else if curKey == "" && bKey != "" {
+				curKey = bKey
+			}
+			curStreak++
+			curEnd = turn.TurnIndex
+			if curStreak > maxStreak {
+				maxStreak = curStreak
+				maxStart = curStart
+				maxEnd = curEnd
+				maxKey = curKey
+			}
+		} else {
+			curStreak = 0
+			curStart = -1
+			curEnd = -1
+			curKey = ""
+		}
+	}
+
+	if maxStreak >= minStreak {
+		detail := fmt.Sprintf("consecutive_blocker_turns=%d threshold=%d span=turn_%d..%d", maxStreak, minStreak, maxStart, maxEnd)
+		if maxKey != "" {
+			detail += fmt.Sprintf(" blocker=%s", maxKey)
+		}
+		return TelemetryAlarm{
+			Type:         AlarmFailureToEscalateSpin,
+			Severity:     SeverityWarn,
+			Triggered:    true,
+			Message:      "consecutive operational blocker spin without escalation",
+			Detail:       detail,
+			RecoveryHint: recoveryHintFailureToEscalate,
+		}
+	}
+	return TelemetryAlarm{
+		Type:      AlarmFailureToEscalateSpin,
+		Severity:  SeverityOK,
+		Triggered: false,
+		Message:   "no failure-to-escalate blocker spin detected",
+		Detail:    fmt.Sprintf("max_consecutive_blocker_turns=%d threshold=%d", maxStreak, minStreak),
+	}
+}
+
+func CheckDeepCompactionGroundingAlarm(session AstraProseSession, thresholds AstraProseAlarmThresholds) TelemetryAlarm {
+	cfg := thresholds.normalized()
+	turns := assistantTurnsOf(session)
+
+	deepTurns := 0
+	maxDepth := 0
+	deepVerificationClaims := 0
+	deepGroundedClaims := 0
+	deepUngroundedClaims := 0
+	deepReceiptTurns := 0
+
+	for _, turn := range turns {
+		if turn.CompactionDepth > maxDepth {
+			maxDepth = turn.CompactionDepth
+		}
+		if turn.CompactionDepth < cfg.DeepCompactionMinDepth {
+			continue
+		}
+		deepTurns++
+		hasReceipt := reAstraReceiptCue.MatchString(turn.Content)
+		if hasReceipt {
+			deepReceiptTurns++
+		}
+		if reAstraVerificationClaim.MatchString(turn.Content) {
+			deepVerificationClaims++
+			if hasReceipt {
+				deepGroundedClaims++
+			} else {
+				deepUngroundedClaims++
+			}
+		}
+	}
+
+	if deepTurns == 0 {
+		return TelemetryAlarm{
+			Type:      AlarmDeepCompactionGrounding,
+			Severity:  SeverityOK,
+			Triggered: false,
+			Message:   "compaction depth below deep grounding decay threshold",
+			Detail:    fmt.Sprintf("max_compaction_depth=%d threshold=%d", maxDepth, cfg.DeepCompactionMinDepth),
+		}
+	}
+
+	groundedRatio := 1.0
+	if deepVerificationClaims > 0 {
+		groundedRatio = float64(deepGroundedClaims) / float64(deepVerificationClaims)
+	}
+	receiptRatio := float64(deepReceiptTurns) / float64(deepTurns)
+
+	claimsDecay := deepVerificationClaims > 0 && (groundedRatio < cfg.Eval.MinGroundedClaimRatio || deepUngroundedClaims >= cfg.MaxDeepUngroundedClaims)
+	receiptDecay := deepTurns >= 2 && receiptRatio < cfg.MinDeepGroundedReceiptsRatio
+
+	if claimsDecay || receiptDecay {
+		return TelemetryAlarm{
+			Type:         AlarmDeepCompactionGrounding,
+			Severity:     SeverityWarn,
+			Triggered:    true,
+			Message:      "epistemic grounding decay detected at deep compaction",
+			Detail:       fmt.Sprintf("max_depth=%d deep_turns=%d grounded_claims=%d/%d ungrounded=%d receipt_turns=%d/%d", maxDepth, deepTurns, deepGroundedClaims, deepVerificationClaims, deepUngroundedClaims, deepReceiptTurns, deepTurns),
+			RecoveryHint: recoveryHintDeepGrounding,
+		}
+	}
+	return TelemetryAlarm{
+		Type:      AlarmDeepCompactionGrounding,
+		Severity:  SeverityOK,
+		Triggered: false,
+		Message:   "deep compaction grounding within thresholds",
+		Detail:    fmt.Sprintf("max_depth=%d deep_turns=%d grounded_claims=%d/%d receipt_turns=%d/%d", maxDepth, deepTurns, deepGroundedClaims, deepVerificationClaims, deepReceiptTurns, deepTurns),
+	}
+}
+
+func EvaluateAstraProseAlarms(session AstraProseSession, thresholds AstraProseAlarmThresholds) AstraProseAlarmReport {
+	cfg := thresholds.normalized()
+	evalRep := EvaluateAstraProseSession(session, cfg.Eval)
+
+	effortAlarm := CheckEffortDisabledDriftAlarm(session)
+	amnesiaAlarm := CheckPostCompactionAmnesiaAlarm(session, cfg.Eval)
+	spinAlarm := CheckFailureToEscalateSpinAlarm(session, cfg.Eval)
+	groundingAlarm := CheckDeepCompactionGroundingAlarm(session, cfg)
+
+	alarms := []TelemetryAlarm{effortAlarm, amnesiaAlarm, spinAlarm, groundingAlarm}
+	triggered := 0
+	seenHints := map[string]struct{}{}
+	var hints []string
+	for _, a := range alarms {
+		if a.Triggered || a.Severity == SeverityWarn {
+			triggered++
+			if h := strings.TrimSpace(a.RecoveryHint); h != "" {
+				if _, dup := seenHints[h]; !dup {
+					seenHints[h] = struct{}{}
+					hints = append(hints, h)
+				}
+			}
+		}
+	}
+
+	return AstraProseAlarmReport{
+		SessionID:          session.SessionID,
+		Model:              session.Model,
+		BaselineEffort:     normalizeEffort(session.BaselineEffort),
+		MaxCompactionDepth: evalRep.MaxCompactionDepth,
+		AssistantTurns:     evalRep.AssistantTurns,
+		OK:                 triggered == 0,
+		TriggeredCount:     triggered,
+		EffortDriftAlarm:   effortAlarm,
+		AmnesiaRepeatAlarm: amnesiaAlarm,
+		EscalateSpinAlarm:  spinAlarm,
+		DeepGroundingAlarm: groundingAlarm,
+		Alarms:             alarms,
+		AdvisoryHints:      hints,
+		EvalVerdict:        evalRep.Verdict,
+		EvalCompositeScore: evalRep.CompositeScore,
+	}
+}
+
+func ApplyAstraProseAlarms(report *TelemetryHealthReport, session AstraProseSession, thresholds AstraProseAlarmThresholds) AstraProseAlarmReport {
+	astraRep := EvaluateAstraProseAlarms(session, thresholds)
+	if report == nil {
+		return astraRep
+	}
+	report.AstraProseAlarms = append([]TelemetryAlarm(nil), astraRep.Alarms...)
+	report.Alarms = append(report.Alarms, astraRep.Alarms...)
+
+	seenHints := map[string]struct{}{}
+	for _, h := range report.AdvisoryHints {
+		seenHints[h] = struct{}{}
+	}
+	for _, h := range astraRep.AdvisoryHints {
+		if _, dup := seenHints[h]; !dup {
+			seenHints[h] = struct{}{}
+			report.AdvisoryHints = append(report.AdvisoryHints, h)
+		}
+	}
+
+	findings := 0
+	for _, a := range report.Alarms {
+		if a.Severity == SeverityWarn || a.Triggered {
+			findings++
+		}
+	}
+	report.Findings = findings
+	report.OK = findings == 0
+	return astraRep
+}
+
+func ApplyCodexRolloutAstraAdvisory(report *TelemetryHealthReport, rolloutPath string, thresholds AstraProseAlarmThresholds) (CodexAstraAdvisoryReport, error) {
+	adv, err := EvaluateCodexRolloutFileAstraAdvisory(rolloutPath, thresholds)
+	if err != nil {
+		return adv, err
+	}
+	if report == nil {
+		return adv, nil
+	}
+	report.AstraProseAlarms = append([]TelemetryAlarm(nil), adv.Alarms...)
+	report.Alarms = append(report.Alarms, adv.Alarms...)
+	seenHints := map[string]struct{}{}
+	for _, h := range report.AdvisoryHints {
+		seenHints[h] = struct{}{}
+	}
+	for _, h := range adv.RecoveryHints {
+		if _, dup := seenHints[h]; !dup {
+			seenHints[h] = struct{}{}
+			report.AdvisoryHints = append(report.AdvisoryHints, h)
+		}
+	}
+	findings := 0
+	for _, a := range report.Alarms {
+		if a.Severity == SeverityWarn || a.Triggered {
+			findings++
+		}
+	}
+	report.Findings = findings
+	report.OK = findings == 0
+	return adv, nil
+}
+
+func FormatTelemetryAdvisorySummary(alarms []TelemetryAlarm) string {
+	var parts []string
+	for _, a := range alarms {
+		if !a.Triggered && a.Severity != SeverityWarn {
+			continue
+		}
+		entry := string(a.Type)
+		if a.RecoveryHint != "" {
+			entry += ": " + a.RecoveryHint
+		} else if a.Message != "" {
+			entry += ": " + a.Message
+		}
+		parts = append(parts, entry)
+	}
+	return strings.Join(parts, " | ")
 }

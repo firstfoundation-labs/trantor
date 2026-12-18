@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -13,6 +14,9 @@ const (
 	DefaultHardThresholdTokens = 150_000
 	DefaultProtectRecentTurns  = 4
 	MaxRolloverReceiptBytes    = 8192
+	MaxRootMissionChars        = 1000
+	RapidRolloverTurnThreshold = 20
+	RapidRolloverAdviceText    = "Rapid context rollover detected (<20 assistant turns since prior automatic rollover). Batch reads, avoid dumping large raw files into context, and offload bulky output to targeted queries or durable notes."
 )
 
 type RolloverTier string
@@ -66,19 +70,22 @@ type RolloverToolOutcome struct {
 }
 
 type RolloverCheckpointReceipt struct {
-	SchemaVersion        int                   `json:"schema_version"`
-	SessionID            string                `json:"session_id,omitempty"`
-	Goal                 string                `json:"goal,omitempty"`
-	TokensBefore         int                   `json:"tokens_before"`
-	TokensAfter          int                   `json:"tokens_after"`
-	ClearedToolOutputs   int                   `json:"cleared_tool_outputs"`
-	ClearedBatches       int                   `json:"cleared_batches"`
-	DroppedTurns         int                   `json:"dropped_turns"`
-	ProtectedRecentTurns int                   `json:"protected_recent_turns"`
-	ActiveFiles          []string              `json:"active_files,omitempty"`
-	RecentToolOutcomes   []RolloverToolOutcome `json:"recent_tool_outcomes,omitempty"`
-	InvariantsPreserved  []string              `json:"invariants_preserved"`
-	Truncated            bool                  `json:"truncated,omitempty"`
+	SchemaVersion          int                   `json:"schema_version"`
+	SessionID              string                `json:"session_id,omitempty"`
+	Goal                   string                `json:"goal,omitempty"`
+	RootMission            string                `json:"root_mission,omitempty"`
+	TokensBefore           int                   `json:"tokens_before"`
+	TokensAfter            int                   `json:"tokens_after"`
+	ClearedToolOutputs     int                   `json:"cleared_tool_outputs"`
+	ClearedBatches         int                   `json:"cleared_batches"`
+	DroppedTurns           int                   `json:"dropped_turns"`
+	ProtectedRecentTurns   int                   `json:"protected_recent_turns"`
+	TurnsSinceLastRollover int                   `json:"turns_since_last_rollover,omitempty"`
+	RapidRolloverAdvice    string                `json:"rapid_rollover_advice,omitempty"`
+	ActiveFiles            []string              `json:"active_files,omitempty"`
+	RecentToolOutcomes     []RolloverToolOutcome `json:"recent_tool_outcomes,omitempty"`
+	InvariantsPreserved    []string              `json:"invariants_preserved"`
+	Truncated              bool                  `json:"truncated,omitempty"`
 }
 
 type TwoTierOutcome struct {
@@ -133,6 +140,164 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func ClampRootMission(s string) string {
+	return truncateRunes(strings.TrimSpace(s), MaxRootMissionChars)
+}
+
+func AllocateFairShareBudgets(lengths []int, totalBudget int) []int {
+	n := len(lengths)
+	if n == 0 {
+		return nil
+	}
+	alloc := make([]int, n)
+	if totalBudget <= 0 {
+		return alloc
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		la, lb := lengths[order[a]], lengths[order[b]]
+		if la < 0 {
+			la = 0
+		}
+		if lb < 0 {
+			lb = 0
+		}
+		if la != lb {
+			return la < lb
+		}
+		return order[a] < order[b]
+	})
+	remaining := totalBudget
+	for pos, idx := range order {
+		left := n - pos
+		share := remaining / left
+		need := lengths[idx]
+		if need < 0 {
+			need = 0
+		}
+		if need <= share {
+			alloc[idx] = need
+			remaining -= need
+		} else {
+			alloc[idx] = share
+			remaining -= share
+		}
+	}
+	return alloc
+}
+
+func jsonFieldBytes(key string, v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(key) + 4 + len(raw)
+}
+
+func fitStringToJSONBudget(key, s string, budget int) string {
+	if s == "" || budget <= len(key)+6 {
+		return ""
+	}
+	if jsonFieldBytes(key, s) <= budget {
+		return s
+	}
+	lo, hi := 0, len(s)
+	best := ""
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := truncateUTF8(s, mid)
+		if jsonFieldBytes(key, cand) <= budget {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+func fitStringSliceToJSONBudget(key string, items []string, budget int) []string {
+	if len(items) == 0 || budget <= len(key)+6 {
+		return nil
+	}
+	if jsonFieldBytes(key, items) <= budget {
+		return items
+	}
+	lo, hi := 0, len(items)
+	best := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if mid == 0 {
+			lo = mid + 1
+			continue
+		}
+		if jsonFieldBytes(key, items[:mid]) <= budget {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == 0 {
+		return nil
+	}
+	return items[:best]
+}
+
+func fitOutcomesToJSONBudget(key string, items []RolloverToolOutcome, budget int) []RolloverToolOutcome {
+	if len(items) == 0 || budget <= len(key)+6 {
+		return nil
+	}
+	if jsonFieldBytes(key, items) <= budget {
+		return items
+	}
+	trimmed := append([]RolloverToolOutcome(nil), items...)
+	for i := range trimmed {
+		if len(trimmed[i].Summary) > 64 {
+			trimmed[i].Summary = truncateUTF8(trimmed[i].Summary, 64)
+		}
+	}
+	if jsonFieldBytes(key, trimmed) <= budget {
+		return trimmed
+	}
+	lo, hi := 0, len(trimmed)
+	best := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if mid == 0 {
+			lo = mid + 1
+			continue
+		}
+		if jsonFieldBytes(key, trimmed[len(trimmed)-mid:]) <= budget {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == 0 {
+		return nil
+	}
+	return trimmed[len(trimmed)-best:]
+}
+
 func MarshalRolloverReceipt(r *RolloverCheckpointReceipt, maxBytes int) ([]byte, error) {
 	if r == nil {
 		return nil, errors.New("ctxmmu: nil rollover checkpoint receipt")
@@ -141,6 +306,9 @@ func MarshalRolloverReceipt(r *RolloverCheckpointReceipt, maxBytes int) ([]byte,
 		maxBytes = MaxRolloverReceiptBytes
 	}
 	cp := cloneRolloverReceipt(r)
+	if cp.RootMission != "" {
+		cp.RootMission = ClampRootMission(cp.RootMission)
+	}
 	data, err := json.Marshal(cp)
 	if err != nil {
 		return nil, err
@@ -150,11 +318,39 @@ func MarshalRolloverReceipt(r *RolloverCheckpointReceipt, maxBytes int) ([]byte,
 	}
 
 	cp.Truncated = true
-	for i := range cp.RecentToolOutcomes {
-		if len(cp.RecentToolOutcomes[i].Summary) > 64 {
-			cp.RecentToolOutcomes[i].Summary = truncateUTF8(cp.RecentToolOutcomes[i].Summary, 64)
-		}
+	skeleton := cp
+	skeleton.Goal = ""
+	skeleton.ActiveFiles = nil
+	skeleton.RecentToolOutcomes = nil
+	skeletonBytes, err := json.Marshal(skeleton)
+	if err != nil {
+		return nil, err
 	}
+
+	variableBudget := (maxBytes - 1) - len(skeletonBytes)
+	if variableBudget > 0 {
+		goalBytes := 0
+		if cp.Goal != "" {
+			goalBytes = jsonFieldBytes("goal", cp.Goal)
+		}
+		filesBytes := 0
+		if len(cp.ActiveFiles) > 0 {
+			filesBytes = jsonFieldBytes("active_files", cp.ActiveFiles)
+		}
+		outcomesBytes := 0
+		if len(cp.RecentToolOutcomes) > 0 {
+			outcomesBytes = jsonFieldBytes("recent_tool_outcomes", cp.RecentToolOutcomes)
+		}
+		budgets := AllocateFairShareBudgets([]int{goalBytes, filesBytes, outcomesBytes}, variableBudget)
+		cp.Goal = fitStringToJSONBudget("goal", cp.Goal, budgets[0])
+		cp.ActiveFiles = fitStringSliceToJSONBudget("active_files", cp.ActiveFiles, budgets[1])
+		cp.RecentToolOutcomes = fitOutcomesToJSONBudget("recent_tool_outcomes", cp.RecentToolOutcomes, budgets[2])
+	} else {
+		cp.Goal = ""
+		cp.ActiveFiles = nil
+		cp.RecentToolOutcomes = nil
+	}
+
 	if data, err = json.Marshal(cp); err == nil && len(data) < maxBytes {
 		return data, nil
 	}
@@ -184,12 +380,30 @@ func MarshalRolloverReceipt(r *RolloverCheckpointReceipt, maxBytes int) ([]byte,
 		}
 	}
 
+	if cp.RapidRolloverAdvice != "" {
+		cp.RapidRolloverAdvice = ""
+		if data, err = json.Marshal(cp); err == nil && len(data) < maxBytes {
+			return data, nil
+		}
+	}
+
 	for len(cp.SessionID) > 0 {
 		nextLen := len(cp.SessionID) / 2
 		if nextLen == len(cp.SessionID) {
 			nextLen--
 		}
 		cp.SessionID = truncateUTF8(cp.SessionID, nextLen)
+		if data, err = json.Marshal(cp); err == nil && len(data) < maxBytes {
+			return data, nil
+		}
+	}
+
+	for len(cp.RootMission) > 0 {
+		nextLen := len(cp.RootMission) / 2
+		if nextLen == len(cp.RootMission) {
+			nextLen--
+		}
+		cp.RootMission = truncateUTF8(cp.RootMission, nextLen)
 		if data, err = json.Marshal(cp); err == nil && len(data) < maxBytes {
 			return data, nil
 		}
@@ -217,7 +431,7 @@ func sumPageTokens(pages []TokenPage) int {
 	return total
 }
 
-func RunTwoTierRollover(pages []TokenPage, policy TwoTierConfig, sessionID, goal string) ([]TokenPage, TwoTierOutcome, error) {
+func runTwoTierRollover(pages []TokenPage, policy TwoTierConfig, sessionID, goal string) ([]TokenPage, TwoTierOutcome, error) {
 	p := policy.Normalize()
 	tokensBefore := sumPageTokens(pages)
 	initialTier := EvaluateTwoTier(tokensBefore, p)
@@ -310,7 +524,7 @@ func RunTwoTierRollover(pages []TokenPage, policy TwoTierConfig, sessionID, goal
 		return nil, TwoTierOutcome{}, err
 	}
 
-	checkpointTurn := activeWindowStart - 1
+	checkpointTurn := maxTurn + 1
 	if checkpointTurn < 1 {
 		checkpointTurn = 1
 	}
@@ -324,10 +538,10 @@ func RunTwoTierRollover(pages []TokenPage, policy TwoTierConfig, sessionID, goal
 		Pinned:    true,
 	}
 
-	rolled := make([]TokenPage, 0, len(prefixPages)+1+len(recentPages))
+	rolled := make([]TokenPage, 0, len(prefixPages)+len(recentPages)+1)
 	rolled = append(rolled, prefixPages...)
-	rolled = append(rolled, checkpointPage)
 	rolled = append(rolled, recentPages...)
+	rolled = append(rolled, checkpointPage)
 
 	tokensAfter := sumPageTokens(rolled)
 	receipt.TokensAfter = tokensAfter
@@ -335,8 +549,9 @@ func RunTwoTierRollover(pages []TokenPage, policy TwoTierConfig, sessionID, goal
 	if err != nil {
 		return nil, TwoTierOutcome{}, err
 	}
-	rolled[len(prefixPages)].Content = receiptJSON
-	rolled[len(prefixPages)].Tokens = EstimateTokens(receiptJSON)
+	cpIdx := len(rolled) - 1
+	rolled[cpIdx].Content = receiptJSON
+	rolled[cpIdx].Tokens = EstimateTokens(receiptJSON)
 	tokensAfter = sumPageTokens(rolled)
 
 	return rolled, TwoTierOutcome{

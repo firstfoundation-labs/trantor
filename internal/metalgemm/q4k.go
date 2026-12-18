@@ -35,6 +35,8 @@ int  mg_q4k_q8_gemv_group(const int* q4_wids, int nq4, const float* x, float* q4
                            float* q8_y, const int* q8_yoff, int inject_post_submit_failure,
                            mg_execution_event* event);
 void mg_q4k_mlp(int gate_wid, int up_wid, int down_wid, const float* x, float* y, mg_execution_event* event);
+int  mg_q4k_upload_gelu_lut(int act_kind, const unsigned short* lut, int entries);
+int  mg_q4k_mlp_act(int gate_wid, int up_wid, int down_wid, const float* x, float* y, int act_kind, mg_execution_event* event);
 int  mg_q6k_upload(const unsigned char* raw, int out, int in);
 int  mg_q6k_upload_nocopy(const unsigned char* raw, int out, int in);
 void mg_q6k_release(int wid);
@@ -47,6 +49,7 @@ int  mg_q4k_p1_kernel_env_value(const char *v);
 int  mg_q6k_gemm(int wid, const float* X, int P, float* Y, int mode, double* out_gpu_ms, mg_execution_event* event);
 int  mg_kquant_mulmm_ready(void);
 void mg_q4k_mlp_q6down(int gate_wid, int up_wid, int down_wid, const float* x, float* y, mg_execution_event* event);
+int  mg_q4k_mlp_q6down_act(int gate_wid, int up_wid, int down_wid, const float* x, float* y, int act_kind, mg_execution_event* event);
 int  mg_q4k_mlp_q6down_batch(const int* gate_wids, const int* up_wids, const int* down_wids, int n, const float* x, float* Ycat, mg_execution_event* event);
 int  mg_q4k_gemm(int wid, const float* X, int P, float* Y, int mm_mode, double* out_gpu_ms, mg_execution_event* event);
 int  mg_q4k_gemm_group(const int* wids, int n, const float* X, int P, float* Ycat, const int* yoff, int mm_mode, double* out_gpu_ms, mg_execution_event* event);
@@ -703,6 +706,71 @@ func FusedMLP(gate, up, down *Q4KWeight, x, y []float32) bool {
 	return FusedMLPWithEvents(gate, up, down, x, y, nil)
 }
 
+var (
+	q4kGeluLutUploadMu sync.Mutex
+	q4kGeluLutUploaded = map[FusedActivation]bool{}
+)
+
+func ensureMetalBF16GELULUTLocked(act FusedActivation) bool {
+	if !act.UsesBF16GELULUT() {
+		return true
+	}
+	q4kGeluLutUploadMu.Lock()
+	defer q4kGeluLutUploadMu.Unlock()
+	if q4kGeluLutUploaded[act] {
+		return true
+	}
+	lut, ok := BuildBF16GELULUT(act)
+	if !ok || len(lut) != BF16GELULUTEntries {
+		return false
+	}
+	if C.mg_q4k_upload_gelu_lut(C.int(act), (*C.ushort)(unsafe.Pointer(&lut[0])), C.int(len(lut))) == 0 {
+		return false
+	}
+	q4kGeluLutUploaded[act] = true
+	return true
+}
+
+func FusedMLPWithActivationWithEventsErr(gate, up, down *Q4KWeight, x, y []float32, act FusedActivation, observation *ExecutionObservation) (bool, error) {
+	if !act.Valid() {
+		return false, nil
+	}
+	if act == ActivationSiLU {
+		return FusedMLPWithEventsErr(gate, up, down, x, y, observation)
+	}
+	if gate == nil || up == nil || down == nil || gate.id < 0 || up.id < 0 || down.id < 0 {
+		return false, nil
+	}
+	if gate.In != up.In || gate.Out != up.Out || down.In != gate.Out || down.Out != gate.In {
+		return false, nil
+	}
+	if len(x) < gate.In || len(y) < down.Out {
+		return false, nil
+	}
+	var event C.mg_execution_event
+	q4kExecutionMu.Lock()
+	if !ensureMetalBF16GELULUTLocked(act) {
+		q4kExecutionMu.Unlock()
+		return false, nil
+	}
+	ok := C.mg_q4k_mlp_act(gate.id, up.id, down.id, (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&y[0])), C.int(act), &event) != 0
+	q4kExecutionMu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	recordQ4KEvent(observation, &event)
+	return true, q4kCommandBufferStall(&event, 0, 0, "q4k mlp "+act.String())
+}
+
+func FusedMLPWithActivationWithEvents(gate, up, down *Q4KWeight, x, y []float32, act FusedActivation, observation *ExecutionObservation) bool {
+	ok, _ := FusedMLPWithActivationWithEventsErr(gate, up, down, x, y, act, observation)
+	return ok
+}
+
+func FusedMLPWithActivation(gate, up, down *Q4KWeight, x, y []float32, act FusedActivation) bool {
+	return FusedMLPWithActivationWithEvents(gate, up, down, x, y, act, nil)
+}
+
 // Q6KWeight is a handle to a raw Q6_K weight matrix [Out, In] resident on the GPU (210-B
 // super-blocks). In must be a multiple of 256; the resident byte cost is Out*(In/256)*210. It
 // backs the fused MLP's down_proj when a q4_k_m GGUF quantizes down_proj to Q6_K. The id is offset
@@ -1024,6 +1092,52 @@ func FusedMLPQ6DownWithEventsErr(gate, up *Q4KWeight, down *Q6KWeight, x, y []fl
 
 func FusedMLPQ6Down(gate, up *Q4KWeight, down *Q6KWeight, x, y []float32) bool {
 	return FusedMLPQ6DownWithEvents(gate, up, down, x, y, nil)
+}
+
+func FusedMLPQ6DownWithActivationWithEventsErr(gate, up *Q4KWeight, down *Q6KWeight, x, y []float32, act FusedActivation, observation *ExecutionObservation) (bool, error) {
+	if !act.Valid() {
+		return false, nil
+	}
+	if act == ActivationSiLU {
+		return FusedMLPQ6DownWithEventsErr(gate, up, down, x, y, observation)
+	}
+	if down == nil {
+		return false, nil
+	}
+	q6kRegistryMu.RLock()
+	defer q6kRegistryMu.RUnlock()
+	if gate == nil || up == nil || gate.id < 0 || up.id < 0 || !q6kWeightValidLocked(down) {
+		return false, nil
+	}
+	if gate.In != up.In || gate.Out != up.Out || down.In != gate.Out || down.Out != gate.In {
+		return false, nil
+	}
+	if len(x) < gate.In || len(y) < down.Out {
+		return false, nil
+	}
+	var event C.mg_execution_event
+	q4kExecutionMu.Lock()
+	if !ensureMetalBF16GELULUTLocked(act) {
+		q4kExecutionMu.Unlock()
+		return false, nil
+	}
+	ok := C.mg_q4k_mlp_q6down_act(gate.id, up.id, down.id,
+		(*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&y[0])), C.int(act), &event) != 0
+	q4kExecutionMu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	recordQ4KEvent(observation, &event)
+	return true, q4kCommandBufferStall(&event, 0, 0, "q4k mlp q6down "+act.String())
+}
+
+func FusedMLPQ6DownWithActivationWithEvents(gate, up *Q4KWeight, down *Q6KWeight, x, y []float32, act FusedActivation, observation *ExecutionObservation) bool {
+	ok, _ := FusedMLPQ6DownWithActivationWithEventsErr(gate, up, down, x, y, act, observation)
+	return ok
+}
+
+func FusedMLPQ6DownWithActivation(gate, up *Q4KWeight, down *Q6KWeight, x, y []float32, act FusedActivation) bool {
+	return FusedMLPQ6DownWithActivationWithEvents(gate, up, down, x, y, act, nil)
 }
 
 // FusedMLPQ6DownBatch runs n experts' fused SwiGLU MLP (Q4_K gate/up, Q6_K down) — each y_e =

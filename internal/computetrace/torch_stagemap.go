@@ -5,6 +5,12 @@ import (
 	"strings"
 )
 
+const qwen3Next = "Qwen3NextForCausalLM"
+
+// The added residual feeds RMSNorm even though the tuple returns it second.
+// FirstDivergence uses reference encounter order within each layer.
+var qwen3NextOrder = []string{"gdn_core_normed", "attention_projected", "attn_residual", "attn_post_norm"}
+
 // TorchStageMap classifies module outputs for one engine/HF architecture pair.
 // Layered keys are module suffixes after model.layers.<n>.
 type TorchStageMap struct {
@@ -24,6 +30,19 @@ func TorchStageMapFor(engine, arch string) (TorchStageMap, bool) {
 		m.Layered["output"] = "residual_streams"
 		m.Layered["self_attn.o_proj.output"] = "attention_projected"
 		m.Layered["mlp.output"] = "moe_sum"
+	case qwen3Next:
+		// SGLang 2cf8a1f43f6b and vLLM 77a7e5479aa4 flatten the gated
+		// readout before out_proj. Its input survives fused norm paths
+		// that have no norm hook. Only plain, single-rank tensors apply.
+		m.Layered["linear_attn.out_proj.inputs.0"] = "gdn_core_normed"
+		m.Layered["linear_attn.output"] = "attention_projected"
+		m.Layered["post_attention_layernorm.output"] = "attn_post_norm"
+		m.Layered["post_attention_layernorm.output.1"] = "attn_residual"
+		m.Unmapped["linear_attn.in_proj_qkvz.output"] = "packed, possibly sharded QKVZ is not the recurrent readout"
+		m.Unmapped["linear_attn.attn.output"] = "pre-gate readout does not expose convolution or recurrent state"
+		m.Unmapped["linear_attn.out_proj.output"] = "use the enclosing linear_attn output once"
+		m.Unmapped["output"] = "decoder output may defer the residual addition"
+		m.Unmapped["output.1"] = "decoder residual is not the completed layer output"
 	case "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM":
 		attn, mlp := "self_attn", "mlp"
 		if engine == "vllm" {

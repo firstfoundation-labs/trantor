@@ -1,3 +1,5 @@
+//go:build trantor_ast_relocation
+
 package adjudicator
 
 import (
@@ -23,79 +25,14 @@ var testDeclPattern = regexp.MustCompile(`(?m)^[ \t]*func (Test[A-Za-z0-9_]*)\s*
 // fragmentHeader lets a snippet of top-level declarations parse as a Go file.
 const fragmentHeader = "package fragment\n"
 
-// testTamperRollbackFix is the model-facing refusal hint for a test-immunity refusal. A
-// test move is two edits: create the copy, then delete the original. When the second edit
-// is refused, the first must be rolled back, or the package holds the symbol twice and does
-// not build.
-const testTamperRollbackFix = "If this is one step of moving a test to another _test.go file, roll back the partial step: remove the duplicate test you just created so the package builds, then stop and report the blocker. A relocation edit must delete only whole Test funcs plus the imports it leaves unused. A deletion is admitted only when the same test, unchanged, already exists with a body in another _test.go file of the same directory."
-
-// testEditNoMatchFix is the refusal hint for a test edit whose old_string matches nothing in
-// the file. The Edit engine returns EDIT_CONFLICT before any write on that path (mutation.go
-// editLocked, the n == 0 branch with no tolerant match), so the file is unchanged and the
-// model's only remedy is to copy the current text.
-const testEditNoMatchFix = "old_string matches no text in the file, so the Edit was not applied and nothing changed. Read the file again, copy old_string exactly from its current text, and retry the Edit once. If it still does not match, stop and report the blocker."
-
-// testEditAmbiguousFix is the refusal hint for a test edit whose old_string matches more than
-// one place. The engine refuses an ambiguous match before any write (mutation.go editLocked,
-// the want-exactly-1 check), so the file is unchanged and the remedy is more context.
-const testEditAmbiguousFix = "old_string matches more than one place in the file, so the Edit was not applied and nothing changed. Extend old_string with unique surrounding context and retry the Edit once. If the context is still ambiguous, stop and report the blocker."
-
-// testEditRefusalFix returns the model-facing hint for a refused test-file edit. The rollback
-// hint describes a half-finished move, which is only the case when the old_string does match
-// the file once. A no-match or an ambiguous old_string never applied, so rolling back would send
-// the model to undo work it did not do; those get the accurate hint instead.
-func testEditRefusalFix(lowerTool string, args map[string]any, target string) string {
-	count, known := editMatchCount(lowerTool, args, target)
-	switch {
-	case !known:
-		return testTamperRollbackFix
-	case count == 0:
-		return testEditNoMatchFix
-	case count >= 2:
-		return testEditAmbiguousFix
-	}
-	return testTamperRollbackFix
+func init() {
+	RegisterTestRelocationChecker(astRelocatedTestCopies)
 }
 
-// editMatchCount counts the matches the Edit engine would weigh for a test-file edit's
-// old_string against the on-disk file. known is false when the call is not a single-string
-// write or edit, or when the file cannot be read; replace_all is not counted here.
-func editMatchCount(lowerTool string, args map[string]any, target string) (int, bool) {
-	if _, isCmd := commandArg(args); isCmd || !isWriteOrEditTool(lowerTool) {
-		return 0, false
-	}
-	pair, ok := readEditPair(args)
-	if !ok || !pair.hasOld || pair.old == "" || pair.all {
-		return 0, false
-	}
-	resolved := workspaceResolvedPath(target)
-	if resolved == "" {
-		return 0, false
-	}
-	raw, err := os.ReadFile(resolved)
-	if err != nil {
-		return 0, false
-	}
-	_, _, count, _ := strmatch.EditSpan(string(raw), pair.old)
-	return count, true
-}
-
-// relocatedTestDeletion reports whether an edit is one step of moving tests to another file.
-// The edit must delete whole top-level Test functions and change nothing else: the new text
-// must equal the old text with exactly those functions removed. Each deleted function must
-// already exist, byte-for-byte up to tokens, with a non-empty body in another _test.go file
-// of the same directory, and the deleted text must really be in the target on disk. Any
-// other shape (a write, a shell command, a replace-all, a deletion with no surviving copy,
-// a target that is not a _test.go file) stays refused.
-func relocatedTestDeletion(lowerTool string, args map[string]any, target string) bool {
-	_, ok := relocatedTestCopies(lowerTool, args, target)
-	return ok
-}
-
-// relocatedTestCopies is relocatedTestDeletion that also names the surviving copy of each
+// astRelocatedTestCopies is relocatedTestDeletion that also names the surviving copy of each
 // deleted test. A move admitted here leaves those copies as the only tests left to run, so
 // the caller binds them: the session that authored a copy may not gut it afterwards.
-func relocatedTestCopies(lowerTool string, args map[string]any, target string) ([]string, bool) {
+func astRelocatedTestCopies(lowerTool string, args map[string]any, target string) ([]string, bool) {
 	if _, isCmd := commandArg(args); isCmd || !isWriteOrEditTool(lowerTool) {
 		return nil, false
 	}

@@ -28,7 +28,7 @@ func RenderSystemdSystemUnit(c SystemdConfig) (string, error) {
 	state := systemdQuote(c.StateDir)
 	return `[Unit]
 Description=trantor Guard OS-owned control plane
-Documentation=https://github.com/anthony-chaudhary/trantor
+Documentation=https://github.com/firstfoundation-labs/trantor
 After=local-fs.target network-online.target
 Wants=network-online.target
 

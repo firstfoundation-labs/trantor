@@ -14,7 +14,7 @@ this one times the *subsystem boundary* — a different axis entirely. It is the
 behind **CLAIMS #19** ("the syscall subsystem latency check") and the "no IPC on the decide
 path" guarantee (**CLAIMS #14**, `TestNoOsExecOnHotPath`).
 
-> Note on the [issue #319](https://github.com/anthony-chaudhary/trantor/issues/319) text, which
+> Note on the [issue #319](https://github.com/firstfoundation-labs/trantor/issues/319) text, which
 > this example resolves — three corrections, in the spirit of the house honesty fences:
 > 1. **The number drifts; it is not fixed at 5,583×.** The check measures wall-clock process
 >    spawn on *the box it runs on*, so the multiplier is machine- and load-dependent. The

@@ -3,23 +3,27 @@
 #
 #   curl -fsSL https://github.com/firstfoundation-labs/trantor/releases/latest/download/install.sh | sh
 #
-# Downloads the prebuilt GPU-capable binary for your OS/arch from the latest GitHub
-# release (attached by .github/workflows/release-artifacts.yml), verifies its
+# Downloads the prebuilt binary for your OS/arch from the latest GitHub
+# release (attached by .github/workflows/release-assets.yml), verifies its
 # SHA-256 against the release's SHA256SUMS, and installs it onto your PATH. No
-# clone, no Go toolchain; CPU builds are explicit secondary references.
+# clone, no Go toolchain; Apple Silicon defaults to Metal, NVIDIA Linux builds
+# CUDA from source, and other Linux / Intel macOS hosts fall back to CPU with
+# a clear notice.
 # POSIX sh; needs curl (or wget), tar, and sha256sum (or shasum).
 #
 # Variant (command-line):
-#   --variant auto    GPU build for the detected platform (default)
+#   --variant auto    Metal on darwin/arm64, CUDA on NVIDIA Linux, or CPU fallback
+#                     with notice on non-NVIDIA Linux / Intel macOS (default)
 #   --variant cpu     pure-Go reference build, explicitly selected
 #   --variant metal   darwin/arm64 (Apple Silicon) only - CGO build with the Metal
 #                     backend compiled in, published as
 #                     trantor_<VERSION>_darwin_arm64_metal.tar.gz
-#   --variant vulkan  linux/amd64 GPU build, including AMD Strix Halo
-#   --variant cuda    Linux NVIDIA build compiled from source on this host (no CUDA
-#                     archive is published); needs git, Go, a C++ compiler and the
-#                     CUDA toolkit (nvcc). Auto-selected when nvidia-smi sees a GPU
-#                     and no working docker is available.
+#   --variant vulkan  opt-in linux/amd64 GPU build (not auto-selected until a
+#                     Vulkan release job ships)
+#   --variant cuda    Linux NVIDIA build compiled from source on this host via
+#                     go run ./internal/releasebuild/trantorbuild (no CUDA archive
+#                     is published); needs git, Go, a C++ compiler and the CUDA
+#                     toolkit (nvcc). Auto-selected when nvidia-smi sees a GPU.
 #
 # Knobs (environment):
 #   TRANTOR_VERSION       pin a version, e.g. 0.65.0 (default: latest release; for
@@ -137,7 +141,7 @@ detect_cuda_arch() {
 # library dir into the binary's rpath so `trantor` runs without LD_LIBRARY_PATH.
 install_cuda_from_source() {
   for tool in git go nvidia-smi; do
-    have "$tool" || err "--variant cuda needs ${tool} on PATH (Go 1.26+: https://go.dev/dl/) — or use docker run --rm --gpus all ghcr.io/${REPO}:cuda-latest"
+    have "$tool" || err "--variant cuda needs ${tool} on PATH (Go 1.26+: https://go.dev/dl/) — or explicitly select --variant cpu for a CPU reference build"
   done
   have c++ || have g++ || err "--variant cuda needs a C++ compiler (g++) on PATH"
   cuda_home="$(detect_cuda_home)" || err "CUDA toolkit not found — install it (nvcc) and set CUDA_HOME, e.g. CUDA_HOME=/opt/cuda"
@@ -163,6 +167,8 @@ install_cuda_from_source() {
     git clone --depth 1 --branch "$ref" "https://github.com/${REPO}.git" "$src" || err "git clone of ${REPO}@${ref} failed"
   fi
 
+  cuda_ver="${TRANTOR_VERSION:-}"
+  cuda_ver="${cuda_ver#v}"
   pick_dest
   (
     cd "$src" || exit 1
@@ -170,8 +176,15 @@ install_cuda_from_source() {
     export PATH="${cuda_home}/bin:${PATH}"
     export LIBRARY_PATH="${cuda_lib}:${cuda_lib}/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}"
     export CGO_LDFLAGS="-L${cuda_lib} -Wl,-rpath,${cuda_lib} ${CGO_LDFLAGS:-}"
-    go run ./cmd/trantor-dev build-cuda build --arch "$cuda_arch" --cuda-home "$cuda_home" &&
-      go build -tags cuda -o "${DEST}/trantor.new" ./cmd/trantor
+    go run ./internal/releasebuild/trantorbuild \
+      --profile release \
+      --pkg ./cmd/trantor \
+      --out "${DEST}/trantor.new" \
+      --version "${cuda_ver}" \
+      --tags cuda \
+      --cuda-build \
+      --cuda-arch "$cuda_arch" \
+      --cuda-home "$cuda_home"
   ) || err "CUDA source build failed in ${src} — see the output above; the build recipe is INSTALL.md 'Build from source' (NVIDIA CUDA)"
   mv "${DEST}/trantor.new" "${DEST}/trantor"
   "${DEST}/trantor" version || err "installed CUDA binary failed to run — check the NVIDIA driver (nvidia-smi) and ${cuda_lib}"
@@ -195,25 +208,26 @@ esac
 # is now a published .tar.gz target, including linux/arm64 (Raspberry Pi / Jetson / arm64
 # gateway). Windows already errored in the OS case above (it ships a .zip, not this tarball).
 
-# GPU releases are the default. CPU is an explicit reference choice.
+# Align --variant auto with published release assets:
+# - darwin/arm64: Metal archive
+# - linux with NVIDIA GPU: native host CUDA source build via pure-Go trantorbuild
+# - non-NVIDIA Linux / darwin/amd64: explicit CPU fallback with clear notice
+#   (--variant vulkan remains opt-in until a Vulkan release job ships)
 if [ "$VARIANT" = "auto" ]; then
   case "${GOOS}/${GOARCH}" in
     darwin/arm64) VARIANT=metal ;;
-    linux/amd64)
+    linux/amd64|linux/arm64)
       if have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; then
-        if have docker && docker info >/dev/null 2>&1; then
-          CUDA_VERSION="${TRANTOR_VERSION:-}"
-          CUDA_VERSION="${CUDA_VERSION#v}"
-          CUDA_TAG="${CUDA_VERSION:+${CUDA_VERSION}-cuda}"
-          CUDA_TAG="${CUDA_TAG:-cuda-latest}"
-          err "NVIDIA GPU detected — use docker run --rm --gpus all ghcr.io/${REPO}:${CUDA_TAG} version (then serve your supported model), or select --variant cuda to build from source on this host, or --variant cpu for a CPU reference build"
-        fi
-        printf 'install.sh: NVIDIA GPU detected — building the CUDA variant from source (--variant cpu for a CPU reference build)\n' >&2
+        printf 'install.sh: NVIDIA GPU detected — building the native CUDA variant from source (--variant cpu for a CPU reference build)\n' >&2
         VARIANT=cuda
       else
-        VARIANT=vulkan
+        printf 'install.sh: no NVIDIA GPU detected on %s/%s — falling back to CPU archive (pass --variant vulkan to opt into a Vulkan archive when published)\n' "$GOOS" "$GOARCH" >&2
+        VARIANT=cpu
       fi ;;
-    *) err "no default GPU archive for ${GOOS}/${GOARCH} — use Apple Silicon Metal or Linux amd64 Vulkan, the NVIDIA CUDA image ghcr.io/${REPO}:cuda-latest, or explicitly select --variant cpu for a CPU reference build" ;;
+    darwin/amd64)
+      printf 'install.sh: Intel macOS (%s/%s) — falling back to CPU archive\n' "$GOOS" "$GOARCH" >&2
+      VARIANT=cpu ;;
+    *) err "no default archive for ${GOOS}/${GOARCH} — explicitly select --variant cpu for a CPU reference build" ;;
   esac
 fi
 case "$VARIANT" in

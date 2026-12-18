@@ -26,7 +26,7 @@ trantor runs the **same** result-side containment in three places. This demo is 
 | surface | path | who drives it | demo |
 |---|---|---|---|
 | **call-side** | `POST /v1/trantor/syscall` · `/v1/trantor/adjudicate` | gates a *call* before it runs | [`../adjudication-demo/`](../adjudication-demo/README.md) · [`../wire-proof/`](../wire-proof/README.md) |
-| **in-process** | the kernel's own Reap / recall path | trantor runs the tool itself | issue [#210](https://github.com/anthony-chaudhary/trantor/issues/210) |
+| **in-process** | the kernel's own Reap / recall path | trantor runs the tool itself | issue [#210](https://github.com/firstfoundation-labs/trantor/issues/210) |
 | **wire-side** | **`POST /v1/trantor/admit`** *(this demo)* | a non-Go client POSTs a *result* | **here** |
 
 The call-side gate refuses a *call* before it runs and never sees a result. This demo is
@@ -115,6 +115,6 @@ the trace is stamped, server-side, on a wire any client can speak.
 | `EXAMPLE-OUTPUT.md` | a captured run, including the raw wire JSON |
 
 Related: [`../../CLAIMS.md`](../../CLAIMS.md) #85 (the shipped capability), issue
-[#210](https://github.com/anthony-chaudhary/trantor/issues/210) (the in-process sibling),
+[#210](https://github.com/firstfoundation-labs/trantor/issues/210) (the in-process sibling),
 [`../../internal/gateway/admit_test.go`](../../internal/gateway/admit_test.go) (the Go
 witnesses behind this endpoint).

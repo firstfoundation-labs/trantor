@@ -99,6 +99,10 @@ func (s *Session) q4kGemmGroupDispatch(names []string, Xf []float32, P int) [][]
 }
 
 func (s *Session) q4kFusedMLP(gateName, upName, downName string, x []float32) []float32 {
+	return s.q4kFusedMLPWithActivation(gateName, upName, downName, x, metalgemm.ActivationSiLU)
+}
+
+func (s *Session) q4kFusedMLPWithActivation(gateName, upName, downName string, x []float32, act metalgemm.FusedActivation) []float32 {
 	return nil
 }
 

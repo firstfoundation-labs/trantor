@@ -66,12 +66,12 @@ You can update the address before the package ships.
 
 ```console
 $ go test ./examples/custom-harness/...
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/embedded	0.658s
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/event-consumer	0.239s
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/queue-worker	0.883s
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/replay-fixture	1.121s
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/tui	0.449s
-ok  	github.com/anthony-chaudhary/trantor/examples/custom-harness/web	1.213s
+ok  	firstfoundation.si/trantor/examples/custom-harness/embedded	0.658s
+ok  	firstfoundation.si/trantor/examples/custom-harness/event-consumer	0.239s
+ok  	firstfoundation.si/trantor/examples/custom-harness/queue-worker	0.883s
+ok  	firstfoundation.si/trantor/examples/custom-harness/replay-fixture	1.121s
+ok  	firstfoundation.si/trantor/examples/custom-harness/tui	0.449s
+ok  	firstfoundation.si/trantor/examples/custom-harness/web	1.213s
 ```
 
 ## What the capture proves

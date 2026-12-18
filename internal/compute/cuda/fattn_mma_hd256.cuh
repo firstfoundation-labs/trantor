@@ -214,7 +214,7 @@ static __device__ __forceinline__ void cp_async_cg_16(const unsigned int dst, co
 
 static __device__ __forceinline__ void cp_async_wait_all() {
 #ifdef TRANTOR_FATTN_MMA_AVAILABLE
-    asm volatile("cp.async.wait_all;");
+    asm volatile("cp.async.wait_all;" ::: "memory");
 #endif // TRANTOR_FATTN_MMA_AVAILABLE
 }
 

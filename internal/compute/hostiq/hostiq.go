@@ -39,6 +39,8 @@ const (
 	IQ2XS
 	// IQ1M is 1.75 bpw: 56-byte blocks (32 qs bytes, 16 qh bytes, 8 scale bytes).
 	IQ1M
+	// Q2K is 2.625 bpw: 84-byte blocks (16 scale/min bytes, 64 qs bytes, f16 d, f16 dmin).
+	Q2K
 )
 
 // BlockBytes returns the byte size of one super-block of f.
@@ -50,6 +52,8 @@ func (f Format) BlockBytes() int {
 		return 74
 	case IQ1M:
 		return 56
+	case Q2K:
+		return 84
 	}
 	return 0
 }
@@ -63,6 +67,8 @@ func (f Format) String() string {
 		return "IQ2_XS"
 	case IQ1M:
 		return "IQ1_M"
+	case Q2K:
+		return "Q2_K"
 	}
 	return fmt.Sprintf("Format(%d)", int(f))
 }

@@ -33,6 +33,9 @@ func WriteAuditMarkdown(w io.Writer, result AuditResult) error {
 	fmt.Fprintf(&out, "Schema: `%s`\n\n", AuditSchema)
 	out.WriteString("## Exact totals\n\n")
 	fmt.Fprintf(&out, "- Sources: %d; sessions: %d; files scanned: %d/%d; records: %d.\n", summary.Sources, summary.Transcripts, summary.FilesScanned, summary.FilesDiscovered, summary.Records)
+	if summary.FilesVanished > 0 {
+		fmt.Fprintf(&out, "- Vanished files skipped during scan: %d.\n", summary.FilesVanished)
+	}
 	if summary.FilesMatched > 0 {
 		fmt.Fprintf(&out, "- Topical cohort: %d user-prompt-matched transcript files.\n", summary.FilesMatched)
 	}
@@ -44,6 +47,9 @@ func WriteAuditMarkdown(w io.Writer, result AuditResult) error {
 		fmt.Fprintf(&out, "- Degenerate repetition cycles: %d.\n", summary.DegenerateCycles)
 	}
 	if line := formatIntegritySummaryLine(summary.Integrity); line != "" {
+		out.WriteString(line)
+	}
+	if line := formatAstraProseSummaryLine(summary.ProseCompaction); line != "" {
 		out.WriteString(line)
 	}
 	fmt.Fprintf(&out, "- Repeated-failure semantics: `%s`; normalization: `%s`.\n", summary.RepeatedFailureSemantics, summary.RepeatedFailureNormalization)

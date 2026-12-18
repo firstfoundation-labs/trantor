@@ -67,6 +67,8 @@ type q4kLoadOptions struct {
 	tiedQ6KEmbeddingMode     tiedQ6KEmbeddingMode
 	residentTiedQ6KEmbedding bool
 	streamedExperts          bool
+	// Only mapped-resident loads retain the checkpoint for these views.
+	mappedQwen4Experts       bool
 	streamedExpertBytes      int64
 	streamedExpertDeviceRing int64
 	// spilledExpertLayers is the graded host-retention set (WithSpilledExpertLayers): only these MoE

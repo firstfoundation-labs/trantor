@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef TRANTOR_CUDA_MOCK
 #include "cuda_mock.h"
+#else
+#include <cuda.h>
+#endif
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -83,6 +87,12 @@ typedef struct {
     CUdeviceptr     d_workspace[2];
     uint32_t        num_regions;
     FakMacroRegion* regions;
+    int             active_bank;
+    uint64_t        epoch;
+    uint64_t        retired_epoch[2];
+    CUevent         retire_event[2];
+    CUmodule        retired_mod[2];
+    uint8_t         bank_dirty[2];
 } FakBucketGraph;
 
 void trantor_slot_arg_pack_bind(FakSlotArgPack* pack);
@@ -95,6 +105,17 @@ CUresult trantor_cuda_apply_bundle_shadow(
     const FakGraphPatchOp* ops,
     uint32_t num_ops
 );
+
+CUresult trantor_cuda_swap_commit_bank(
+    FakBucketGraph* g,
+    int shadow_bank,
+    CUstream stream,
+    CUmodule prev_module
+);
+
+CUresult trantor_cuda_rcu_reclaim_drained(FakBucketGraph* g, uint32_t* out_unloaded);
+
+CUresult trantor_cuda_lazy_sync_shadow_if_dirty(FakBucketGraph* g);
 
 #ifdef __cplusplus
 }

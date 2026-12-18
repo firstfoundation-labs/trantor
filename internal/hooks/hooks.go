@@ -184,9 +184,37 @@ func PreCommitGates() []Gate {
 // realRunner runs the real git binary. Like witness.gitRunner: non-zero exit => code (not err);
 // git-unexecutable => err. Stdout decoded as UTF-8 (Go strings are bytes; the Python checkers
 // used errors="replace" — Go's string conversion is already lossless over arbitrary bytes).
+func cleanGitEnv(keepIndex bool) []string {
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_PREFIX", "GIT_NAMESPACE", "GIT_SUPER_PREFIX":
+			continue
+		case "GIT_INDEX_FILE":
+			if !keepIndex {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func realRunner(ctx context.Context, dir string, args ...string) (string, int, error) {
+	return realRunnerWithEnv(ctx, dir, true, args...)
+}
+
+func realCleanRunner(ctx context.Context, dir string, args ...string) (string, int, error) {
+	return realRunnerWithEnv(ctx, dir, false, args...)
+}
+
+func realRunnerWithEnv(ctx context.Context, dir string, keepIndex bool, args ...string) (string, int, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	windowgate.ConfigureBackgroundCommand(cmd)
+	cmd.Env = cleanGitEnv(keepIndex)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -359,7 +387,7 @@ func ReadRangeDiff(root, base, tip string) (*StagedDiff, error) {
 	// an object; diff-tree --root on a descendant would miss ancestor content.
 	refs := []*string{&base, &tip}
 	if (len(base) == 40 || len(base) == 64) && strings.Trim(base, "0") == "" {
-		out, code, err := realRunner(context.Background(), root, "hash-object", "-t", "tree", "--stdin")
+		out, code, err := realCleanRunner(context.Background(), root, "hash-object", "-t", "tree", "--stdin")
 		if err != nil || code != 0 || strings.TrimSpace(out) == "" {
 			return nil, ErrCouldNotRun
 		}
@@ -369,19 +397,19 @@ func ReadRangeDiff(root, base, tip string) (*StagedDiff, error) {
 	// Resolve commit endpoints once: reject options, paths and non-commit
 	// objects, and keep later diff/catalog reads stable if a named ref moves.
 	for _, ref := range refs {
-		out, code, err := realRunner(context.Background(), root, "rev-parse", "--verify", "--end-of-options", *ref+"^{commit}")
+		out, code, err := realCleanRunner(context.Background(), root, "rev-parse", "--verify", "--end-of-options", *ref+"^{commit}")
 		if err != nil || code != 0 || strings.TrimSpace(out) == "" {
 			return nil, ErrCouldNotRun
 		}
 		*ref = strings.TrimSpace(out)
 	}
-	d := &StagedDiff{Root: root, run: realRunner, ctx: context.Background(), Treeish: tip + ":", baseTree: base, AddedByFile: map[string][]AddedLine{}, fileCache: map[string]fileEntry{}}
-	out, code, err := realRunner(d.ctx, root, "diff", "--unified=0", "--no-color", "--diff-filter=ACMR", base, tip, "--")
+	d := &StagedDiff{Root: root, run: realCleanRunner, ctx: context.Background(), Treeish: tip + ":", baseTree: base, AddedByFile: map[string][]AddedLine{}, fileCache: map[string]fileEntry{}}
+	out, code, err := realCleanRunner(d.ctx, root, "diff", "--unified=0", "--no-color", "--diff-filter=ACMR", base, tip, "--")
 	if err != nil || code != 0 {
 		return nil, ErrCouldNotRun
 	}
 	d.AddedByFile = parseUnifiedAddedLines(out)
-	out, code, err = realRunner(d.ctx, root, "diff", "--name-only", "--diff-filter=ACMR", base, tip, "--")
+	out, code, err = realCleanRunner(d.ctx, root, "diff", "--name-only", "--diff-filter=ACMR", base, tip, "--")
 	if err != nil || code != 0 {
 		return nil, ErrCouldNotRun
 	}
@@ -390,17 +418,17 @@ func ReadRangeDiff(root, base, tip string) (*StagedDiff, error) {
 			d.StagedPaths = append(d.StagedPaths, filepath.ToSlash(x))
 		}
 	}
-	if delOut, delCode, delErr := realRunner(d.ctx, root, "diff", "--name-only", "--diff-filter=D", base, tip, "--"); delErr == nil && delCode == 0 {
+	if delOut, delCode, delErr := realCleanRunner(d.ctx, root, "diff", "--name-only", "--diff-filter=D", base, tip, "--"); delErr == nil && delCode == 0 {
 		for _, x := range strings.Split(delOut, "\n") {
 			if x = strings.TrimSpace(x); x != "" {
 				d.DeletedPaths = append(d.DeletedPaths, filepath.ToSlash(x))
 			}
 		}
 	}
-	if renOut, renCode, renErr := realRunner(d.ctx, root, "diff", "--name-status", "--diff-filter=R", base, tip, "--"); renErr == nil && renCode == 0 {
+	if renOut, renCode, renErr := realCleanRunner(d.ctx, root, "diff", "--name-status", "--diff-filter=R", base, tip, "--"); renErr == nil && renCode == 0 {
 		_, d.RenamedFromPaths = parseNameStatusRenames(renOut)
 	}
-	out, code, err = realRunner(d.ctx, root, "ls-tree", "-r", "--name-only", tip)
+	out, code, err = realCleanRunner(d.ctx, root, "ls-tree", "-r", "--name-only", tip)
 	if err != nil || code != 0 {
 		return nil, ErrCouldNotRun
 	}

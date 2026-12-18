@@ -2,7 +2,7 @@
 
 Native model work has three distinct responsibilities: mathematical components, model-specific adapters, and session/backend policy. Put arithmetic that can be checked with small arrays in a dependency-light package. Let adapters supply weights, projections, activation choice, and biases. Keep scheduling, retained state, device selection, and residency at their existing owners.
 
-This package is the first production slice of that structure, tracked in [#13435](https://github.com/anthony-chaudhary/trantor/issues/13435).
+This package is the first production slice of that structure, tracked in [#13435](https://github.com/firstfoundation-labs/trantor/issues/13435).
 
 ## One change, three adapters
 

@@ -1,0 +1,31 @@
+Describe how a library can organize a weekend book exchange for families without requiring anyone to register in advance.
+Explain why the sky looks red at sunset in words that a curious eight year old could understand.
+Write a short thank you note to a colleague who helped me finish a difficult task before the deadline.
+A train leaves the station at nine in the morning and travels for three hours without stopping. When does it arrive?
+Compare a linked list with a dynamic array for storing and editing an ordered list of customer names.
+Summarize the main argument of a report that says more city trees lead to cooler streets and cleaner air.
+Translate this sentence into Spanish using the informal second person when you see the red house turn left.
+Create a shopping list for three people who want to make a simple vegetable soup and a fresh salad.
+What is the difference between energy and power when comparing two light bulbs that run for different amounts of time?
+Suggest a way to remember the order of the planets using a sentence where each word starts with the right letter.
+Draft an agenda for a half hour team meeting to decide which two improvements to deliver by the end of the month.
+Convert the following list of measurements from meters to centimeters and sort them in increasing order without rounding the values.
+How can I check whether a file has changed since yesterday using only the standard library in the Go programming language?
+Imagine a museum on the surface of the moon and describe the first object a visitor would notice after entering the lobby.
+Find the smallest positive integer that is divisible by each number from one through ten and show how to verify the answer.
+Give two examples of how a change in rainfall could affect the soil and the growth of crops on a small farm.
+Plan a walking tour of an imaginary village that starts at the clock tower and returns there before sunset.
+Identify the verb and its subject in this sentence about a small dog that moved from the city to the countryside.
+When should a software project use a queue instead of a stack for keeping track of work that arrives throughout the day?
+Offer feedback on the clarity of a slide that puts five different line charts on a single page with a shared legend.
+Design a simple game for practicing addition with a pack of cards and describe how players take turns and keep score.
+List the steps of the water cycle in order and explain which parts are driven by heat from the sun.
+Which kinds of data are best displayed in a scatter plot and which are easier to understand in a bar chart?
+Construct a regular expression for a product code consisting of three capital letters followed by exactly four decimal digits and a dash.
+Help me choose a title for an illustrated guide to wildflowers that grow along the coast and bloom in early spring.
+Calculate the average number of pages read per day if the book has two hundred pages and takes five days to finish.
+Think of a question a reader might ask after hearing that the local park will soon have a new community garden.
+Show how to use a map in Go to count occurrences of each word in a sentence while ignoring case and punctuation.
+Invent a name and a brief story for a small cafe that serves breakfast on a floating platform near an island.
+Why do shadows change their length and direction as the sun moves across the sky during a clear summer day?
+Outline a method for testing a function that merges two sorted lists while preserving duplicate values and handling empty inputs.

@@ -472,6 +472,10 @@ func qwen4MoeGDNBatch(st *Qwen4MoeGDNLayerState, p *Qwen4MoeGDNLayerParams, x []
 			}
 		}
 		core := coreAll[r*vDim : (r+1)*vDim]
+		if p.cpuRows {
+			qwen4CPURecurrent(st, p, qNorm, kNorm, convOut[2*kDim:], z, b, a, core, repeat, eps)
+			continue
+		}
 		for h := 0; h < p.NumVHeads; h++ {
 			kh := h / repeat
 			if p.TiledVHeads && p.NumKHeads > 0 {

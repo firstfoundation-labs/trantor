@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"firstfoundation.si/trantor/internal/compute/v41offload"
 )
 
 var (
@@ -37,6 +39,7 @@ const (
 )
 
 type V41HotReloadRequest struct {
+	Name                   string  `json:"name,omitempty"`
 	Op                     string  `json:"op"`
 	SourcePath             string  `json:"source_path,omitempty"`
 	SourceCode             string  `json:"source_code,omitempty"`
@@ -98,10 +101,39 @@ type V41HotReloadEvalResult struct {
 	Reason         string
 }
 
+type V41HotReloadBatchRequest struct {
+	Op                     string                `json:"op,omitempty"`
+	ApplyWinner            bool                  `json:"apply_winner,omitempty"`
+	RollbackOnRegression   bool                  `json:"rollback_on_regression,omitempty"`
+	RegressionTolerancePct float64               `json:"regression_tolerance_pct,omitempty"`
+	Candidates             []V41HotReloadRequest `json:"candidates"`
+}
+
+type V41HotReloadBatchCandidateResult struct {
+	Index   int                 `json:"index"`
+	Name    string              `json:"name,omitempty"`
+	Receipt V41HotReloadReceipt `json:"receipt"`
+	Error   string              `json:"error,omitempty"`
+	Winner  bool                `json:"winner,omitempty"`
+}
+
+type V41HotReloadBatchReceipt struct {
+	Op          string                             `json:"op"`
+	Evaluated   int                                `json:"evaluated"`
+	ParityClean int                                `json:"parity_clean"`
+	Applied     bool                               `json:"applied"`
+	WinnerIndex int                                `json:"winner_index"`
+	Winner      *V41HotReloadReceipt               `json:"winner,omitempty"`
+	Results     []V41HotReloadBatchCandidateResult `json:"results"`
+	Reason      string                             `json:"reason,omitempty"`
+}
+
 type v41HRBackend interface {
 	available() bool
 	compileNVRTC(src []byte, arch string) ([]byte, error)
-	loadPTX(slot int, ptx []byte, symbol string, gridDim, blockDim, sharedMemBytes int) error
+	stagePTX(slot int, ptx []byte, symbol string, gridDim, blockDim, sharedMemBytes int) error
+	commitStaged(slot int) error
+	discardStaged(slot int) error
 	unload(slot int) error
 	launches(slot int) uint64
 	graphGeneration() uint64
@@ -374,8 +406,7 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 		prevGen = prev.generation
 	}
 
-	swapStart := time.Now()
-	if err := m.backend.loadPTX(slot, ptx, symbol, gridDim, blockDim, req.SharedMemBytes); err != nil {
+	if err := m.backend.stagePTX(slot, ptx, symbol, gridDim, blockDim, req.SharedMemBytes); err != nil {
 		return V41HotReloadReceipt{
 			Op:                 canonicalOp,
 			Symbol:             symbol,
@@ -387,11 +418,10 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 			Reason:             err.Error(),
 		}, err
 	}
-	swapMs := float64(time.Since(swapStart).Microseconds()) / 1000.0
 
 	evalRes, evalErr := m.backend.evalParityAndBench(ctx, slot, req)
 	if evalErr != nil {
-		m.restoreLocked(slot, prev)
+		_ = m.backend.discardStaged(slot)
 		return V41HotReloadReceipt{
 			Op:                 canonicalOp,
 			Symbol:             symbol,
@@ -400,16 +430,19 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 			Status:             "rejected",
 			ArtifactDigest:     digest,
 			CompileMs:          compileMs,
-			SwapMs:             swapMs,
 			Reason:             evalErr.Error(),
 		}, evalErr
 	}
 
-	if req.parityEnabled() && evalRes.ParityChecked && !evalRes.ParityPassed {
-		m.restoreLocked(slot, prev)
+	if req.parityEnabled() && (!evalRes.ParityChecked || !evalRes.ParityPassed) {
+		_ = m.backend.discardStaged(slot)
 		reason := evalRes.Reason
 		if reason == "" {
-			reason = fmt.Sprintf("parity failed: max_abs_diff=%g > tol=%g", evalRes.MaxAbsDiff, req.parityTolerance())
+			if !evalRes.ParityChecked {
+				reason = "parity verification requested but not executed"
+			} else {
+				reason = fmt.Sprintf("parity failed: max_abs_diff=%g > tol=%g", evalRes.MaxAbsDiff, req.parityTolerance())
+			}
 		}
 		return V41HotReloadReceipt{
 			Op:                 canonicalOp,
@@ -419,9 +452,8 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 			Status:             "rejected",
 			ArtifactDigest:     digest,
 			CompileMs:          compileMs,
-			SwapMs:             swapMs,
 			BaselineCached:     evalRes.BaselineCached,
-			ParityChecked:      true,
+			ParityChecked:      evalRes.ParityChecked,
 			ParityPassed:       false,
 			MaxAbsDiff:         evalRes.MaxAbsDiff,
 			BaselineUs:         evalRes.BaselineUs,
@@ -437,7 +469,7 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 	if req.RollbackOnRegression && evalRes.BaselineUs > 0 && evalRes.SwappedUs > 0 {
 		limitUs := evalRes.BaselineUs * (1.0 + req.regressionTolerancePct()/100.0)
 		if evalRes.SwappedUs > limitUs {
-			m.restoreLocked(slot, prev)
+			_ = m.backend.discardStaged(slot)
 			reason := fmt.Sprintf("regression rollback: swapped=%.3fus > limit=%.3fus (baseline=%.3fus, tol=%.2f%%)",
 				evalRes.SwappedUs, limitUs, evalRes.BaselineUs, req.regressionTolerancePct())
 			return V41HotReloadReceipt{
@@ -448,7 +480,6 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 				Status:             "rolled_back",
 				ArtifactDigest:     digest,
 				CompileMs:          compileMs,
-				SwapMs:             swapMs,
 				BaselineCached:     evalRes.BaselineCached,
 				ParityChecked:      evalRes.ParityChecked,
 				ParityPassed:       evalRes.ParityPassed,
@@ -460,6 +491,22 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 			}, errors.New(reason)
 		}
 	}
+
+	swapStart := time.Now()
+	if err := m.backend.commitStaged(slot); err != nil {
+		_ = m.backend.discardStaged(slot)
+		return V41HotReloadReceipt{
+			Op:                 canonicalOp,
+			Symbol:             symbol,
+			Generation:         prevGen,
+			PreviousGeneration: prevGen,
+			Status:             "rejected",
+			ArtifactDigest:     digest,
+			CompileMs:          compileMs,
+			Reason:             err.Error(),
+		}, err
+	}
+	swapMs := float64(time.Since(swapStart).Microseconds()) / 1000.0
 
 	m.nextGen[slot]++
 	newGen := m.nextGen[slot]
@@ -503,21 +550,273 @@ func (m *v41HRManager) reload(ctx context.Context, req V41HotReloadRequest) (V41
 	}, nil
 }
 
-func (m *v41HRManager) restoreLocked(slot int, prev *v41HRSlotEntry) {
-	if prev == nil {
-		_ = m.backend.unload(slot)
-		m.active[slot] = nil
-		m.setSlotActiveBit(slot, false)
-		return
+func HotReloadV41KernelBatch(ctx context.Context, req V41HotReloadBatchRequest) (V41HotReloadBatchReceipt, error) {
+	return defaultV41HRManager.reloadBatch(ctx, req)
+}
+
+func (m *v41HRManager) reloadBatch(ctx context.Context, req V41HotReloadBatchRequest) (V41HotReloadBatchReceipt, error) {
+	if len(req.Candidates) == 0 {
+		err := errors.New("reload-batch requires at least one candidate")
+		return V41HotReloadBatchReceipt{Op: req.Op, WinnerIndex: -1, Reason: err.Error()}, err
 	}
-	if err := m.backend.loadPTX(slot, prev.ptx, prev.symbol, prev.gridDim, prev.blockDim, prev.sharedMemBytes); err == nil {
-		m.active[slot] = prev
-		m.setSlotActiveBit(slot, true)
-		return
+	batchOp := strings.TrimSpace(req.Op)
+	if batchOp == "" {
+		batchOp = strings.TrimSpace(req.Candidates[0].Op)
 	}
-	_ = m.backend.unload(slot)
-	m.active[slot] = nil
-	m.setSlotActiveBit(slot, false)
+	slot, canonicalOp, err := ParseV41HotReloadSlot(batchOp)
+	if err != nil {
+		return V41HotReloadBatchReceipt{Op: batchOp, WinnerIndex: -1, Reason: err.Error()}, err
+	}
+	spec := v41HRSlotSpecs[slot]
+
+	m.mu.Lock()
+	backend := m.backend
+	m.mu.Unlock()
+	if backend == nil || !backend.available() {
+		return V41HotReloadBatchReceipt{Op: canonicalOp, WinnerIndex: -1, Reason: ErrV41HotReloadUnavailable.Error()}, ErrV41HotReloadUnavailable
+	}
+
+	type preparedCand struct {
+		req            V41HotReloadRequest
+		symbol         string
+		gridDim        int
+		blockDim       int
+		sharedMemBytes int
+		ptx            []byte
+		digest         string
+		compileMs      float64
+		prepErr        error
+	}
+
+	prepared := make([]preparedCand, len(req.Candidates))
+	for i, c := range req.Candidates {
+		if strings.TrimSpace(c.Op) == "" {
+			c.Op = canonicalOp
+		}
+		if !c.RollbackOnRegression && req.RollbackOnRegression {
+			c.RollbackOnRegression = true
+		}
+		if c.RegressionTolerancePct <= 0 && req.RegressionTolerancePct > 0 {
+			c.RegressionTolerancePct = req.RegressionTolerancePct
+		}
+		cSlot, _, cErr := ParseV41HotReloadSlot(c.Op)
+		if cErr != nil {
+			prepared[i] = preparedCand{req: c, prepErr: cErr}
+			continue
+		}
+		if cSlot != slot {
+			prepared[i] = preparedCand{req: c, prepErr: fmt.Errorf("candidate %d op %q does not match batch op %q", i, c.Op, canonicalOp)}
+			continue
+		}
+		sym := strings.TrimSpace(c.Symbol)
+		if sym == "" {
+			sym = spec.defaultSymbol
+		}
+		gridDim := c.GridDim
+		if gridDim <= 0 {
+			gridDim = spec.defaultGridDim
+		}
+		blockDim := c.BlockDim
+		if blockDim <= 0 {
+			blockDim = spec.defaultBlock
+		}
+		if blockDim < 32 || blockDim > 1024 {
+			prepared[i] = preparedCand{req: c, symbol: sym, prepErr: fmt.Errorf("invalid block_dim %d (must be 32..1024)", blockDim)}
+			continue
+		}
+		if c.SharedMemBytes < 0 {
+			prepared[i] = preparedCand{req: c, symbol: sym, prepErr: fmt.Errorf("invalid shared_mem_bytes %d", c.SharedMemBytes)}
+			continue
+		}
+		compileStart := time.Now()
+		ptx, compErr := m.resolvePTX(ctx, backend, c)
+		compileMs := float64(time.Since(compileStart).Microseconds()) / 1000.0
+		if compErr != nil {
+			prepared[i] = preparedCand{req: c, symbol: sym, compileMs: compileMs, prepErr: compErr}
+			continue
+		}
+		prepared[i] = preparedCand{
+			req:            c,
+			symbol:         sym,
+			gridDim:        gridDim,
+			blockDim:       blockDim,
+			sharedMemBytes: c.SharedMemBytes,
+			ptx:            ptx,
+			digest:         v41SHA256Digest(ptx),
+			compileMs:      compileMs,
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	prev := m.active[slot]
+	prevGen := 0
+	if prev != nil {
+		prevGen = prev.generation
+	}
+
+	results := make([]V41HotReloadBatchCandidateResult, len(prepared))
+	bestIdx := -1
+	parityClean := 0
+
+	for i, pc := range prepared {
+		res := V41HotReloadBatchCandidateResult{
+			Index: i,
+			Name:  pc.req.Name,
+			Receipt: V41HotReloadReceipt{
+				Op:                 canonicalOp,
+				Symbol:             pc.symbol,
+				Generation:         prevGen,
+				PreviousGeneration: prevGen,
+				ArtifactDigest:     pc.digest,
+				CompileMs:          pc.compileMs,
+			},
+		}
+		if pc.prepErr != nil {
+			res.Receipt.Status = "rejected"
+			res.Receipt.Reason = pc.prepErr.Error()
+			res.Error = pc.prepErr.Error()
+			results[i] = res
+			continue
+		}
+		if err := m.backend.stagePTX(slot, pc.ptx, pc.symbol, pc.gridDim, pc.blockDim, pc.sharedMemBytes); err != nil {
+			res.Receipt.Status = "rejected"
+			res.Receipt.Reason = err.Error()
+			res.Error = err.Error()
+			results[i] = res
+			continue
+		}
+		evalRes, evalErr := m.backend.evalParityAndBench(ctx, slot, pc.req)
+		_ = m.backend.discardStaged(slot)
+		if evalErr != nil {
+			res.Receipt.Status = "rejected"
+			res.Receipt.Reason = evalErr.Error()
+			res.Error = evalErr.Error()
+			results[i] = res
+			continue
+		}
+		res.Receipt.BaselineCached = evalRes.BaselineCached
+		res.Receipt.ParityChecked = evalRes.ParityChecked
+		res.Receipt.ParityPassed = evalRes.ParityPassed
+		res.Receipt.MaxAbsDiff = evalRes.MaxAbsDiff
+		res.Receipt.BaselineUs = evalRes.BaselineUs
+		res.Receipt.SwappedUs = evalRes.SwappedUs
+		if evalRes.BaselineUs > 0 && evalRes.SwappedUs > 0 {
+			res.Receipt.SpeedupX = evalRes.BaselineUs / evalRes.SwappedUs
+		}
+		if pc.req.parityEnabled() && (!evalRes.ParityChecked || !evalRes.ParityPassed) {
+			reason := evalRes.Reason
+			if reason == "" {
+				if !evalRes.ParityChecked {
+					reason = "parity verification requested but not executed"
+				} else {
+					reason = fmt.Sprintf("parity failed: max_abs_diff=%g > tol=%g", evalRes.MaxAbsDiff, pc.req.parityTolerance())
+				}
+			}
+			res.Receipt.ParityPassed = false
+			res.Receipt.Status = "rejected"
+			res.Receipt.Reason = reason
+			res.Error = reason
+			results[i] = res
+			continue
+		}
+		if pc.req.RollbackOnRegression && evalRes.BaselineUs > 0 && evalRes.SwappedUs > 0 {
+			limitUs := evalRes.BaselineUs * (1.0 + pc.req.regressionTolerancePct()/100.0)
+			if evalRes.SwappedUs > limitUs {
+				reason := fmt.Sprintf("regression rejected: swapped=%.3fus > limit=%.3fus (baseline=%.3fus, tol=%.2f%%)",
+					evalRes.SwappedUs, limitUs, evalRes.BaselineUs, pc.req.regressionTolerancePct())
+				res.Receipt.Status = "rejected"
+				res.Receipt.Reason = reason
+				res.Error = reason
+				results[i] = res
+				continue
+			}
+		}
+		res.Receipt.Status = "evaluated"
+		parityClean++
+		results[i] = res
+
+		if bestIdx < 0 {
+			bestIdx = i
+		} else {
+			cur := results[bestIdx].Receipt
+			cand := res.Receipt
+			if cand.SwappedUs > 0 && (cur.SwappedUs <= 0 || cand.SwappedUs < cur.SwappedUs) {
+				bestIdx = i
+			} else if cand.SwappedUs <= 0 && cur.SwappedUs <= 0 && cand.SpeedupX > cur.SpeedupX {
+				bestIdx = i
+			}
+		}
+	}
+
+	batch := V41HotReloadBatchReceipt{
+		Op:          canonicalOp,
+		Evaluated:   len(prepared),
+		ParityClean: parityClean,
+		WinnerIndex: bestIdx,
+		Results:     results,
+	}
+
+	if bestIdx < 0 {
+		batch.Reason = "no candidate passed parity and regression gates"
+		if req.ApplyWinner {
+			return batch, errors.New(batch.Reason)
+		}
+		return batch, nil
+	}
+
+	results[bestIdx].Winner = true
+	if !req.ApplyWinner {
+		w := results[bestIdx].Receipt
+		batch.Winner = &w
+		return batch, nil
+	}
+
+	win := prepared[bestIdx]
+	if err := m.backend.stagePTX(slot, win.ptx, win.symbol, win.gridDim, win.blockDim, win.sharedMemBytes); err != nil {
+		batch.Reason = err.Error()
+		return batch, err
+	}
+	swapStart := time.Now()
+	if err := m.backend.commitStaged(slot); err != nil {
+		_ = m.backend.discardStaged(slot)
+		batch.Reason = err.Error()
+		return batch, err
+	}
+	swapMs := float64(time.Since(swapStart).Microseconds()) / 1000.0
+
+	m.nextGen[slot]++
+	newGen := m.nextGen[slot]
+	ptxCopy := append([]byte(nil), win.ptx...)
+	entry := &v41HRSlotEntry{
+		generation:     newGen,
+		ptx:            ptxCopy,
+		symbol:         win.symbol,
+		gridDim:        win.gridDim,
+		blockDim:       win.blockDim,
+		sharedMemBytes: win.sharedMemBytes,
+		digest:         win.digest,
+		compileMs:      win.compileMs,
+	}
+	m.active[slot] = entry
+	m.history[slot] = append(m.history[slot], entry)
+	m.setSlotActiveBit(slot, true)
+	graphGen := m.graphGen.Add(1)
+	if bg := m.backend.graphGeneration(); bg > graphGen {
+		graphGen = bg
+	}
+
+	results[bestIdx].Receipt.Generation = newGen
+	results[bestIdx].Receipt.PreviousGeneration = prevGen
+	results[bestIdx].Receipt.GraphGeneration = graphGen
+	results[bestIdx].Receipt.Status = "applied"
+	results[bestIdx].Receipt.SwapMs = swapMs
+	results[bestIdx].Receipt.Launches = m.backend.launches(slot)
+	w := results[bestIdx].Receipt
+	batch.Applied = true
+	batch.Winner = &w
+	return batch, nil
 }
 
 func RollbackV41Kernel(ctx context.Context, op string, targetGeneration int) (V41HotReloadReceipt, error) {
@@ -574,7 +873,11 @@ func (m *v41HRManager) rollback(_ context.Context, op string, targetGeneration i
 	}
 
 	swapStart := time.Now()
-	if err := m.backend.loadPTX(slot, target.ptx, target.symbol, target.gridDim, target.blockDim, target.sharedMemBytes); err != nil {
+	if err := m.backend.stagePTX(slot, target.ptx, target.symbol, target.gridDim, target.blockDim, target.sharedMemBytes); err != nil {
+		return V41HotReloadReceipt{Op: canonicalOp, Generation: prevGen, PreviousGeneration: prevGen, Status: "rollback_failed", Reason: err.Error()}, err
+	}
+	if err := m.backend.commitStaged(slot); err != nil {
+		_ = m.backend.discardStaged(slot)
 		return V41HotReloadReceipt{Op: canonicalOp, Generation: prevGen, PreviousGeneration: prevGen, Status: "rollback_failed", Reason: err.Error()}, err
 	}
 	swapMs := float64(time.Since(swapStart).Microseconds()) / 1000.0
@@ -785,7 +1088,9 @@ func RegisterV41HotReloadRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("/v1/trantor/v41/components", HandleV41ComponentsStatus)
 	mux.HandleFunc("/v1/trantor/v41/components/reload", HandleV41ComponentsReload)
+	mux.HandleFunc("/v1/trantor/v41/components/reload-batch", HandleV41ComponentsReloadBatch)
 	mux.HandleFunc("/v1/trantor/v41/components/rollback", HandleV41ComponentsRollback)
+	mux.HandleFunc("/v1/trantor/v41/offload", HandleV41OffloadTuning)
 }
 
 func HandleV41ComponentsStatus(w http.ResponseWriter, r *http.Request) {
@@ -844,6 +1149,48 @@ func HandleV41ComponentsReload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func HandleV41ComponentsReloadBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var raw json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	var env V41ComponentReloadRequest
+	_ = json.Unmarshal(raw, &env)
+	var req V41HotReloadBatchRequest
+	if strings.TrimSpace(env.ComponentID) != "" {
+		cid := strings.TrimSpace(env.ComponentID)
+		if cid != "cuda-kernel" && cid != "v41-cuda-kernel" {
+			http.Error(w, fmt.Sprintf("unsupported component_id %q", cid), http.StatusBadRequest)
+			return
+		}
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			http.Error(w, "invalid payload: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	} else {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			http.Error(w, "invalid batch request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	receipt, err := HotReloadV41KernelBatch(r.Context(), req)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":   err.Error(),
+			"receipt": receipt,
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(receipt)
+}
+
 func HandleV41ComponentsRollback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -882,4 +1229,68 @@ func HandleV41ComponentsRollback(w http.ResponseWriter, r *http.Request) {
 		Digest:      receipt.ArtifactDigest,
 		Receipt:     receipt,
 	})
+}
+
+type V41OffloadStatusResponse struct {
+	Active    bool                           `json:"active"`
+	Tuning    v41offload.OffloadTuning       `json:"tuning"`
+	Telemetry v41offload.ControllerTelemetry `json:"telemetry"`
+}
+
+type V41OffloadReloadResponse struct {
+	Active     bool                           `json:"active"`
+	Reloaded   bool                           `json:"reloaded"`
+	Generation uint64                         `json:"generation"`
+	Previous   v41offload.OffloadTuning       `json:"previous"`
+	Current    v41offload.OffloadTuning       `json:"current"`
+	Telemetry  v41offload.ControllerTelemetry `json:"telemetry"`
+}
+
+func HandleV41OffloadTuning(w http.ResponseWriter, r *http.Request) {
+	ctrl := v41offload.ActiveController()
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		if ctrl == nil {
+			_ = json.NewEncoder(w).Encode(V41OffloadStatusResponse{Active: false})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(V41OffloadStatusResponse{
+			Active:    true,
+			Tuning:    ctrl.Tuning(),
+			Telemetry: ctrl.Telemetry(),
+		})
+	case http.MethodPost:
+		w.Header().Set("Content-Type", "application/json")
+		if ctrl == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"active": false,
+				"error":  "v41 tiered offload controller not active",
+			})
+			return
+		}
+		var patch v41offload.OffloadTuningPatch
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid json: " + err.Error()})
+			return
+		}
+		if patch.MaxPromotesPerLayer != nil && *patch.MaxPromotesPerLayer < 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "max_promotes_per_layer must be >= 0"})
+			return
+		}
+		prev, cur, gen := ctrl.UpdateTuning(patch)
+		_ = json.NewEncoder(w).Encode(V41OffloadReloadResponse{
+			Active:     true,
+			Reloaded:   true,
+			Generation: gen,
+			Previous:   prev,
+			Current:    cur,
+			Telemetry:  ctrl.Telemetry(),
+		})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }

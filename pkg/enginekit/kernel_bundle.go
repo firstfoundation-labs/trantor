@@ -3,6 +3,7 @@ package enginekit
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,9 @@ import (
 const (
 	KernelBundleSchema                = "trantor.engine.kernel_bundle/v1alpha1"
 	BundleReceiptSchema               = "trantor.engine.bundle_receipt/v1alpha1"
+	KVEpochSchemaV3                   = "kv-epoch/v3"
+	KVEpochStateContractSchemaV1      = "state-contract/v1"
+	StudyLayerPlanSchemaV1            = "trantor.tir/study-layerplan/v1"
 	defaultBundleMaxLogitKL           = 1e-3
 	defaultBundleMaxProbeLatencyRatio = 1.02
 	defaultBundleWarmPoolSize         = 8
@@ -36,33 +41,314 @@ var forbiddenPTXCDPSymbols = []string{
 	"cudaStreamCreateWithFlags",
 }
 
+// CompilerProvenance records compiler-agnostic build identity for a kernel artifact or bundle.
+type CompilerProvenance struct {
+	Compiler       string   `json:"compiler"`
+	Version        string   `json:"version,omitempty"`
+	TargetArch     string   `json:"target_arch,omitempty"`
+	ArtifactFormat string   `json:"artifact_format,omitempty"`
+	Flags          []string `json:"flags,omitempty"`
+	FlagsDigest    string   `json:"flags_digest,omitempty"`
+	SourceDigest   string   `json:"source_digest,omitempty"`
+	CacheHit       bool     `json:"cache_hit,omitempty"`
+}
+
+func (c *CompilerProvenance) UnmarshalJSON(data []byte) error {
+	type compilerAlias struct {
+		Compiler       string   `json:"compiler"`
+		Toolchain      string   `json:"toolchain"`
+		Version        string   `json:"version,omitempty"`
+		TargetArch     string   `json:"target_arch,omitempty"`
+		TargetISA      string   `json:"target_isa,omitempty"`
+		ArtifactFormat string   `json:"artifact_format,omitempty"`
+		IRFormat       string   `json:"ir_format,omitempty"`
+		Flags          []string `json:"flags,omitempty"`
+		FlagsDigest    string   `json:"flags_digest,omitempty"`
+		SourceDigest   string   `json:"source_digest,omitempty"`
+		CacheHit       bool     `json:"cache_hit,omitempty"`
+	}
+	var aux compilerAlias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.Compiler = aux.Compiler
+	if strings.TrimSpace(c.Compiler) == "" {
+		c.Compiler = aux.Toolchain
+	}
+	c.Version = aux.Version
+	c.TargetArch = aux.TargetArch
+	if strings.TrimSpace(c.TargetArch) == "" {
+		c.TargetArch = aux.TargetISA
+	}
+	c.ArtifactFormat = aux.ArtifactFormat
+	if strings.TrimSpace(c.ArtifactFormat) == "" {
+		c.ArtifactFormat = aux.IRFormat
+	}
+	c.Flags = aux.Flags
+	c.FlagsDigest = aux.FlagsDigest
+	c.SourceDigest = aux.SourceDigest
+	c.CacheHit = aux.CacheHit
+	return nil
+}
+
+func ComputeEffectiveConfigDigest(driver *DriverProvenance, compiler *CompilerProvenance) string {
+	if driver == nil && compiler == nil {
+		return ""
+	}
+	type canonicalCompiler struct {
+		Compiler       string `json:"compiler,omitempty"`
+		Version        string `json:"version,omitempty"`
+		TargetArch     string `json:"target_arch,omitempty"`
+		ArtifactFormat string `json:"artifact_format,omitempty"`
+		FlagsDigest    string `json:"flags_digest,omitempty"`
+		SourceDigest   string `json:"source_digest,omitempty"`
+	}
+	type canonicalDriver struct {
+		Implementation DriverImplementation `json:"implementation"`
+		ModuleName     string               `json:"module_name,omitempty"`
+		DriverVersion  string               `json:"driver_version,omitempty"`
+		KernelRelease  string               `json:"kernel_release,omitempty"`
+		ModuleSHA256   string               `json:"module_sha256,omitempty"`
+		GSPMode        string               `json:"gsp_mode,omitempty"`
+		GSPFirmwareVer string               `json:"gsp_firmware_ver,omitempty"`
+		UVMBridgeABI   string               `json:"uvm_bridge_abi,omitempty"`
+		KernelTainted  bool                 `json:"kernel_tainted"`
+		StockClocks    bool                 `json:"stock_clocks"`
+		Flags          map[string]string    `json:"flags,omitempty"`
+	}
+	type canonicalEnvelope struct {
+		Driver   *canonicalDriver   `json:"driver,omitempty"`
+		Compiler *canonicalCompiler `json:"compiler,omitempty"`
+	}
+	var env canonicalEnvelope
+	if driver != nil {
+		d := canonicalDriver{
+			Implementation: driver.Implementation,
+			ModuleName:     strings.TrimSpace(driver.ModuleName),
+			DriverVersion:  strings.TrimSpace(driver.DriverVersion),
+			KernelRelease:  strings.TrimSpace(driver.KernelRelease),
+			ModuleSHA256:   strings.TrimSpace(driver.ModuleSHA256),
+			GSPMode:        strings.TrimSpace(driver.GSPMode),
+			GSPFirmwareVer: strings.TrimSpace(driver.GSPFirmwareVer),
+			UVMBridgeABI:   strings.TrimSpace(driver.UVMBridgeABI),
+			KernelTainted:  driver.KernelTainted,
+			StockClocks:    driver.StockClocks,
+			Flags:          maps.Clone(driver.Flags),
+		}
+		env.Driver = &d
+	}
+	if compiler != nil {
+		flagsDigest := strings.TrimSpace(compiler.FlagsDigest)
+		if flagsDigest == "" && len(compiler.Flags) > 0 {
+			flagsDigest = compiler.ComputeFlagsDigest()
+		}
+		c := canonicalCompiler{
+			Compiler:       strings.TrimSpace(compiler.Compiler),
+			Version:        strings.TrimSpace(compiler.Version),
+			TargetArch:     strings.TrimSpace(compiler.TargetArch),
+			ArtifactFormat: strings.TrimSpace(compiler.ArtifactFormat),
+			FlagsDigest:    flagsDigest,
+			SourceDigest:   strings.TrimSpace(compiler.SourceDigest),
+		}
+		env.Compiler = &c
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return ""
+	}
+	if canon, cErr := CanonicalizeJSON(raw); cErr == nil {
+		raw = canon
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ComputeFlagsDigest returns the canonical sha256 digest of the compiler flags.
+func (c CompilerProvenance) ComputeFlagsDigest() string {
+	if len(c.Flags) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, f := range c.Flags {
+		h.Write([]byte(f))
+		h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// ValidateCompilerProvenance validates a non-nil CompilerProvenance declaration.
+func ValidateCompilerProvenance(cp CompilerProvenance) error {
+	if strings.TrimSpace(cp.Compiler) == "" {
+		return &Error{Code: CodeInvalid, Op: "bundle.compiler_provenance", Err: errors.New("compiler name is required")}
+	}
+	return nil
+}
+
+func cloneCompilerProvenance(cp *CompilerProvenance) *CompilerProvenance {
+	if cp == nil {
+		return nil
+	}
+	out := *cp
+	out.Flags = slices.Clone(cp.Flags)
+	return &out
+}
+
+func effectiveBundleCompiler(bundle KernelBundle) *CompilerProvenance {
+	if bundle.Compiler != nil {
+		cp := cloneCompilerProvenance(bundle.Compiler)
+		if cp.FlagsDigest == "" && len(cp.Flags) > 0 {
+			cp.FlagsDigest = cp.ComputeFlagsDigest()
+		}
+		return cp
+	}
+	for _, op := range bundle.Ops {
+		if op.Compiler != nil {
+			cp := cloneCompilerProvenance(op.Compiler)
+			if cp.FlagsDigest == "" && len(cp.Flags) > 0 {
+				cp.FlagsDigest = cp.ComputeFlagsDigest()
+			}
+			return cp
+		}
+	}
+	return nil
+}
+
+// KVEpochStateContract mirrors trantor-tir StateContractBinding over JSON/struct seams.
+type KVEpochStateContract struct {
+	ProducerID               string `json:"producer_id,omitempty"`
+	RetentionBound           string `json:"retention_bound,omitempty"`
+	RecoverabilityClass      string `json:"recoverability_class,omitempty"`
+	PrefillDecodeStateDigest string `json:"prefill_decode_state_digest,omitempty"`
+}
+
+func (s KVEpochStateContract) IsZero() bool {
+	return s.ProducerID == "" && s.RetentionBound == "" && s.RecoverabilityClass == "" && s.PrefillDecodeStateDigest == ""
+}
+
+// KVEpochKeyV3 is the 16-tuple length-prefixed cache/epoch identity key matching trantor-tir kv-epoch/v3.
+type KVEpochKeyV3 struct {
+	SchemaVersion           string               `json:"schema_version"`
+	ModelSHA                string               `json:"model_sha"`
+	WeightQuant             string               `json:"weight_quant"`
+	KVLayoutSHA             string               `json:"kv_layout_sha"`
+	PageBlockSize           int                  `json:"page_block_size"`
+	TokSHA                  string               `json:"tok_sha"`
+	RoPECfg                 string               `json:"rope_cfg"`
+	AttnWindowCfg           string               `json:"attn_window_cfg"`
+	GDNSnapshotStride       int                  `json:"gdn_snapshot_stride"`
+	RecurrentStateLayoutSHA string               `json:"recurrent_state_layout_sha"`
+	TIRSlotDigest           string               `json:"tir_slot_digest"`
+	TenantID                string               `json:"tenant_id"`
+	SWAInclusiveBound       bool                 `json:"swa_inclusive_bound"`
+	QuantScalePolicy        string               `json:"quant_scale_policy"`
+	AdapterDigest           string               `json:"adapter_digest"`
+	PrefixPolicy            string               `json:"prefix_policy"`
+	StateContract           KVEpochStateContract `json:"state_contract,omitzero"`
+}
+
+func (k KVEpochKeyV3) CanonicalSHA256() string {
+	schema := k.SchemaVersion
+	if schema == "" {
+		schema = KVEpochSchemaV3
+	}
+	fields := [16]string{
+		schema,
+		k.ModelSHA,
+		k.WeightQuant,
+		k.KVLayoutSHA,
+		strconv.Itoa(k.PageBlockSize),
+		k.TokSHA,
+		k.RoPECfg,
+		k.AttnWindowCfg,
+		strconv.Itoa(k.GDNSnapshotStride),
+		k.RecurrentStateLayoutSHA,
+		k.TIRSlotDigest,
+		k.TenantID,
+		strconv.FormatBool(k.SWAInclusiveBound),
+		k.QuantScalePolicy,
+		k.AdapterDigest,
+		k.PrefixPolicy,
+	}
+	h := sha256.New()
+	var lenBuf [4]byte
+	for _, f := range fields {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(f)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(f))
+	}
+	if !k.StateContract.IsZero() {
+		ext := [5]string{
+			KVEpochStateContractSchemaV1,
+			k.StateContract.ProducerID,
+			k.StateContract.RetentionBound,
+			k.StateContract.RecoverabilityClass,
+			k.StateContract.PrefillDecodeStateDigest,
+		}
+		for _, f := range ext {
+			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(f)))
+			h.Write(lenBuf[:])
+			h.Write([]byte(f))
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
 // KernelBundleOp describes one fused or single-slot kernel entry inside a bundle.
 type KernelBundleOp struct {
-	Slot         string            `json:"slot"`
-	Replaces     []string          `json:"replaces,omitempty"`
-	Entry        string            `json:"entry,omitempty"`
-	SourcePath   string            `json:"source_path,omitempty"`
-	PTXPath      string            `json:"ptx_path,omitempty"`
-	PTX          []byte            `json:"ptx,omitempty"`
-	PTXText      string            `json:"ptx_text,omitempty"`
-	Params       map[string]string `json:"params,omitempty"`
-	ExpectedArgs int               `json:"expected_args,omitempty"`
+	Slot         string              `json:"slot"`
+	Replaces     []string            `json:"replaces,omitempty"`
+	LayerMask    *int32              `json:"layer_mask,omitempty"`
+	Entry        string              `json:"entry,omitempty"`
+	SourcePath   string              `json:"source_path,omitempty"`
+	PTXPath      string              `json:"ptx_path,omitempty"`
+	PTX          []byte              `json:"ptx,omitempty"`
+	PTXText      string              `json:"ptx_text,omitempty"`
+	Params       map[string]string   `json:"params,omitempty"`
+	ExpectedArgs int                 `json:"expected_args,omitempty"`
+	Compiler     *CompilerProvenance `json:"compiler,omitempty"`
+}
+
+// EffectiveLayerMask returns -1 (all decoder layers) when LayerMask is unset, or the targeted layer index.
+func (op KernelBundleOp) EffectiveLayerMask() int32 {
+	if op.LayerMask == nil {
+		return -1
+	}
+	return *op.LayerMask
 }
 
 // KernelBundle declares an atomic multi-op kernel replacement with verification gates.
 type KernelBundle struct {
-	Schema               string           `json:"schema"`
-	ID                   string           `json:"id"`
-	Version              string           `json:"version,omitempty"`
-	Description          string           `json:"description,omitempty"`
-	Ops                  []KernelBundleOp `json:"ops"`
-	MaxLogitKL           float64          `json:"max_logit_kl,omitempty"`
-	MaxAbsDiff           float64          `json:"max_abs_diff,omitempty"`
-	MaxProbeLatencyRatio float64          `json:"max_probe_latency_ratio,omitempty"`
-	VerifyPTXABI         bool             `json:"verify_ptx_abi,omitempty"`
-	Canary               CanaryConfig     `json:"canary,omitempty"`
-	Cyber                *CyberPolicy     `json:"cyber,omitempty"`
-	DryRun               bool             `json:"dry_run,omitempty"`
+	Schema               string              `json:"schema"`
+	ID                   string              `json:"id"`
+	Version              string              `json:"version,omitempty"`
+	Description          string              `json:"description,omitempty"`
+	ReceiptReferrer      string              `json:"receipt_referrer,omitempty"`
+	KVEpochDigest        string              `json:"kv_epoch_digest,omitempty"`
+	KVEpochKey           *KVEpochKeyV3       `json:"kv_epoch_key,omitempty"`
+	Ops                  []KernelBundleOp    `json:"ops"`
+	MaxLogitKL           float64             `json:"max_logit_kl,omitempty"`
+	MaxAbsDiff           float64             `json:"max_abs_diff,omitempty"`
+	MaxProbeLatencyRatio float64             `json:"max_probe_latency_ratio,omitempty"`
+	VerifyPTXABI         bool                `json:"verify_ptx_abi,omitempty"`
+	SkipImageSlotABI     bool                `json:"skip_image_slot_abi,omitempty"`
+	Canary               CanaryConfig        `json:"canary,omitempty"`
+	Cyber                *CyberPolicy        `json:"cyber,omitempty"`
+	RequiredDriverCaps   *DriverCapabilities `json:"required_driver_caps,omitempty"`
+	Compiler             *CompilerProvenance `json:"compiler,omitempty"`
+	DryRun               bool                `json:"dry_run,omitempty"`
+}
+
+// EffectiveKVEpochDigest returns the canonical KVEpochKeyV3 sha256 digest if present, else KVEpochDigest.
+func (b KernelBundle) EffectiveKVEpochDigest() string {
+	if b.KVEpochKey != nil {
+		return b.KVEpochKey.CanonicalSHA256()
+	}
+	return strings.TrimSpace(b.KVEpochDigest)
+}
+
+// ShouldVerifyImageSlotABI reports whether ABI verification is enforced for bundle staging.
+func (b KernelBundle) ShouldVerifyImageSlotABI() bool {
+	return b.VerifyPTXABI || !b.SkipImageSlotABI
 }
 
 // StagedBundle represents a staged multi-op bundle awaiting parity gate check and activation.
@@ -84,25 +370,28 @@ type KernelBundleStager interface {
 
 // BundleReceipt is a tamper-evident, hash-chained record of a bundle reload or rollback.
 type BundleReceipt struct {
-	Schema             string          `json:"schema"`
-	Seq                uint64          `json:"seq"`
-	PrevReceiptHash    string          `json:"prev_receipt_hash,omitempty"`
-	ReceiptHash        string          `json:"receipt_hash"`
-	BundleID           string          `json:"bundle_id,omitempty"`
-	Status             HotReloadStatus `json:"status"`
-	PreviousGeneration uint64          `json:"previous_generation"`
-	Generation         uint64          `json:"generation"`
-	ArtifactDigest     string          `json:"artifact_digest,omitempty"`
-	ReplacedSlots      []string        `json:"replaced_slots,omitempty"`
-	Parity             ParityReport    `json:"parity"`
-	Baseline           EvalMetrics     `json:"baseline"`
-	Candidate          EvalMetrics     `json:"candidate"`
-	Delta              MetricDelta     `json:"delta"`
-	Canary             *CanaryStatus   `json:"canary,omitempty"`
-	AutoRolledBack     bool            `json:"auto_rolled_back,omitempty"`
-	RollbackLatencyUs  float64         `json:"rollback_latency_us,omitempty"`
-	Reason             string          `json:"reason,omitempty"`
-	Timestamp          string          `json:"timestamp"`
+	Schema                string              `json:"schema"`
+	Seq                   uint64              `json:"seq"`
+	PrevReceiptHash       string              `json:"prev_receipt_hash,omitempty"`
+	ReceiptHash           string              `json:"receipt_hash"`
+	BundleID              string              `json:"bundle_id,omitempty"`
+	Status                HotReloadStatus     `json:"status"`
+	PreviousGeneration    uint64              `json:"previous_generation"`
+	Generation            uint64              `json:"generation"`
+	ArtifactDigest        string              `json:"artifact_digest,omitempty"`
+	ReplacedSlots         []string            `json:"replaced_slots,omitempty"`
+	Parity                ParityReport        `json:"parity"`
+	Baseline              EvalMetrics         `json:"baseline"`
+	Candidate             EvalMetrics         `json:"candidate"`
+	Delta                 MetricDelta         `json:"delta"`
+	Canary                *CanaryStatus       `json:"canary,omitempty"`
+	Driver                *DriverProvenance   `json:"driver,omitempty"`
+	Compiler              *CompilerProvenance `json:"compiler,omitempty"`
+	EffectiveConfigDigest string              `json:"effective_config_digest,omitempty"`
+	AutoRolledBack        bool                `json:"auto_rolled_back,omitempty"`
+	RollbackLatencyUs     float64             `json:"rollback_latency_us,omitempty"`
+	Reason                string              `json:"reason,omitempty"`
+	Timestamp             string              `json:"timestamp"`
 }
 
 // BundleRunnerStatus summarizes active bundle generation, warm pool depth, and canary state.
@@ -167,21 +456,51 @@ func validateKernelBundle(bundle KernelBundle) error {
 	if strings.TrimSpace(bundle.ID) == "" {
 		return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: errors.New("bundle id is required")}
 	}
+	if strings.TrimSpace(bundle.ReceiptReferrer) == "" || !isCanonicalSHA256(bundle.ReceiptReferrer) {
+		return &Error{Code: CodePolicyViolation, Op: "bundle.validate", Err: fmt.Errorf("RECEIPT_REQUIRED: bundle %q receipt_referrer must be a non-empty canonical sha256", bundle.ID)}
+	}
 	if len(bundle.Ops) == 0 {
 		return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: errors.New("bundle must contain at least one op")}
 	}
-	seenSlots := make(map[string]bool, len(bundle.Ops))
+	if strings.TrimSpace(bundle.KVEpochDigest) != "" && !isCanonicalSHA256(bundle.KVEpochDigest) {
+		return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: fmt.Errorf("kv_epoch_digest must be a canonical sha256")}
+	}
+	if bundle.KVEpochKey != nil && strings.TrimSpace(bundle.KVEpochDigest) != "" {
+		want := bundle.KVEpochKey.CanonicalSHA256()
+		if strings.TrimSpace(bundle.KVEpochDigest) != want {
+			return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: fmt.Errorf("kv_epoch_digest %q does not match kv_epoch_key canonical digest %q", bundle.KVEpochDigest, want)}
+		}
+	}
+	type slotLayerKey struct {
+		slot      string
+		layerMask int32
+	}
+	seenSlots := make(map[slotLayerKey]bool, len(bundle.Ops))
 	for i, op := range bundle.Ops {
 		slot := strings.TrimSpace(op.Slot)
 		if slot == "" {
 			return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: fmt.Errorf("ops[%d].slot is required", i)}
 		}
-		if seenSlots[slot] {
-			return &Error{Code: CodeConflict, Op: "bundle.validate", Err: fmt.Errorf("duplicate slot %q in bundle", slot)}
+		if op.LayerMask != nil && *op.LayerMask < -1 {
+			return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: fmt.Errorf("ops[%d].layer_mask must be >= -1", i)}
 		}
-		seenSlots[slot] = true
+		key := slotLayerKey{slot: slot, layerMask: op.EffectiveLayerMask()}
+		if seenSlots[key] {
+			return &Error{Code: CodeConflict, Op: "bundle.validate", Err: fmt.Errorf("duplicate slot %q (layer_mask=%d) in bundle", slot, key.layerMask)}
+		}
+		seenSlots[key] = true
 		if op.ExpectedArgs < 0 {
 			return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: fmt.Errorf("ops[%d].expected_args must be non-negative", i)}
+		}
+		if op.Compiler != nil {
+			if err := ValidateCompilerProvenance(*op.Compiler); err != nil {
+				return err
+			}
+		}
+	}
+	if bundle.Compiler != nil {
+		if err := ValidateCompilerProvenance(*bundle.Compiler); err != nil {
+			return err
 		}
 	}
 	if reason, ok := validateFiniteRange("max_logit_kl", bundle.MaxLogitKL, 0, 0, false); !ok {
@@ -192,6 +511,14 @@ func validateKernelBundle(bundle KernelBundle) error {
 	}
 	if reason, ok := validateFiniteRange("max_probe_latency_ratio", bundle.MaxProbeLatencyRatio, 0, 0, false); !ok {
 		return &Error{Code: CodeInvalid, Op: "bundle.validate", Err: errors.New(reason)}
+	}
+	if err := RejectKernelModuleInBundle(bundle); err != nil {
+		return err
+	}
+	if bundle.RequiredDriverCaps != nil {
+		if err := ValidateDriverCapabilities(*bundle.RequiredDriverCaps); err != nil {
+			return err
+		}
 	}
 	return validateCanaryConfig(bundle.Canary)
 }
@@ -211,6 +538,28 @@ func resolveOpPTXBytes(op KernelBundleOp) ([]byte, error) {
 		return raw, nil
 	}
 	return nil, &Error{Code: CodeInvalid, Op: "bundle.ptx", Err: fmt.Errorf("op %q has no PTX payload or ptx_path", op.Slot)}
+}
+
+// VerifyImageSlotABI validates a compiler-agnostic kernel image (PTX or ELF CUBIN) at the slot ABI seam.
+func VerifyImageSlotABI(image []byte, entry string, expectedArgs int) error {
+	if len(image) == 0 {
+		return &Error{Code: CodeInvalid, Op: "bundle.image_abi", Err: errors.New("empty kernel image payload")}
+	}
+	if len(image) >= 4 && image[0] == 0x7f && image[1] == 'E' && image[2] == 'L' && image[3] == 'F' {
+		if len(image) < 64 {
+			return &Error{Code: CodeInvalid, Op: "bundle.image_abi", Err: errors.New("truncated ELF kernel image")}
+		}
+		if isKernelModuleBytes(image) {
+			return newDriverError(
+				TokenKernelModuleForbiddenInBundle,
+				CodePolicyViolation,
+				"bundle.image_abi",
+				"relocatable ELF (.ko) object is forbidden in kernel bundle",
+			)
+		}
+		return nil
+	}
+	return VerifyPTXSlotABI(image, entry, expectedArgs)
 }
 
 // VerifyPTXSlotABI validates PTX kernel entry parameters against FakSlotArgPack and rejects CDP symbols.
@@ -546,11 +895,18 @@ type slotAdapterGeneration struct {
 	slots      map[string]slotAdapterHandle
 }
 
+type CandidateProber func(ctx context.Context, bundle KernelBundle, handles []StagedKernel) (EvalMetrics, error)
+
+type StagedKernelProber interface {
+	ProbeMetrics() EvalMetrics
+}
+
 // SlotBundleAdapter composes multiple KernelSlotStager slots into an atomic KernelBundleStager.
 type SlotBundleAdapter struct {
 	mu          sync.Mutex
 	slots       map[string]KernelSlotStager
 	baseline    EvalMetrics
+	prober      CandidateProber
 	currentGen  uint64
 	nextGen     uint64
 	activeSlots map[string]slotAdapterHandle
@@ -568,6 +924,13 @@ func NewSlotBundleAdapter(slots map[string]KernelSlotStager, baseline EvalMetric
 		activeSlots: make(map[string]slotAdapterHandle),
 		generations: make(map[uint64]slotAdapterGeneration),
 	}
+}
+
+func (a *SlotBundleAdapter) WithCandidateProber(prober CandidateProber) *SlotBundleAdapter {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.prober = prober
+	return a
 }
 
 func (a *SlotBundleAdapter) lookupSlot(name string) (KernelSlotStager, bool) {
@@ -597,6 +960,9 @@ func (a *SlotBundleAdapter) StageBundle(ctx context.Context, bundle KernelBundle
 	if len(bundle.Ops) == 0 {
 		return nil, &Error{Code: CodeInvalid, Op: "bundle.stage", Err: errors.New("bundle has no ops")}
 	}
+	if err := RejectKernelModuleInBundle(bundle); err != nil {
+		return nil, err
+	}
 
 	stagedHandles := make([]slotAdapterHandle, 0, len(bundle.Ops))
 	parities := make([]KernelSlotParity, 0, len(bundle.Ops))
@@ -619,9 +985,19 @@ func (a *SlotBundleAdapter) StageBundle(ctx context.Context, bundle KernelBundle
 			discardStaged()
 			return nil, err
 		}
+		if err := CheckKernelBundleOpNoKernelModule(op, image); err != nil {
+			discardStaged()
+			return nil, err
+		}
 		entry := strings.TrimSpace(op.Entry)
 		if entry == "" {
 			entry = st.DefaultEntry()
+		}
+		if bundle.ShouldVerifyImageSlotABI() {
+			if err := VerifyImageSlotABI(image, entry, op.ExpectedArgs); err != nil {
+				discardStaged()
+				return nil, err
+			}
 		}
 		sk, err := st.StageKernel(ctx, image, entry)
 		if err != nil {
@@ -647,13 +1023,50 @@ func (a *SlotBundleAdapter) StageBundle(ctx context.Context, bundle KernelBundle
 		digestHasher.Write([]byte{0})
 	}
 
+	a.mu.Lock()
+	prober := a.prober
+	a.mu.Unlock()
+
+	var candMetrics EvalMetrics
+	if prober != nil {
+		kernels := make([]StagedKernel, len(stagedHandles))
+		for i, h := range stagedHandles {
+			kernels[i] = h.kernel
+		}
+		var err error
+		candMetrics, err = prober(ctx, bundle, kernels)
+		if err != nil {
+			discardStaged()
+			return nil, err
+		}
+	} else {
+		perHandle := make([]EvalMetrics, 0, len(stagedHandles))
+		for _, h := range stagedHandles {
+			p, ok := h.kernel.(StagedKernelProber)
+			if !ok {
+				discardStaged()
+				return nil, &Error{
+					Code: CodeInvalid,
+					Op:   "bundle.stage",
+					Err:  fmt.Errorf("candidate probe metrics unavailable for slot %q: configure WithCandidateProber or implement StagedKernelProber", h.slot),
+				}
+			}
+			perHandle = append(perHandle, p.ProbeMetrics())
+		}
+		candMetrics = aggregateCandidateEvalMetrics(perHandle)
+	}
+	if candMetrics == (EvalMetrics{}) {
+		discardStaged()
+		return nil, &Error{Code: CodeInvalid, Op: "bundle.stage", Err: errors.New("candidate probe metrics are empty")}
+	}
+
 	return &slotStagedBundle{
-		adapter:  a,
-		ops:      slices.Clone(bundle.Ops),
-		handles:  stagedHandles,
-		parity:   aggregateKernelSlotParity(parities),
-		baseline: a.baseline,
-		digest:   "sha256:" + hex.EncodeToString(digestHasher.Sum(nil)),
+		adapter: a,
+		ops:     slices.Clone(bundle.Ops),
+		handles: stagedHandles,
+		parity:  aggregateKernelSlotParity(parities),
+		metrics: candMetrics,
+		digest:  "sha256:" + hex.EncodeToString(digestHasher.Sum(nil)),
 	}, nil
 }
 
@@ -731,7 +1144,7 @@ type slotStagedBundle struct {
 	ops       []KernelBundleOp
 	handles   []slotAdapterHandle
 	parity    KernelSlotParity
-	baseline  EvalMetrics
+	metrics   EvalMetrics
 	digest    string
 	activated bool
 	discarded bool
@@ -740,11 +1153,47 @@ type slotStagedBundle struct {
 	prevSlots map[string]slotAdapterHandle
 }
 
-func (b *slotStagedBundle) Parity() KernelSlotParity { return b.parity }
-func (b *slotStagedBundle) ProbeMetrics() EvalMetrics {
-	return b.baseline
+func (b *slotStagedBundle) Parity() KernelSlotParity  { return b.parity }
+func (b *slotStagedBundle) ProbeMetrics() EvalMetrics { return b.metrics }
+func (b *slotStagedBundle) Digest() string            { return b.digest }
+
+func aggregateCandidateEvalMetrics(list []EvalMetrics) EvalMetrics {
+	if len(list) == 0 {
+		return EvalMetrics{}
+	}
+	out := list[0]
+	for _, m := range list[1:] {
+		out.LatencyMs = maxMetricFloat(out.LatencyMs, m.LatencyMs)
+		out.TauMsPerTok = maxMetricFloat(out.TauMsPerTok, m.TauMsPerTok)
+		out.TTFTMs = maxMetricFloat(out.TTFTMs, m.TTFTMs)
+		out.KVPressure = maxMetricFloat(out.KVPressure, m.KVPressure)
+		if math.IsNaN(out.TokensPerSec) || math.IsNaN(m.TokensPerSec) {
+			out.TokensPerSec = math.NaN()
+		} else if m.TokensPerSec < 0 || (m.TokensPerSec > 0 && (out.TokensPerSec == 0 || m.TokensPerSec < out.TokensPerSec)) {
+			out.TokensPerSec = m.TokensPerSec
+		}
+		if m.Samples > 0 && (out.Samples == 0 || m.Samples < out.Samples) {
+			out.Samples = m.Samples
+		}
+	}
+	return out
 }
-func (b *slotStagedBundle) Digest() string { return b.digest }
+
+func maxMetricFloat(a, b float64) float64 {
+	if math.IsNaN(a) || math.IsNaN(b) {
+		return math.NaN()
+	}
+	if a < 0 {
+		return a
+	}
+	if b < 0 {
+		return b
+	}
+	if b > a {
+		return b
+	}
+	return a
+}
 
 func (b *slotStagedBundle) Activate() (uint64, error) {
 	b.adapter.mu.Lock()
@@ -951,6 +1400,11 @@ func combineWorstMin(cur, next, minBound, maxBound float64) float64 {
 
 func computeBundleReceiptHash(r BundleReceipt) (string, error) {
 	r.ReceiptHash = ""
+	if r.Compiler != nil {
+		cp := cloneCompilerProvenance(r.Compiler)
+		cp.CacheHit = false
+		r.Compiler = cp
+	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return "", err
@@ -1026,12 +1480,26 @@ func WithBundleCanaryDefaults(cfg CanaryConfig) BundleRunnerOption {
 	}
 }
 
+func WithBundleDriver(prov *DriverProvenance, caps *DriverCapabilities) BundleRunnerOption {
+	return func(br *BundleRunner) {
+		br.driverProvenance = cloneDriverProvenance(prov)
+		br.driverCaps = cloneDriverCapabilities(caps)
+	}
+}
+
+func WithBundleEffectiveConfigDigest(digest string) BundleRunnerOption {
+	return func(br *BundleRunner) {
+		br.effectiveConfigDigest = strings.TrimSpace(digest)
+	}
+}
+
 type warmBundleGeneration struct {
 	generation uint64
 	stagerGen  uint64
 	bundleID   string
 	digest     string
 	slots      []string
+	compiler   *CompilerProvenance
 }
 
 // BundleRunner orchestrates atomic multi-op bundle hot-reloads, O(1) warm rollbacks, and live canary supervision.
@@ -1045,17 +1513,21 @@ type BundleRunner struct {
 	opMu sync.Mutex
 	mu   sync.RWMutex
 
-	cyberPolicy     CyberPolicy
-	hasCyberPolicy  bool
-	activeGen       uint64
-	activeStagerGen uint64
-	activeBundleID  string
-	activeDigest    string
-	activeSlots     []string
-	warmStack       []warmBundleGeneration
-	history         []BundleReceipt
-	receiptSeq      uint64
-	lastReceiptHash string
+	cyberPolicy           CyberPolicy
+	hasCyberPolicy        bool
+	driverProvenance      *DriverProvenance
+	driverCaps            *DriverCapabilities
+	effectiveConfigDigest string
+	activeGen             uint64
+	activeStagerGen       uint64
+	activeBundleID        string
+	activeDigest          string
+	activeSlots           []string
+	activeCompiler        *CompilerProvenance
+	warmStack             []warmBundleGeneration
+	history               []BundleReceipt
+	receiptSeq            uint64
+	lastReceiptHash       string
 }
 
 // NewBundleRunner constructs a BundleRunner over stager starting at baseline generation 1.
@@ -1085,6 +1557,20 @@ func (br *BundleRunner) setCyberPolicy(policy CyberPolicy) {
 	br.hasCyberPolicy = true
 }
 
+func (br *BundleRunner) setDriverDefaults(prov *DriverProvenance, caps *DriverCapabilities) {
+	if br == nil {
+		return
+	}
+	br.mu.Lock()
+	defer br.mu.Unlock()
+	if br.driverProvenance == nil && prov != nil {
+		br.driverProvenance = cloneDriverProvenance(prov)
+	}
+	if br.driverCaps == nil && caps != nil {
+		br.driverCaps = cloneDriverCapabilities(caps)
+	}
+}
+
 // AttachBundleRunner binds br to r and wires r's LiveTurnObserver hook into br.ObserveLiveTurn.
 func (r *Runner) AttachBundleRunner(br *BundleRunner) {
 	if r == nil {
@@ -1094,7 +1580,9 @@ func (r *Runner) AttachBundleRunner(br *BundleRunner) {
 		r.setBundleRunner(nil, nil)
 		return
 	}
-	br.setCyberPolicy(r.Engine().Spec().Cyber)
+	spec := r.Engine().Spec()
+	br.setCyberPolicy(spec.Cyber)
+	br.setDriverDefaults(spec.Hardware.Driver, spec.Hardware.DriverCaps)
 	r.setBundleRunner(br, br)
 }
 
@@ -1190,25 +1678,52 @@ func (br *BundleRunner) HotReloadBundle(ctx context.Context, bundle KernelBundle
 	prevBundleID := br.activeBundleID
 	prevDigest := br.activeDigest
 	prevSlots := slices.Clone(br.activeSlots)
+	prevCompiler := cloneCompilerProvenance(br.activeCompiler)
 	baseCyber := br.cyberPolicy
 	hasCyber := br.hasCyberPolicy
+	driverProv := cloneDriverProvenance(br.driverProvenance)
+	driverCaps := cloneDriverCapabilities(br.driverCaps)
+	effectiveConfigDigest := br.effectiveConfigDigest
 	br.mu.RUnlock()
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	replacedSlots := collectBundleReplacedSlots(bundle.Ops)
+	bundleCompiler := effectiveBundleCompiler(bundle)
+	if effectiveConfigDigest == "" {
+		effectiveConfigDigest = ComputeEffectiveConfigDigest(driverProv, bundleCompiler)
+	}
 	receipt := BundleReceipt{
-		Schema:             BundleReceiptSchema,
-		BundleID:           bundle.ID,
-		Status:             HotReloadRejected,
-		PreviousGeneration: prevGen,
-		Generation:         prevGen,
-		ReplacedSlots:      replacedSlots,
-		Timestamp:          now,
+		Schema:                BundleReceiptSchema,
+		BundleID:              bundle.ID,
+		Status:                HotReloadRejected,
+		PreviousGeneration:    prevGen,
+		Generation:            prevGen,
+		ReplacedSlots:         replacedSlots,
+		Driver:                driverProv,
+		Compiler:              bundleCompiler,
+		EffectiveConfigDigest: effectiveConfigDigest,
+		Timestamp:             now,
 	}
 
 	if err := validateKernelBundle(bundle); err != nil {
 		receipt.Reason = err.Error()
 		return receipt, err
+	}
+	if bundle.RequiredDriverCaps != nil {
+		if driverCaps == nil {
+			err := newDriverError(
+				TokenDriverCapabilityMismatch,
+				CodeUnsupported,
+				"bundle.driver_caps",
+				"bundle requires driver capabilities but runner has none declared",
+			)
+			receipt.Reason = err.Error()
+			return receipt, err
+		}
+		if err := CheckDriverCapabilities(*driverCaps, *bundle.RequiredDriverCaps); err != nil {
+			receipt.Reason = err.Error()
+			return receipt, err
+		}
 	}
 	if bundle.Cyber != nil {
 		candCyber := *bundle.Cyber
@@ -1224,14 +1739,14 @@ func (br *BundleRunner) HotReloadBundle(ctx context.Context, bundle KernelBundle
 			}
 		}
 	}
-	if bundle.VerifyPTXABI {
+	if bundle.ShouldVerifyImageSlotABI() {
 		for _, op := range bundle.Ops {
 			ptxBytes, err := resolveOpPTXBytes(op)
 			if err != nil {
 				receipt.Reason = err.Error()
 				return receipt, &Error{Code: CodeInvalid, Op: "bundle.ptx_abi", Err: err}
 			}
-			if err := VerifyPTXSlotABI(ptxBytes, op.Entry, op.ExpectedArgs); err != nil {
+			if err := VerifyImageSlotABI(ptxBytes, op.Entry, op.ExpectedArgs); err != nil {
 				receipt.Reason = err.Error()
 				return receipt, err
 			}
@@ -1318,6 +1833,7 @@ func (br *BundleRunner) HotReloadBundle(ctx context.Context, bundle KernelBundle
 		bundleID:   prevBundleID,
 		digest:     prevDigest,
 		slots:      prevSlots,
+		compiler:   prevCompiler,
 	})
 	if len(br.warmStack) > br.warmPoolSize {
 		drop := len(br.warmStack) - br.warmPoolSize
@@ -1328,6 +1844,7 @@ func (br *BundleRunner) HotReloadBundle(ctx context.Context, bundle KernelBundle
 	br.activeBundleID = bundle.ID
 	br.activeDigest = receipt.ArtifactDigest
 	br.activeSlots = slices.Clone(replacedSlots)
+	br.activeCompiler = cloneCompilerProvenance(bundleCompiler)
 	receipt.Status = HotReloadApplied
 	receipt.Generation = newGen
 	receipt.Canary = &canarySnap
@@ -1442,19 +1959,27 @@ func (br *BundleRunner) rollbackLocked(ctx context.Context, targetGeneration uin
 	br.activeBundleID = target.bundleID
 	br.activeDigest = target.digest
 	br.activeSlots = slices.Clone(target.slots)
+	br.activeCompiler = cloneCompilerProvenance(target.compiler)
+	rbEffectiveDigest := br.effectiveConfigDigest
+	if rbEffectiveDigest == "" {
+		rbEffectiveDigest = ComputeEffectiveConfigDigest(br.driverProvenance, target.compiler)
+	}
 	receipt := BundleReceipt{
-		Schema:             BundleReceiptSchema,
-		BundleID:           rbBundleID,
-		Status:             HotReloadRolledBack,
-		PreviousGeneration: prevGen,
-		Generation:         target.generation,
-		ArtifactDigest:     target.digest,
-		ReplacedSlots:      prevSlots,
-		Canary:             &canarySnap,
-		AutoRolledBack:     auto,
-		RollbackLatencyUs:  rollbackUs,
-		Reason:             reason,
-		Timestamp:          time.Now().UTC().Format(time.RFC3339Nano),
+		Schema:                BundleReceiptSchema,
+		BundleID:              rbBundleID,
+		Status:                HotReloadRolledBack,
+		PreviousGeneration:    prevGen,
+		Generation:            target.generation,
+		ArtifactDigest:        target.digest,
+		ReplacedSlots:         prevSlots,
+		Canary:                &canarySnap,
+		Driver:                cloneDriverProvenance(br.driverProvenance),
+		Compiler:              cloneCompilerProvenance(target.compiler),
+		EffectiveConfigDigest: rbEffectiveDigest,
+		AutoRolledBack:        auto,
+		RollbackLatencyUs:     rollbackUs,
+		Reason:                reason,
+		Timestamp:             time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	receipt = br.appendReceiptLockedLocked(receipt)
 	br.mu.Unlock()
@@ -1572,6 +2097,9 @@ func evaluateBundleProbeLatency(baseline, candidate EvalMetrics, maxRatio float6
 	baseLat := effectiveProbeLatency(baseline)
 	candLat := effectiveProbeLatency(candidate)
 	if baseLat > 0 {
+		if candLat <= 0 {
+			return false, fmt.Sprintf("missing candidate probe latency (cand=%.3fms base=%.3fms)", candLat, baseLat)
+		}
 		ratio := candLat / baseLat
 		if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio > maxRatio {
 			return false, fmt.Sprintf("probe latency ratio %.4f > max %.4f (cand=%.3fms base=%.3fms)", ratio, maxRatio, candLat, baseLat)
@@ -1621,5 +2149,7 @@ func cloneBundleReceipt(r BundleReceipt) BundleReceipt {
 		c := *r.Canary
 		out.Canary = &c
 	}
+	out.Driver = cloneDriverProvenance(r.Driver)
+	out.Compiler = cloneCompilerProvenance(r.Compiler)
 	return out
 }

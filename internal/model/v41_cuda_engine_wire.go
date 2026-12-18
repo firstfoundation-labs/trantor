@@ -149,7 +149,10 @@ func v41EstimateNonRoutedDeviceBytesForRange(cfg Config, startLayer, endLayer in
 
 	qOut := cfg.NumHeads * cfg.HeadDim
 	woLat := cfg.OGroups * cfg.OLoraRank
-	sharedInter := cfg.MoEIntermediateSize
+	sharedInter := cfg.SharedIntermediateSize
+	if sharedInter <= 0 {
+		sharedInter = cfg.MoEIntermediateSize
+	}
 
 	var perLayer int64
 	perLayer += v41DenseMatrixDeviceBytes(cfg.QLoraRank, h, compactNVFP4)
@@ -387,6 +390,21 @@ func (m *Model) buildV41CUDAEngineConfigForRange(freeVRAMBytes int64, startLayer
 				routedTotal += bytes[i]
 			}
 		}
+	} else if cfg.NumExperts > 0 && len(m.kqw) > 0 {
+		matsFn := m.v41HybridExpertMats()
+		for l := 0; l < cfg.NumLayers; l++ {
+			var lb int64
+			for e := 0; e < cfg.NumExperts; e++ {
+				w1, w3, w2, merr := matsFn(l, e)
+				if merr != nil {
+					lb = 0
+					break
+				}
+				lb += int64(len(w1.Raw) + len(w3.Raw) + len(w2.Raw))
+			}
+			layerRouted[l] = lb
+			routedTotal += lb
+		}
 	}
 	layerWindow := make([]int32, cfg.NumLayers)
 	layerCompressRatio := make([]int32, cfg.NumLayers)
@@ -474,6 +492,10 @@ func (m *Model) buildV41CUDAEngineConfigForRange(freeVRAMBytes int64, startLayer
 		}
 	}
 
+	sharedInterSize := cfg.SharedIntermediateSize
+	if sharedInterSize <= 0 {
+		sharedInterSize = cfg.MoEIntermediateSize
+	}
 	return compute.CUDAV41EngineConfig{
 		NumLayers:          cfg.NumLayers,
 		HiddenSize:         cfg.HiddenSize,
@@ -493,7 +515,7 @@ func (m *Model) buildV41CUDAEngineConfigForRange(freeVRAMBytes int64, startLayer
 		NumExperts:         cfg.NumExperts,
 		TopK:               cfg.NumExpertsPerTok,
 		MoEInterSize:       cfg.MoEIntermediateSize,
-		SharedInterSize:    cfg.MoEIntermediateSize,
+		SharedInterSize:    sharedInterSize,
 		HCMult:             hcMult,
 		HCSinkhornIters:    hcIters,
 		HCEps:              hcEps,
@@ -711,6 +733,8 @@ func v41EngineHostDtype(f hostiq.Format) (int, bool) {
 		return compute.CUDAV41DtypeIQ2XS, true
 	case hostiq.IQ1M:
 		return compute.CUDAV41DtypeIQ1M, true
+	case hostiq.Q2K:
+		return compute.CUDAV41DtypeQ2K, true
 	default:
 		return 0, false
 	}
@@ -724,6 +748,8 @@ func v41EngineHostFormat(f hostiq.Format) (int, bool) {
 		return 1, true
 	case hostiq.IQ1M:
 		return 2, true
+	case hostiq.Q2K:
+		return 3, true
 	default:
 		return 0, false
 	}
@@ -737,6 +763,8 @@ func v41OffloadGGUFToCUDADtype(t v41offload.GGUFTensorType) (int, bool) {
 		return compute.CUDAV41DtypeIQ2XS, true
 	case v41offload.GGUFTensorIQ1_M:
 		return compute.CUDAV41DtypeIQ1M, true
+	case v41offload.GGUFTensorQ2_K:
+		return compute.CUDAV41DtypeQ2K, true
 	default:
 		return 0, false
 	}
@@ -750,6 +778,8 @@ func v41OffloadGGUFToHostFormat(t v41offload.GGUFTensorType) (int, bool) {
 		return 1, true
 	case v41offload.GGUFTensorIQ1_M:
 		return 2, true
+	case v41offload.GGUFTensorQ2_K:
+		return 3, true
 	default:
 		return 0, false
 	}
@@ -766,6 +796,26 @@ func v41OffloadMode(residentLayers, totalLayers int) (enabled, forced bool) {
 	}
 	// Opt-in until the Aegis RTX 5080 live parity/bench receipt lands (#14774).
 	return false, false
+}
+
+func v41OffloadL1Budgets(freeForL1 int64) (arenaCap, maxBudget int64) {
+	maxBudget = v41offload.DefaultAegisL1MaxBytes
+	arenaCap = freeForL1
+	if v := strings.TrimSpace(os.Getenv(V41OffloadL1GiBEnvVar)); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 {
+			req := int64(n * float64(v41offload.GiB))
+			if req < arenaCap {
+				arenaCap = req
+			}
+			if req > maxBudget {
+				maxBudget = req
+			}
+		}
+	}
+	if arenaCap > maxBudget {
+		arenaCap = maxBudget
+	}
+	return arenaCap, maxBudget
 }
 
 func v41OffloadL2BudgetBytes() int64 {
@@ -906,6 +956,7 @@ func (m *Model) InstallV41CUDAEngineWithRange(freeVRAMBytes int64, startLayer, e
 	}
 	cleanup := func() {
 		if st.offloadCtrl != nil {
+			v41offload.UnregisterActiveController(st.offloadCtrl)
 			_ = st.offloadCtrl.Close()
 			st.offloadCtrl = nil
 		}
@@ -1171,17 +1222,7 @@ func (m *Model) InstallV41CUDAEngineWithRange(freeVRAMBytes int64, startLayer, e
 			} else {
 				freeForL1 = freeVRAMBytes - ecfg.NonRoutedBytes - l1Headroom
 			}
-			if v := strings.TrimSpace(os.Getenv(V41OffloadL1GiBEnvVar)); v != "" {
-				if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 {
-					req := int64(n * float64(v41offload.GiB))
-					if req < freeForL1 {
-						freeForL1 = req
-					}
-				}
-			}
-			if freeForL1 > v41offload.DefaultAegisL1MaxBytes {
-				freeForL1 = v41offload.DefaultAegisL1MaxBytes
-			}
+			freeForL1, l1MaxBudget := v41OffloadL1Budgets(freeForL1)
 			if slotBytes <= 0 || freeForL1 < slotBytes {
 				if forcedOffload {
 					cleanup()
@@ -1203,7 +1244,7 @@ func (m *Model) InstallV41CUDAEngineWithRange(freeVRAMBytes int64, startLayer, e
 					ctrl, terr := v41offload.NewTieredExpertController(v41offload.TieredExpertControllerConfig{
 						Catalog:           cat,
 						L1BudgetBytes:     l1ArenaBytes,
-						L1MaxBudgetBytes:  v41offload.DefaultAegisL1MaxBytes,
+						L1MaxBudgetBytes:  l1MaxBudget,
 						L2BudgetBytes:     l2Budget,
 						L2MaxBudgetBytes:  v41offload.DefaultAegisL2MaxBytes,
 						EngramBudgetBytes: v41offload.DefaultEngramCacheBytes,
@@ -1239,6 +1280,7 @@ func (m *Model) InstallV41CUDAEngineWithRange(freeVRAMBytes int64, startLayer, e
 							return plan, false, err
 						}
 						st.offloadCtrl = ctrl
+						v41offload.RegisterActiveController(ctrl)
 						st.lastLayerExperts = make([][]int32, m.Cfg.NumLayers)
 						if err := eng.RegisterTieredMoE(func(layer, numTokens, topK int, topkIDs []int32, topkWts []float32) (bool, bool, error) {
 							type expertTokGroup struct {
@@ -1427,7 +1469,7 @@ func (m *Model) InstallV41CUDAEngineWithRange(freeVRAMBytes int64, startLayer, e
 							err = fmt.Errorf("cuda v41 engine: unsupported resident expert formats %v/%v/%v", w1.Format, w3.Format, w2.Format)
 							break
 						}
-						expertDtype = 0x10000 | (dt1 & 0xff) | ((dt3 & 0xff) << 8) | ((dt2 & 0xff) << 16)
+						expertDtype = packV41ExpertDtypes(dt1, dt3, dt2)
 					}
 					w1List[e] = w1.Raw
 					w3List[e] = w3.Raw
@@ -1728,6 +1770,7 @@ func (m *Model) CloseV41CUDAEngine() error {
 	}
 	var err error
 	if m.v41CUDAEngine.offloadCtrl != nil {
+		v41offload.UnregisterActiveController(m.v41CUDAEngine.offloadCtrl)
 		if cerr := m.v41CUDAEngine.offloadCtrl.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
@@ -1900,4 +1943,8 @@ func (s *Session) stepV41CUDAEngine(id int) ([]float32, bool, error) {
 	}
 	s.v41CUDAEnginePos++
 	return logits, true, nil
+}
+
+func packV41ExpertDtypes(dt1, dt3, dt2 int) int {
+	return 0x1000000 | (dt1 & 0xff) | ((dt3 & 0xff) << 8) | ((dt2 & 0xff) << 16)
 }

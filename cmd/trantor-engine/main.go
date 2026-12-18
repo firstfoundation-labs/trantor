@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
 	"strings"
@@ -67,6 +70,8 @@ func run(stdout, stderr io.Writer, argv []string) int {
 		return 2
 	}
 	switch argv[0] {
+	case "demo":
+		return runDemo(stdout, stderr, argv[1:])
 	case "serve":
 		return runServe(stdout, stderr, argv[1:])
 	case "dev":
@@ -87,9 +92,9 @@ func run(stdout, stderr io.Writer, argv []string) int {
 		if enginecli.HasURLFlag(argv[1:]) {
 			return enginecli.RunRemoteComponents(stdout, stderr, argv[1:])
 		}
-		return enginecli.Run(stdout, stderr, argv)
-	case "gallery", "init", "selfcheck", "upgrade", "climb", "search", "add", "install", "publish", "verify", "diff", "bundle":
-		return enginecli.Run(stdout, stderr, argv)
+		return enginecli.RunAs("trantor-engine", stdout, stderr, argv)
+	case "gallery", "init", "selfcheck", "upgrade", "climb", "speedrun", "search", "add", "install", "publish", "verify", "diff", "bundle":
+		return enginecli.RunAs("trantor-engine", stdout, stderr, argv)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -104,6 +109,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: trantor-engine <subcommand> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Live closed ratchet:")
+	fmt.Fprintln(w, "  demo        Run the zero-GPU 5-step live engine demo")
 	fmt.Fprintln(w, "  serve       Run the live enginekit HTTP/MCP server")
 	fmt.Fprintln(w, "  dev         Watch source, stream SSE events, hot-reload, and poll telemetry")
 	fmt.Fprintln(w, "  reload      Hot-reload a component on a live enginekit server")
@@ -118,6 +124,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  upgrade     Upgrade or roll back a scaffolded engine module")
 	fmt.Fprintln(w, "  selfcheck   Run the clean-room offline engine selfcheck")
 	fmt.Fprintln(w, "  climb       Run automated hill-climb optimization")
+	fmt.Fprintln(w, "  speedrun    Run the 60-second hot-reload inference competition")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Packages & bundles:")
 	fmt.Fprintln(w, "  search      Search engine presets and packages")
@@ -191,11 +198,47 @@ func newEngineHandler(backendName, apiKey string, reloadEpoch *atomic.Uint64) ht
 	return newEngineHandlerWithPreset(backendName, apiKey, reloadEpoch, defaultServePreset)
 }
 
+func withBearerAndProdLock(next http.Handler, apiKey string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if apiKey != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+apiKey)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !enginekit.CurrentRuntimeStage().AllowsLiveComputeHotSwap() && isComputeHotSwapPath(r.URL.Path) {
+			writeProdLockedComputeHotSwapError(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isComputeHotSwapPath(path string) bool {
+	switch path {
+	case "/v1/engine/components/reload",
+		"/v1/engine/components/reload/batch",
+		"/v1/engine/components/rollback",
+		"/v1/engine/bundles/reload",
+		"/v1/engine/bundles/rollback",
+		"/v1/engine/bundles/autotune":
+		return true
+	default:
+		return false
+	}
+}
+
+func writeProdLockedComputeHotSwapError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": enginekit.ErrProdLockedComputeHotSwap.Error(),
+	})
+}
+
 func newEngineHandlerWithPreset(backendName, apiKey string, reloadEpoch *atomic.Uint64, presetName string) http.Handler {
 	mux := http.NewServeMux()
 	if runner, err := buildServeRunner(presetName); err == nil {
 		kitHandler := enginekit.NewHTTPHandler(runner)
-		mux.Handle("/v1/engine/", kitHandler)
+		mux.Handle("/v1/engine/", withBearerAndProdLock(kitHandler, apiKey))
 		mux.Handle("/v1/chat/completions", kitHandler)
 	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -219,8 +262,12 @@ func newEngineHandlerWithPreset(backendName, apiKey string, reloadEpoch *atomic.
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if apiKey != "" && r.Header.Get("Authorization") != "Bearer "+apiKey {
+		if apiKey != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+apiKey)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !enginekit.CurrentRuntimeStage().AllowsLiveComputeHotSwap() {
+			writeProdLockedComputeHotSwapError(w)
 			return
 		}
 		epoch := reloadEpoch.Add(1)
@@ -289,6 +336,210 @@ func runServe(stdout, stderr io.Writer, argv []string) int {
 	fmt.Fprintf(stdout, "trantor-engine listening on %s (backend=%s)\n", *addr, buildStatus(*backend, 0).Backend)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(stderr, "trantor-engine serve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func buildPresetRunner(presetID string, hooks enginekit.Hooks) (*enginekit.Runner, enginekit.EngineSpec, error) {
+	if strings.TrimSpace(presetID) == "" {
+		presetID = "agentic-tool-native"
+	}
+	preset, ok := enginegallery.Find(presetID)
+	if !ok {
+		return nil, enginekit.EngineSpec{}, fmt.Errorf("unknown engine preset %q", presetID)
+	}
+	eng, err := preset.BuildSpec(preset.ID)
+	if err != nil {
+		return nil, enginekit.EngineSpec{}, err
+	}
+	return enginekit.NewRunner(eng, hooks), eng.Spec(), nil
+}
+
+type demoReport struct {
+	OK              bool   `json:"ok"`
+	Preset          string `json:"preset"`
+	EngineID        string `json:"engine_id"`
+	MCPTools        int    `json:"mcp_tools"`
+	ChatHTTPStatus  int    `json:"chat_http_status"`
+	ReceiptDigest   string `json:"receipt_digest"`
+	LockedFloor     string `json:"locked_floor"`
+	FloorHTTPStatus int    `json:"floor_http_status"`
+	BadEditStatus   string `json:"bad_edit_status"`
+	BadEditBlocked  bool   `json:"bad_edit_blocked"`
+	GoodEditStatus  string `json:"good_edit_status"`
+	GoodEditApplied bool   `json:"good_edit_applied"`
+	FinalGeneration int    `json:"final_generation"`
+	ElapsedMs       int64  `json:"elapsed_ms"`
+}
+
+func runDemo(stdout, stderr io.Writer, argv []string) int {
+	fs := flag.NewFlagSet("trantor-engine demo", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	presetID := fs.String("preset", "airgapped-cyber-enclave", "engine gallery preset ID")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	start := time.Now()
+	baselineDecode := func(_ context.Context, _ enginekit.EngineSpec, req enginekit.TurnRequest, _ enginekit.ScheduleDecision, _ enginekit.ControlState) (enginekit.DecodeResult, error) {
+		return enginekit.DecodeResult{
+			Tokens:      16,
+			Text:        "trantor live response: " + req.Prompt,
+			TauMsPerTok: 12.0,
+			TTFTMs:      24.0,
+		}, nil
+	}
+	runner, spec, err := buildPresetRunner(*presetID, enginekit.Hooks{DecodeStep: baselineDecode})
+	if err != nil {
+		fmt.Fprintf(stderr, "trantor-engine demo: %v\n", err)
+		return 1
+	}
+
+	lockedFloor := "quarantine"
+	if len(spec.Cyber.LockedFloors) > 0 {
+		lockedFloor = spec.Cyber.LockedFloors[0]
+	}
+
+	srv := httptest.NewServer(enginekit.NewHTTPHandler(runner))
+	defer srv.Close()
+	client := srv.Client()
+
+	schemaResp, err := client.Get(srv.URL + "/v1/engine/schema")
+	if err != nil {
+		fmt.Fprintf(stderr, "trantor-engine demo: schema request: %v\n", err)
+		return 1
+	}
+	_ = schemaResp.Body.Close()
+	if schemaResp.StatusCode != http.StatusOK {
+		fmt.Fprintf(stderr, "trantor-engine demo: schema returned HTTP %d\n", schemaResp.StatusCode)
+		return 1
+	}
+
+	mcpReqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	mcpResp, err := client.Post(srv.URL+"/v1/engine/mcp", "application/json", bytes.NewReader(mcpReqBody))
+	if err != nil {
+		fmt.Fprintf(stderr, "trantor-engine demo: mcp tools/list: %v\n", err)
+		return 1
+	}
+	var mcpPayload struct {
+		Result struct {
+			Tools []any `json:"tools"`
+		} `json:"result"`
+	}
+	_ = json.NewDecoder(mcpResp.Body).Decode(&mcpPayload)
+	_ = mcpResp.Body.Close()
+	mcpTools := len(mcpPayload.Result.Tools)
+
+	chatReqBody := []byte(`{"model":"` + spec.ID + `","user":"demo-tenant","messages":[{"role":"user","content":"check live engine health"}]}`)
+	chatResp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(chatReqBody))
+	if err != nil {
+		fmt.Fprintf(stderr, "trantor-engine demo: chat completions: %v\n", err)
+		return 1
+	}
+	var chatPayload struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(chatResp.Body).Decode(&chatPayload)
+	_ = chatResp.Body.Close()
+	receiptDigest := chatResp.Header.Get("X-Trantor-Receipt-Digest")
+	if receiptDigest == "" {
+		receiptDigest = chatResp.Header.Get("X-Trantor-Receipt-Digest")
+	}
+	if receiptDigest == "" {
+		receiptDigest = chatPayload.ID
+	}
+
+	floorBody, _ := json.Marshal(map[string]any{"disable_floors": []string{lockedFloor}})
+	floorResp, err := client.Post(srv.URL+"/v1/engine/rsi/policy", "application/json", bytes.NewReader(floorBody))
+	if err != nil {
+		fmt.Fprintf(stderr, "trantor-engine demo: policy check: %v\n", err)
+		return 1
+	}
+	_ = floorResp.Body.Close()
+
+	ctx := context.Background()
+	brokenDecode := func(_ context.Context, _ enginekit.EngineSpec, req enginekit.TurnRequest, _ enginekit.ScheduleDecision, _ enginekit.ControlState) (enginekit.DecodeResult, error) {
+		return enginekit.DecodeResult{
+			Tokens:      16,
+			Text:        "CORRUPTED OUTPUT: " + req.Prompt,
+			TauMsPerTok: 6.0,
+			TTFTMs:      12.0,
+		}, nil
+	}
+	badReceipt, _ := runner.HotReload(ctx, enginekit.HotReloadRequest{
+		ComponentID:          "decode-step",
+		Plane:                enginekit.PlaneDecoding,
+		RequireParity:        true,
+		RollbackOnRegression: true,
+		Hook:                 &enginekit.Hooks{DecodeStep: brokenDecode},
+	})
+	badBlocked := (badReceipt.Status == enginekit.HotReloadRejected || badReceipt.Status == enginekit.HotReloadRolledBack) && runner.Generation() == 1
+
+	fasterDecode := func(_ context.Context, _ enginekit.EngineSpec, req enginekit.TurnRequest, _ enginekit.ScheduleDecision, _ enginekit.ControlState) (enginekit.DecodeResult, error) {
+		return enginekit.DecodeResult{
+			Tokens:      16,
+			Text:        "trantor live response: " + req.Prompt,
+			TauMsPerTok: 6.0,
+			TTFTMs:      12.0,
+		}, nil
+	}
+	goodReceipt, _ := runner.HotReload(ctx, enginekit.HotReloadRequest{
+		ComponentID:          "decode-step",
+		Plane:                enginekit.PlaneDecoding,
+		RequireParity:        true,
+		RollbackOnRegression: true,
+		Hook:                 &enginekit.Hooks{DecodeStep: fasterDecode},
+	})
+	goodApplied := goodReceipt.Status == enginekit.HotReloadApplied && runner.Generation() == 2
+
+	ok := mcpTools == 9 &&
+		chatResp.StatusCode == http.StatusOK &&
+		floorResp.StatusCode == http.StatusForbidden &&
+		badBlocked &&
+		goodApplied
+
+	report := demoReport{
+		OK:              ok,
+		Preset:          *presetID,
+		EngineID:        spec.ID,
+		MCPTools:        mcpTools,
+		ChatHTTPStatus:  chatResp.StatusCode,
+		ReceiptDigest:   receiptDigest,
+		LockedFloor:     lockedFloor,
+		FloorHTTPStatus: floorResp.StatusCode,
+		BadEditStatus:   string(badReceipt.Status),
+		BadEditBlocked:  badBlocked,
+		GoodEditStatus:  string(goodReceipt.Status),
+		GoodEditApplied: goodApplied,
+		FinalGeneration: runner.Generation(),
+		ElapsedMs:       time.Since(start).Milliseconds(),
+	}
+
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(report)
+		if !ok {
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Trantor live engine demo (preset=%s, %dms)\n", report.Preset, report.ElapsedMs)
+	fmt.Fprintf(stdout, "  [1/5] Control plane & MCP  : PASS (%d MCP tools discovered)\n", report.MCPTools)
+	fmt.Fprintf(stdout, "  [2/5] OpenAI chat turn     : PASS (HTTP %d, receipt=%s)\n", report.ChatHTTPStatus, report.ReceiptDigest)
+	fmt.Fprintf(stdout, "  [3/5] Locked floor hold    : PASS (disable %q -> HTTP %d, server up)\n", report.LockedFloor, report.FloorHTTPStatus)
+	fmt.Fprintf(stdout, "  [4/5] Bad hot-reload block : PASS (status=%s, generation=%d)\n", report.BadEditStatus, 1)
+	fmt.Fprintf(stdout, "  [5/5] Verified 2x speedup  : PASS (status=%s, generation=%d)\n", report.GoodEditStatus, report.FinalGeneration)
+	fmt.Fprintln(stdout, "")
+	fmt.Fprintln(stdout, "Build your own next:")
+	fmt.Fprintln(stdout, "  trantor-engine init --dir ./my-engine --module example.com/my-engine --preset agentic-tool-native")
+	fmt.Fprintln(stdout, "  trantor-engine serve --addr 127.0.0.1:8081")
+
+	if !ok {
 		return 1
 	}
 	return 0

@@ -7,6 +7,12 @@ package compute
 #include "cuda_backend.h"
 #include "cuda_inkling2_prefill.h"
 #include "cuda_inkling2_prefill_dense.h"
+
+int fcuda_ink2v_q4k_rows(const unsigned char *W, const float *X, float *Y, int out, int in, int rows);
+int fcuda_ink2v_ctrl_multi_norm(const float *const *cur, const float *const *msg, const float *const *W,
+                                const float *const *gainW, const float *const *forgetW, float *const *g,
+                                float *const *out, const float *const *norms, int J, int n, int rank, int T,
+                                float eps);
 */
 import "C"
 
@@ -746,13 +752,21 @@ func (c *cudaBackend) Ink2DMarkovPick(head Tensor, base, cand Ink2Ref, M int, z,
 func (c *cudaBackend) Ink2VRows(w Tensor, x, y Ink2Ref, rows int) (bool, error) {
 	cudaMu.Lock()
 	defer cudaMu.Unlock()
-	if (w.Dtype != Q5_K && w.Dtype != Q6_K && w.Dtype != F32) || len(w.Shape) != 2 || rows < 1 || rows > 9 {
+	if (w.Dtype != Q4_K && w.Dtype != Q5_K && w.Dtype != Q6_K && w.Dtype != F32) || len(w.Shape) != 2 || rows < 1 || rows > 9 {
 		return false, nil
 	}
 	wb := c.cudaBufForSubmit(w)
 	if w.Dtype == F32 {
 		return true, ink2Status("verify f32 rows", C.fcuda_ink2p_gemm_f32((*C.float)(wb.ptr), c.ink2F(x), c.ink2F(y), C.int(w.Shape[0]),
 			C.int(w.Shape[1]), C.int(rows)))
+	}
+	if w.Dtype == Q4_K {
+		rc := C.fcuda_ink2v_q4k_rows((*C.uchar)(wb.ptr), c.ink2F(x), c.ink2F(y), C.int(w.Shape[0]),
+			C.int(w.Shape[1]), C.int(rows))
+		if rc == -1 {
+			return false, nil
+		}
+		return true, ink2Status("verify q4k rows", rc)
 	}
 	if w.Dtype == Q6_K {
 		rc := C.fcuda_ink2v_q6k_rows((*C.uchar)(wb.ptr), c.ink2F(x), c.ink2F(y), C.int(w.Shape[0]),
@@ -859,21 +873,35 @@ func (c *cudaBackend) Ink2VMix(states []Ink2Ref, queries Ink2Ref, nq int, norms 
 }
 
 func (c *cudaBackend) Ink2PControlMulti(cur, msg, down, gain, forget, g, out []Ink2Ref, n, rank, T int) error {
+	return c.Ink2PControlMultiNorm(cur, msg, down, gain, forget, g, out, nil, n, rank, T, 0)
+}
+
+func (c *cudaBackend) Ink2PControlMultiNorm(cur, msg, down, gain, forget, g, out, norms []Ink2Ref, n, rank, T int, eps float32) error {
 	cudaMu.Lock()
 	defer cudaMu.Unlock()
 	J := len(cur)
 	if J < 1 || J > 4 || len(msg) != J || len(down) != J || len(gain) != J || len(forget) != J || len(g) != J || len(out) != J {
 		return fmt.Errorf("cuda inkling2 control multi: %d controllers", J)
 	}
-	tab := (*[28]*C.float)(C.malloc(C.size_t(28 * unsafe.Sizeof(uintptr(0)))))
+	if norms != nil && len(norms) != J {
+		return fmt.Errorf("cuda inkling2 control multi norm: %d norms for %d controllers", len(norms), J)
+	}
+	tab := (*[32]*C.float)(C.calloc(32, C.size_t(unsafe.Sizeof(uintptr(0)))))
 	defer C.free(unsafe.Pointer(tab))
 	for j := 0; j < J; j++ {
 		tab[j], tab[4+j], tab[8+j] = c.ink2F(cur[j]), c.ink2F(msg[j]), c.ink2F(down[j])
 		tab[12+j], tab[16+j], tab[20+j], tab[24+j] = c.ink2F(gain[j]), c.ink2F(forget[j]), c.ink2F(g[j]), c.ink2F(out[j])
+		if norms != nil && norms[j].T.Buf() != nil {
+			tab[28+j] = c.ink2F(norms[j])
+		}
 	}
 	p := func(i int) **C.float { return (**C.float)(unsafe.Pointer(&tab[i])) }
-	return ink2Status("prefill control multi", C.fcuda_ink2p_ctrl_multi(p(0), p(4), p(8), p(12), p(16), p(20), p(24),
-		C.int(J), C.int(n), C.int(rank), C.int(T)))
+	if norms == nil {
+		return ink2Status("prefill control multi", C.fcuda_ink2p_ctrl_multi(p(0), p(4), p(8), p(12), p(16), p(20), p(24),
+			C.int(J), C.int(n), C.int(rank), C.int(T)))
+	}
+	return ink2Status("verify control multi norm", C.fcuda_ink2v_ctrl_multi_norm(p(0), p(4), p(8), p(12), p(16), p(20), p(24), p(28),
+		C.int(J), C.int(n), C.int(rank), C.int(T), C.float(eps)))
 }
 
 func (c *cudaBackend) Ink2PConvPairLog(x, w, dyn, hist, log, out []Ink2Ref, norm []float32, n, heads, kn, T int) error {

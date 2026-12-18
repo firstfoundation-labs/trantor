@@ -99,6 +99,9 @@ func newInKernelChatPlanner(cfg Config, modelID string, logf func(string, ...any
 	if !plannerCfg.DeferColdTools && cfg.DeferColdTools {
 		plannerCfg.DeferColdTools = cfg.DeferColdTools
 	}
+	if plannerCfg.SpeculativeMode == "" {
+		plannerCfg.SpeculativeMode = resolvedSpeculativeMode(cfg)
+	}
 	ikp := agent.NewInKernelPlannerWithConfig(cfg.InKernelModel, cfg.Tokenizer, modelID, cfg.InKernelQ4K, cfg.Backend, cfg.Metal, plannerCfg)
 	selectedDFlash2, dflash2Err := dflash2Selected(cfg)
 	if dflash2Err != nil {
@@ -109,6 +112,11 @@ func newInKernelChatPlanner(cfg Config, modelID string, logf func(string, ...any
 			return &dflash2RefusedPlanner{model: modelID, err: err}
 		}
 		return ikp
+	}
+	if cfg.InKernelModel != nil && cfg.InKernelModel.Cfg.IsQwen4Family() {
+		if specCfg, ok := model.Qwen4MoeSpecConfigForSelector(plannerCfg.SpeculativeMode, cfg.InKernelModel.HasQwen4MTPHead()); ok {
+			logf("gateway: enabled Qwen4 speculative decoding (mode=%s draft_k=%d)", specCfg.Mode, specCfg.DraftK)
+		}
 	}
 	if shouldEnableMetalMTP(cfg) {
 		if err := ikp.EnableMetalMTP(); err != nil {

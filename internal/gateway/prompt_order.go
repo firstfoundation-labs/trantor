@@ -349,7 +349,7 @@ func CanonicalizeResponsesPrefix(
 	}
 
 	outMessages := make([]chatabi.Message, 0, len(messages)+2)
-	hasSystemLeading := len(messages) > 0 && (messages[0].Role == chatabi.RoleSystem || messages[0].Role == "developer")
+	hasSystemLeading := len(messages) > 0 && len(messages[0].ResponsesRawInput) == 0 && (messages[0].Role == chatabi.RoleSystem || messages[0].Role == "developer")
 	startIdx := 0
 
 	if hasSystemLeading {
@@ -380,6 +380,10 @@ func CanonicalizeResponsesPrefix(
 
 	for i := startIdx; i < len(messages); i++ {
 		msg := messages[i]
+		if len(msg.ResponsesRawInput) > 0 {
+			outMessages = append(outMessages, msg)
+			continue
+		}
 		trustedSummary := msg.Role == chatabi.RoleSystem || msg.Role == "developer"
 		if trustedSummary && summaryBlock == "" && reCompactionSummary.MatchString(msg.Content) {
 			cleaned, s := ExtractCompactionSummary(msg.Content)
@@ -1036,6 +1040,10 @@ func (c DeterministicPromptCanonicalizer) CanonicalizePromptMessages(
 	var allHoisted []string
 
 	for _, msg := range messages {
+		if len(msg.ResponsesRawInput) > 0 {
+			tier2Msgs = append(tier2Msgs, msg)
+			continue
+		}
 		tier := c.ClassifyMessage(msg)
 		switch tier {
 		case Tier1SystemInstructions:

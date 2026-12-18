@@ -79,6 +79,9 @@ func cloneResponsesMessages(in []chatabi.Message) []chatabi.Message {
 			cc := *in[i].CacheControl
 			out[i].CacheControl = &cc
 		}
+		if len(in[i].ResponsesRawInput) > 0 {
+			out[i].ResponsesRawInput = append(json.RawMessage(nil), in[i].ResponsesRawInput...)
+		}
 	}
 	return out
 }

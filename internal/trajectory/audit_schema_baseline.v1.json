@@ -732,6 +732,23 @@
     },
     {
       "source": "codex",
+      "event_type": "compacted",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.message", "types": ["string"], "optional": true},
+        {"path": "$.payload.replacement_history", "types": ["array"], "optional": true},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
       "event_type": "event_msg:agent_message",
       "optional": true,
       "builds": [
@@ -857,6 +874,36 @@
     },
     {
       "source": "codex",
+      "event_type": "event_msg:thread_settings_applied",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.thread_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings", "types": ["object"], "optional": true},
+        {"path": "$.payload.thread_settings.approval_policy", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.collaboration_mode", "types": ["object"], "optional": true},
+        {"path": "$.payload.thread_settings.collaboration_mode.mode", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.collaboration_mode.settings", "types": ["object"], "optional": true},
+        {"path": "$.payload.thread_settings.collaboration_mode.settings.model", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.collaboration_mode.settings.reasoning_effort", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.cwd", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.effort", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.model", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.model_provider_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.reasoning_effort", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.service_tier", "types": ["string"], "optional": true},
+        {"path": "$.payload.type", "types": ["string"]},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
       "event_type": "event_msg:token_count",
       "optional": true,
       "builds": [
@@ -900,6 +947,92 @@
         {"path": "$.ordinal", "types": ["number"], "optional": true},
         {"path": "$.payload", "types": ["object"]},
         {"path": "$.payload.message", "types": ["string"], "optional": true},
+        {"path": "$.payload.type", "types": ["string"]},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "inter_agent_communication_metadata",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.trigger_turn", "types": ["boolean"], "optional": true},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "response_item:additional_tools",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.metadata", "types": ["object"], "optional": true},
+        {"path": "$.metadata.client_authored", "types": ["boolean"], "optional": true},
+        {"path": "$.metadata.history_sequence", "types": ["number"], "optional": true},
+        {"path": "$.metadata.sampled_through_sequence", "types": ["number"], "optional": true},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.id", "types": ["string"], "optional": true},
+        {"path": "$.payload.role", "types": ["string"], "optional": true},
+        {"path": "$.payload.tools", "types": ["array"], "optional": true},
+        {"path": "$.payload.type", "types": ["string"]},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "response_item:agent_message",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.metadata", "types": ["object"], "optional": true},
+        {"path": "$.metadata.client_authored", "types": ["boolean"], "optional": true},
+        {"path": "$.metadata.history_sequence", "types": ["number"], "optional": true},
+        {"path": "$.metadata.sampled_through_sequence", "types": ["number"], "optional": true},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.author", "types": ["string"], "optional": true},
+        {"path": "$.payload.content", "types": ["array", "string"], "optional": true},
+        {"path": "$.payload.id", "types": ["string"], "optional": true},
+        {"path": "$.payload.recipient", "types": ["string"], "optional": true},
+        {"path": "$.payload.type", "types": ["string"]},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "response_item:configuration_update",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.metadata", "types": ["object"], "optional": true},
+        {"path": "$.metadata.client_authored", "types": ["boolean"], "optional": true},
+        {"path": "$.metadata.harness_authored_configuration", "types": ["boolean"], "optional": true},
+        {"path": "$.metadata.history_sequence", "types": ["number"], "optional": true},
+        {"path": "$.metadata.sampled_through_sequence", "types": ["number"], "optional": true},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.reasoning", "types": ["object"], "optional": true},
+        {"path": "$.payload.reasoning.effort", "types": ["string"], "optional": true},
         {"path": "$.payload.type", "types": ["string"]},
         {"path": "$.timestamp", "types": ["string"]},
         {"path": "$.type", "types": ["string"]}
@@ -1081,12 +1214,81 @@
         {"path": "$.payload.id", "types": ["string"]},
         {"path": "$.payload.model_provider", "types": ["string"]},
         {"path": "$.payload.originator", "types": ["string"], "optional": true},
+        {"path": "$.payload.parent_thread_id", "types": ["string"], "optional": true},
         {"path": "$.payload.provider_version", "types": ["string"], "optional": true},
         {"path": "$.payload.runtime_workspace_roots", "types": ["array"], "optional": true},
         {"path": "$.payload.session_id", "types": ["string"], "optional": true},
         {"path": "$.payload.source", "types": ["object", "string"], "optional": true},
+        {"path": "$.payload.source.subagent", "types": ["object"], "optional": true},
+        {"path": "$.payload.source.subagent.other", "types": ["string"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn", "types": ["object"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn.agent_nickname", "types": ["string"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn.agent_path", "types": ["string"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn.agent_role", "types": ["null", "string"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn.depth", "types": ["number"], "optional": true},
+        {"path": "$.payload.source.subagent.thread_spawn.parent_thread_id", "types": ["string"], "optional": true},
         {"path": "$.payload.thread_source", "types": ["string"], "optional": true},
         {"path": "$.payload.timestamp", "types": ["string"], "optional": true},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "thread_settings_applied",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.thread_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings", "types": ["object"], "optional": true},
+        {"path": "$.payload.thread_settings.effort", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.model", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.model_provider_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_settings.reasoning_effort", "types": ["string"], "optional": true},
+        {"path": "$.timestamp", "types": ["string"]},
+        {"path": "$.type", "types": ["string"]}
+      ]
+    },
+    {
+      "source": "codex",
+      "event_type": "token_usage_record",
+      "optional": true,
+      "builds": [
+        {"harness": "codex", "harness_build": "0.178.0-alpha.5"}
+      ],
+      "fields": [
+        {"path": "$", "types": ["object"]},
+        {"path": "$.ordinal", "types": ["number"], "optional": true},
+        {"path": "$.payload", "types": ["object"]},
+        {"path": "$.payload.model", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.thread_token_usage", "types": ["null", "object"], "optional": true},
+        {"path": "$.payload.thread_token_usage.cache_write_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.thread_token_usage.cached_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.thread_token_usage.input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.thread_token_usage.output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.thread_token_usage.reasoning_output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.thread_token_usage.total_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_id", "types": ["string"], "optional": true},
+        {"path": "$.payload.turn_token_usage", "types": ["null", "object"], "optional": true},
+        {"path": "$.payload.turn_token_usage.cache_write_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_token_usage.cached_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_token_usage.input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_token_usage.output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_token_usage.reasoning_output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.turn_token_usage.total_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage", "types": ["null", "object"], "optional": true},
+        {"path": "$.payload.usage.cache_write_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage.cached_input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage.input_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage.output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage.reasoning_output_tokens", "types": ["number"], "optional": true},
+        {"path": "$.payload.usage.total_tokens", "types": ["number"], "optional": true},
         {"path": "$.timestamp", "types": ["string"]},
         {"path": "$.type", "types": ["string"]}
       ]
@@ -1173,7 +1375,9 @@
         {"path": "$.payload.state.host_skills.body", "types": ["string"], "optional": true},
         {"path": "$.payload.state.host_skills.includeInstructions", "types": ["boolean"], "optional": true},
         {"path": "$.payload.state.managed_developer_instructions", "types": ["object"], "optional": true},
-        {"path": "$.payload.state.model", "types": ["string"], "optional": true},
+        {"path": "$.payload.state.model", "types": ["object", "string"], "optional": true},
+        {"path": "$.payload.state.model.instructions", "types": ["string"], "optional": true},
+        {"path": "$.payload.state.model.model", "types": ["string"], "optional": true},
         {"path": "$.payload.state.multi_agent_mode", "types": ["object"], "optional": true},
         {"path": "$.payload.state.multi_agent_mode.mode", "types": ["string"], "optional": true},
         {"path": "$.payload.state.multi_agent_mode.usage_hint_hash", "types": ["string"], "optional": true},
@@ -1181,12 +1385,18 @@
         {"path": "$.payload.state.permissions", "types": ["object"], "optional": true},
         {"path": "$.payload.state.permissions.approved_command_prefixes", "types": ["array"], "optional": true},
         {"path": "$.payload.state.permissions.instructions", "types": ["string"], "optional": true},
-        {"path": "$.payload.state.persistent_mode", "types": ["object"], "optional": true},
+        {"path": "$.payload.state.persistent_mode", "types": ["null", "object"], "optional": true},
+        {"path": "$.payload.state.persistent_mode.instructions", "types": ["string"], "optional": true},
+        {"path": "$.payload.state.persistent_turn_budget", "types": ["null", "object"], "optional": true},
+        {"path": "$.payload.state.persistent_turn_budget.deadline", "types": ["string"], "optional": true},
+        {"path": "$.payload.state.persistent_turn_budget.instructions", "types": ["string"], "optional": true},
         {"path": "$.payload.state.plugins_instructions", "types": ["boolean"], "optional": true},
         {"path": "$.payload.state.realtime", "types": ["object"], "optional": true},
         {"path": "$.payload.state.realtime.active", "types": ["boolean"], "optional": true},
         {"path": "$.payload.state.skills", "types": ["object"], "optional": true},
         {"path": "$.payload.state.skills.includeInstructions", "types": ["boolean"], "optional": true},
+        {"path": "$.payload.state.tools", "types": ["object"], "optional": true},
+        {"path": "$.payload.state.top_level_tools", "types": ["object"], "optional": true},
         {"path": "$.timestamp", "types": ["string"]},
         {"path": "$.type", "types": ["string"]}
       ]

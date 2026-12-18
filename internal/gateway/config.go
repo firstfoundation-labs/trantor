@@ -134,6 +134,9 @@ type Config struct {
 	PinUpstreamCredential    bool
 	AnthropicModelTiers      map[string]string
 	StrictAnthropicModelMap  bool
+	ModelAliases             map[string]string
+	KeyringHeadroom          func(context.Context) *KeyringHeadroom
+	ModelKeyringHeadroom     func(context.Context, string) *KeyringHeadroom
 	UpstreamResponseObserver func(status int, header http.Header)
 	// UpstreamTransportErrorObserver reports only transient dial/read/EOF/reset failures.
 	UpstreamTransportErrorObserver func(error)
@@ -147,6 +150,7 @@ type Config struct {
 	// DefaultReasoningEffort applies to chat and responses requests that set no
 	// reasoning effort of their own. Empty leaves such requests unchanged.
 	DefaultReasoningEffort      string
+	ThinkingAnswerReserve       int
 	EngineCacheRequireExactSpan bool
 	InKernelModel               *model.Model
 	NativeChatPlanner           agent.Planner
@@ -175,6 +179,8 @@ type Config struct {
 	// VDSO toggles the kernel's dedup fast path for trantor_syscall.
 	VDSO         bool
 	Invalidation string
+	// ServerName is surfaced in the MCP serverInfo handshake (default DefaultMCPServerName).
+	ServerName string
 	// Version is surfaced in the MCP serverInfo handshake (default "dev").
 	Version              string
 	OutcomeStorePath     string
@@ -245,6 +251,7 @@ type Config struct {
 	DeferMCPTools              bool
 	DisableMCPDefer            bool
 	MCPToolCeiling             int
+	MCPToolNames               string
 	ModelVision                bool
 	DeferColdTools             bool
 	RouteManifest              *modelroute.Manifest

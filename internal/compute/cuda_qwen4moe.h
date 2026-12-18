@@ -45,6 +45,7 @@ void fcuda_qwen4moe_lru_close(void);
 void fcuda_qwen4moe_lru_register_layer(int layer, const uint8_t *g_mapped, const uint8_t *u_mapped, const uint8_t *d_mapped);
 int fcuda_qwen4moe_lru_promote_pending(int max_per_step);
 int fcuda_qwen4moe_moe_q4k_mapped_lru_step_f32(int layer, const uint8_t *gate_mapped, const uint8_t *up_mapped, const uint8_t *down_mapped, size_t gate_stride, size_t up_stride, size_t down_stride, const int *d_ids, const float *d_weights, int k, const float *x, float *out, float *scratch_mid, float *scratch_down, int inter, int hidden);
+int fcuda_qwen4moe_moe_q4k_mapped_lru_step_ex_f32(int layer, const uint8_t *gate_mapped, const uint8_t *up_mapped, const uint8_t *down_mapped, size_t gate_stride, size_t up_stride, size_t down_stride, const int *d_ids, const float *d_weights, int k, const float *x, float *out, float *scratch_mid, float *scratch_down, int inter, int hidden, int reuse_q8);
 int fcuda_qwen4moe_prefill_stage_begin(int layer, const uint8_t *g_mapped, const uint8_t *u_mapped, const uint8_t *d_mapped, size_t g_stride, size_t u_stride, size_t d_stride, const int *h_eids, int n_eids);
 int fcuda_qwen4moe_prefill_stage_wait(void);
 int fcuda_qwen4moe_route_topk_batch_f32(const float *d_logits, int *h_out_ids, float *h_out_w, int P, int n_experts, int top_k, int norm_topk);
@@ -60,6 +61,13 @@ int fcuda_qwen4moe_graph_replay(int cur_pos, int pos_t, int pos_h, int pos_w, in
 int fcuda_qwen4moe_grouped_rmsnorm_q8_f32(const float *x, const float *w, float *y, void *q_scratch, int hc_count, int hidden, float eps, int gain1p);
 int fcuda_qwen4moe_mhc_collapse_q8_f32(const float *normed, const float *up_out, float *collapsed, void *q_scratch, int hc_count, int hidden);
 int fcuda_qwen4moe_silu_scale_slice_q8_f32(const float *src, float *dst, void *q_scratch, int n, float scale);
+
+int fcuda_hotreload_argpack_load(int slot, const void *image, size_t image_bytes, const char *symbol, int block_dim, int shared_mem_bytes, char *err_buf, int err_cap);
+int fcuda_hotreload_argpack_unload(int slot);
+int fcuda_hotreload_argpack_active(int slot);
+uint64_t fcuda_hotreload_argpack_launches(int slot);
+void fcuda_hotreload_argpack_reset_launches(int slot);
+uint32_t fcuda_hotreload_argpack_active_mask(void);
 
 #ifdef __cplusplus
 }

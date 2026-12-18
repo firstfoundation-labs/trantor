@@ -97,6 +97,7 @@ func Project(events []harnesskit.Envelope) (Projection, error) {
 			}
 			p.Usage.InputTokens += v.InputTokens
 			p.Usage.OutputTokens += v.OutputTokens
+			p.Usage.CacheReadTokens += v.CacheReadTokens
 			p.Usage.CostMicros += v.CostMicros
 		}
 	}

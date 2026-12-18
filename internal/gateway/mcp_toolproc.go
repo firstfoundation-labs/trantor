@@ -17,7 +17,8 @@ import (
 const (
 	mcpToolprocEnvJournal = "TRANTOR_TOOLPROC_JOURNAL"
 
-	mcpToolprocJournalRel = ".trantor/toolproc/journal.jsonl"
+	mcpToolprocJournalRel        = ".trantor/toolproc/journal.jsonl"
+	mcpToolprocTrantorJournalRel = ".trantor/toolproc/journal.jsonl"
 
 	mcpToolprocKillReason = "MCP_CANCELLED"
 
@@ -176,12 +177,12 @@ func (s *Server) mcpToolprocNotify(method string, params json.RawMessage) {
 }
 
 func mcpToolprocAppend(ev toolproc.Event) {
-	path := strings.TrimSpace(os.Getenv(mcpToolprocEnvJournal))
+	path := gatewayEnvForFak(os.Getenv, mcpToolprocEnvJournal)
 	switch strings.ToLower(path) {
 	case "off", "0", "none":
 		return
 	case "":
-		path = mcpToolprocJournalRel
+		path = preferTrantorStateRel(mcpToolprocTrantorJournalRel, mcpToolprocJournalRel)
 	}
 	if toolproc.ValidateEvent(ev) != nil {
 		return

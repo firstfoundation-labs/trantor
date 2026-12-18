@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 
 	"firstfoundation.si/trantor/internal/model"
@@ -48,10 +49,11 @@ type inkling2DSparkConfig struct {
 // token embedding, embedding norm and LM head it shares. TargetVisits are the
 // target layer visits to tap (Inkling2LoopHost.FeatureVisits).
 type Inkling2DSparkModel struct {
-	HP           model.Inkling2DSparkHParams
-	Weights      *model.Inkling2DSparkWeights
-	TargetVisits []int
-	closer       io.Closer
+	HP             model.Inkling2DSparkHParams
+	Weights        *model.Inkling2DSparkWeights
+	TargetVisits   []int
+	DraftShortlist *Inkling2DSparkHybridShortlist
+	closer         io.Closer
 }
 
 func (m *Inkling2DSparkModel) Close() error {
@@ -335,4 +337,517 @@ func Inkling2DSparkTeacherForced(target *Inkling2LoopModel, draft *Inkling2DSpar
 func inkling2DSparkShortlist() int {
 	n, _ := strconv.Atoi(os.Getenv("TRANTOR_INKLING2_DSPARK_SHORTLIST"))
 	return n
+}
+
+const (
+	Inkling2DSparkFullVocab             = 200058
+	Inkling2DSparkDefaultStaticEntries  = 24576
+	Inkling2DSparkDefaultDynamicEntries = 8192
+	Inkling2DSparkDefaultTotalEntries   = Inkling2DSparkDefaultStaticEntries + Inkling2DSparkDefaultDynamicEntries
+	Inkling2DSparkDefaultRescoreTopK    = 256
+	inkling2DSparkQ4GroupSize           = 32
+)
+
+type Inkling2DSparkShortlistConfig struct {
+	FullVocab      int
+	StaticEntries  int
+	DynamicEntries int
+}
+
+type shortlistDynNode struct {
+	tok  int
+	prev *shortlistDynNode
+	next *shortlistDynNode
+}
+
+type Inkling2DSparkHybridShortlist struct {
+	fullVocab  int
+	staticCap  int
+	dynamicCap int
+	staticList []int
+	staticSet  map[int]struct{}
+	dynMap     map[int]*shortlistDynNode
+	dynHead    *shortlistDynNode
+	dynTail    *shortlistDynNode
+}
+
+func NewInkling2DSparkHybridShortlist(cfg Inkling2DSparkShortlistConfig, staticTokens []int) (*Inkling2DSparkHybridShortlist, error) {
+	fullVocab := cfg.FullVocab
+	if fullVocab <= 0 {
+		fullVocab = Inkling2DSparkFullVocab
+	}
+	staticCap := cfg.StaticEntries
+	dynamicCap := cfg.DynamicEntries
+	if staticCap == 0 && dynamicCap == 0 {
+		staticCap = Inkling2DSparkDefaultStaticEntries
+		dynamicCap = Inkling2DSparkDefaultDynamicEntries
+	}
+	if staticCap < 0 || dynamicCap < 0 || staticCap+dynamicCap <= 0 {
+		return nil, fmt.Errorf("inkling2 dspark shortlist: invalid slot counts static=%d dynamic=%d", staticCap, dynamicCap)
+	}
+	if staticCap+dynamicCap > fullVocab {
+		return nil, fmt.Errorf("inkling2 dspark shortlist: slots %d+%d exceed full vocab %d", staticCap, dynamicCap, fullVocab)
+	}
+	s := &Inkling2DSparkHybridShortlist{
+		fullVocab:  fullVocab,
+		staticCap:  staticCap,
+		dynamicCap: dynamicCap,
+		staticList: make([]int, 0, staticCap),
+		staticSet:  make(map[int]struct{}, staticCap),
+		dynMap:     make(map[int]*shortlistDynNode, dynamicCap),
+	}
+	if staticTokens == nil {
+		for tok := 0; tok < staticCap; tok++ {
+			s.staticList = append(s.staticList, tok)
+			s.staticSet[tok] = struct{}{}
+		}
+	} else {
+		for _, tok := range staticTokens {
+			if len(s.staticList) >= staticCap {
+				break
+			}
+			if tok < 0 || tok >= fullVocab {
+				continue
+			}
+			if _, exists := s.staticSet[tok]; exists {
+				continue
+			}
+			s.staticList = append(s.staticList, tok)
+			s.staticSet[tok] = struct{}{}
+		}
+	}
+	return s, nil
+}
+
+func (s *Inkling2DSparkHybridShortlist) FullVocab() int  { return s.fullVocab }
+func (s *Inkling2DSparkHybridShortlist) StaticCap() int  { return s.staticCap }
+func (s *Inkling2DSparkHybridShortlist) DynamicCap() int { return s.dynamicCap }
+func (s *Inkling2DSparkHybridShortlist) Capacity() int   { return s.staticCap + s.dynamicCap }
+func (s *Inkling2DSparkHybridShortlist) Len() int        { return len(s.staticList) + len(s.dynMap) }
+
+func (s *Inkling2DSparkHybridShortlist) BandwidthRatio() float64 {
+	return float64(s.Capacity()) / float64(s.fullVocab)
+}
+
+func (s *Inkling2DSparkHybridShortlist) ActiveBandwidthRatio() float64 {
+	return float64(s.Len()) / float64(s.fullVocab)
+}
+
+func (s *Inkling2DSparkHybridShortlist) IsStatic(tok int) bool {
+	_, ok := s.staticSet[tok]
+	return ok
+}
+
+func (s *Inkling2DSparkHybridShortlist) IsDynamic(tok int) bool {
+	_, ok := s.dynMap[tok]
+	return ok
+}
+
+func (s *Inkling2DSparkHybridShortlist) Contains(tok int) bool {
+	return s.IsStatic(tok) || s.IsDynamic(tok)
+}
+
+func (s *Inkling2DSparkHybridShortlist) Observe(tokens ...int) {
+	if s.dynamicCap == 0 {
+		return
+	}
+	for _, tok := range tokens {
+		if tok < 0 || tok >= s.fullVocab {
+			continue
+		}
+		if _, isStatic := s.staticSet[tok]; isStatic {
+			continue
+		}
+		if node, exists := s.dynMap[tok]; exists {
+			s.moveToFront(node)
+			continue
+		}
+		node := &shortlistDynNode{tok: tok}
+		s.pushFront(node)
+		s.dynMap[tok] = node
+		if len(s.dynMap) > s.dynamicCap {
+			evicted := s.popBack()
+			if evicted != nil {
+				delete(s.dynMap, evicted.tok)
+			}
+		}
+	}
+}
+
+func (s *Inkling2DSparkHybridShortlist) ResetDynamic() {
+	clear(s.dynMap)
+	s.dynHead = nil
+	s.dynTail = nil
+}
+
+func (s *Inkling2DSparkHybridShortlist) StaticTokens() []int {
+	out := make([]int, len(s.staticList))
+	copy(out, s.staticList)
+	return out
+}
+
+func (s *Inkling2DSparkHybridShortlist) DynamicTokens() []int {
+	out := make([]int, 0, len(s.dynMap))
+	for n := s.dynHead; n != nil; n = n.next {
+		out = append(out, n.tok)
+	}
+	return out
+}
+
+func (s *Inkling2DSparkHybridShortlist) ActiveTokens() []int {
+	out := make([]int, 0, s.Len())
+	out = append(out, s.staticList...)
+	for n := s.dynHead; n != nil; n = n.next {
+		out = append(out, n.tok)
+	}
+	return out
+}
+
+func (s *Inkling2DSparkHybridShortlist) pushFront(n *shortlistDynNode) {
+	n.prev = nil
+	n.next = s.dynHead
+	if s.dynHead != nil {
+		s.dynHead.prev = n
+	} else {
+		s.dynTail = n
+	}
+	s.dynHead = n
+}
+
+func (s *Inkling2DSparkHybridShortlist) moveToFront(n *shortlistDynNode) {
+	if s.dynHead == n {
+		return
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		s.dynTail = n.prev
+	}
+	s.pushFront(n)
+}
+
+func (s *Inkling2DSparkHybridShortlist) popBack() *shortlistDynNode {
+	n := s.dynTail
+	if n == nil {
+		return nil
+	}
+	if n.prev != nil {
+		n.prev.next = nil
+	} else {
+		s.dynHead = nil
+	}
+	s.dynTail = n.prev
+	n.prev = nil
+	n.next = nil
+	return n
+}
+
+func f32ToBF16(f float32) uint16 {
+	bits := math.Float32bits(f)
+	if (bits & 0x7fffffff) > 0x7f800000 {
+		return uint16(bits>>16) | 0x0040
+	}
+	lsb := (bits >> 16) & 1
+	return uint16((bits + 0x7fff + lsb) >> 16)
+}
+
+type Inkling2DSparkQ4LMHead struct {
+	rows       int
+	cols       int
+	rowQ4Bytes int
+	numGroups  int
+	q4         []byte
+	scales     []float32
+	bf16       []uint16
+}
+
+func NewInkling2DSparkQ4LMHeadFromBF16(rows, cols int, bf16Raw []byte) (*Inkling2DSparkQ4LMHead, error) {
+	if rows <= 0 || cols <= 0 {
+		return nil, fmt.Errorf("inkling2 dspark q4 head: invalid shape %dx%d", rows, cols)
+	}
+	if len(bf16Raw) < 2*rows*cols {
+		return nil, fmt.Errorf("inkling2 dspark q4 head: bf16 payload %d bytes, want at least %d", len(bf16Raw), 2*rows*cols)
+	}
+	return NewInkling2DSparkQ4LMHeadFromRows(rows, cols, func(r int, dst []float32) {
+		row := bf16Raw[2*r*cols : 2*(r+1)*cols]
+		for c := 0; c < cols; c++ {
+			dst[c] = bf16ToF32(binary.LittleEndian.Uint16(row[2*c:]))
+		}
+	})
+}
+
+func NewInkling2DSparkQ4LMHeadFromRows(rows, cols int, rowFn func(row int, dst []float32)) (*Inkling2DSparkQ4LMHead, error) {
+	if rows <= 0 || cols <= 0 || rowFn == nil {
+		return nil, fmt.Errorf("inkling2 dspark q4 head: invalid shape %dx%d or nil rowFn", rows, cols)
+	}
+	rowQ4Bytes := (cols + 1) / 2
+	numGroups := (cols + inkling2DSparkQ4GroupSize - 1) / inkling2DSparkQ4GroupSize
+	h := &Inkling2DSparkQ4LMHead{
+		rows:       rows,
+		cols:       cols,
+		rowQ4Bytes: rowQ4Bytes,
+		numGroups:  numGroups,
+		q4:         make([]byte, rows*rowQ4Bytes),
+		scales:     make([]float32, rows*numGroups),
+		bf16:       make([]uint16, rows*cols),
+	}
+	buf := make([]float32, cols)
+	for r := 0; r < rows; r++ {
+		rowFn(r, buf)
+		bfRow := h.bf16[r*cols : (r+1)*cols]
+		for c := 0; c < cols; c++ {
+			u := f32ToBF16(buf[c])
+			bfRow[c] = u
+			buf[c] = bf16ToF32(u)
+		}
+		q4Row := h.q4[r*rowQ4Bytes : (r+1)*rowQ4Bytes]
+		scRow := h.scales[r*numGroups : (r+1)*numGroups]
+		for g := 0; g < numGroups; g++ {
+			start := g * inkling2DSparkQ4GroupSize
+			end := start + inkling2DSparkQ4GroupSize
+			if end > cols {
+				end = cols
+			}
+			var maxAbs float32
+			for c := start; c < end; c++ {
+				if v := float32(math.Abs(float64(buf[c]))); v > maxAbs {
+					maxAbs = v
+				}
+			}
+			scale := maxAbs / 7.0
+			scRow[g] = scale
+			var invScale float32
+			if scale > 0 {
+				invScale = 1.0 / scale
+			}
+			for c := start; c < end; c++ {
+				q := 0
+				if invScale > 0 {
+					q = int(math.Round(float64(buf[c] * invScale)))
+					if q < -7 {
+						q = -7
+					} else if q > 7 {
+						q = 7
+					}
+				}
+				nib := byte(q + 8)
+				if c&1 == 0 {
+					q4Row[c>>1] = (q4Row[c>>1] & 0xF0) | (nib & 0x0F)
+				} else {
+					q4Row[c>>1] = (q4Row[c>>1] & 0x0F) | ((nib & 0x0F) << 4)
+				}
+			}
+		}
+	}
+	return h, nil
+}
+
+func (h *Inkling2DSparkQ4LMHead) Rows() int { return h.rows }
+func (h *Inkling2DSparkQ4LMHead) Cols() int { return h.cols }
+
+func (h *Inkling2DSparkQ4LMHead) DotQ4Indexed(row int, activeIdx []int, activeVal []float32) float32 {
+	q4Row := h.q4[row*h.rowQ4Bytes : (row+1)*h.rowQ4Bytes]
+	scRow := h.scales[row*h.numGroups : (row+1)*h.numGroups]
+	var sum float32
+	for i, c := range activeIdx {
+		packed := q4Row[c>>1]
+		nib := int((packed>>uint((c&1)*4))&0x0F) - 8
+		sum += float32(nib) * scRow[c>>5] * activeVal[i]
+	}
+	return sum
+}
+
+func (h *Inkling2DSparkQ4LMHead) DotBF16Exact(row int, x []float32) float32 {
+	bfRow := h.bf16[row*h.cols : (row+1)*h.cols]
+	var sum float32
+	for c, xv := range x {
+		sum += bf16ToF32(bfRow[c]) * xv
+	}
+	return sum
+}
+
+func (h *Inkling2DSparkQ4LMHead) ScoreFullVocabExact(x []float32) (int, float32) {
+	bestTok := 0
+	bestScore := float32(math.Inf(-1))
+	for r := 0; r < h.rows; r++ {
+		s := h.DotBF16Exact(r, x)
+		if s > bestScore {
+			bestScore = s
+			bestTok = r
+		}
+	}
+	return bestTok, bestScore
+}
+
+type Inkling2DSparkScoredToken struct {
+	Token int
+	Score float32
+}
+
+type Inkling2DSparkDraftScoreResult struct {
+	BestToken      int
+	BestScore      float32
+	ActiveChannels int
+	ShortlistLen   int
+	RescoredCount  int
+	BandwidthRatio float64
+	FallbackUsed   bool
+}
+
+type Inkling2DSparkTargetScoreResult struct {
+	Token        int
+	Score        float32
+	InShortlist  bool
+	FallbackUsed bool
+}
+
+type Inkling2DSparkDraftScorer struct {
+	Shortlist      *Inkling2DSparkHybridShortlist
+	Head           *Inkling2DSparkQ4LMHead
+	RescoreTopK    int
+	ChannelDivisor int
+}
+
+func NewInkling2DSparkDraftScorer(shortlist *Inkling2DSparkHybridShortlist, head *Inkling2DSparkQ4LMHead, rescoreTopK int) (*Inkling2DSparkDraftScorer, error) {
+	if shortlist == nil || head == nil {
+		return nil, fmt.Errorf("inkling2 dspark scorer: shortlist and head are required")
+	}
+	if shortlist.FullVocab() > head.Rows() {
+		return nil, fmt.Errorf("inkling2 dspark scorer: shortlist vocab %d exceeds head rows %d", shortlist.FullVocab(), head.Rows())
+	}
+	if rescoreTopK <= 0 {
+		rescoreTopK = Inkling2DSparkDefaultRescoreTopK
+	}
+	return &Inkling2DSparkDraftScorer{
+		Shortlist:      shortlist,
+		Head:           head,
+		RescoreTopK:    rescoreTopK,
+		ChannelDivisor: 4,
+	}, nil
+}
+
+func (sc *Inkling2DSparkDraftScorer) SelectActiveChannels(x []float32) ([]int, []float32) {
+	div := sc.ChannelDivisor
+	if div <= 0 {
+		div = 4
+	}
+	k := len(x) / div
+	if k < 1 {
+		k = 1
+	}
+	if k > len(x) {
+		k = len(x)
+	}
+	idx := make([]int, len(x))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(i, j int) bool {
+		ai := math.Abs(float64(x[idx[i]]))
+		aj := math.Abs(float64(x[idx[j]]))
+		if ai != aj {
+			return ai > aj
+		}
+		return idx[i] < idx[j]
+	})
+	activeIdx := idx[:k]
+	activeVal := make([]float32, k)
+	for i, c := range activeIdx {
+		activeVal[i] = x[c]
+	}
+	return activeIdx, activeVal
+}
+
+func (sc *Inkling2DSparkDraftScorer) FirstPassQ4(x []float32) ([]Inkling2DSparkScoredToken, int) {
+	activeIdx, activeVal := sc.SelectActiveChannels(x)
+	tokens := sc.Shortlist.ActiveTokens()
+	if len(tokens) == 0 {
+		return nil, len(activeIdx)
+	}
+	scored := make([]Inkling2DSparkScoredToken, len(tokens))
+	for i, tok := range tokens {
+		scored[i] = Inkling2DSparkScoredToken{
+			Token: tok,
+			Score: sc.Head.DotQ4Indexed(tok, activeIdx, activeVal),
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].Score != scored[j].Score {
+			return scored[i].Score > scored[j].Score
+		}
+		return scored[i].Token < scored[j].Token
+	})
+	topK := sc.RescoreTopK
+	if topK <= 0 {
+		topK = Inkling2DSparkDefaultRescoreTopK
+	}
+	if topK > len(scored) {
+		topK = len(scored)
+	}
+	return scored[:topK], len(activeIdx)
+}
+
+func (sc *Inkling2DSparkDraftScorer) RescoreBF16(x []float32, candidates []Inkling2DSparkScoredToken) (int, float32) {
+	bestTok := -1
+	bestScore := float32(math.Inf(-1))
+	for _, cand := range candidates {
+		s := sc.Head.DotBF16Exact(cand.Token, x)
+		if s > bestScore || (s == bestScore && (bestTok < 0 || cand.Token < bestTok)) {
+			bestScore = s
+			bestTok = cand.Token
+		}
+	}
+	return bestTok, bestScore
+}
+
+func (sc *Inkling2DSparkDraftScorer) ScoreDraft(x []float32) (Inkling2DSparkDraftScoreResult, error) {
+	if len(x) != sc.Head.Cols() {
+		return Inkling2DSparkDraftScoreResult{}, fmt.Errorf("inkling2 dspark scorer: hidden dim %d, want %d", len(x), sc.Head.Cols())
+	}
+	if sc.Shortlist.Len() == 0 {
+		tok, score := sc.Head.ScoreFullVocabExact(x)
+		return Inkling2DSparkDraftScoreResult{
+			BestToken:      tok,
+			BestScore:      score,
+			ActiveChannels: len(x),
+			ShortlistLen:   0,
+			RescoredCount:  sc.Head.Rows(),
+			BandwidthRatio: sc.Shortlist.BandwidthRatio(),
+			FallbackUsed:   true,
+		}, nil
+	}
+	candidates, activeChannels := sc.FirstPassQ4(x)
+	bestTok, bestScore := sc.RescoreBF16(x, candidates)
+	return Inkling2DSparkDraftScoreResult{
+		BestToken:      bestTok,
+		BestScore:      bestScore,
+		ActiveChannels: activeChannels,
+		ShortlistLen:   sc.Shortlist.Len(),
+		RescoredCount:  len(candidates),
+		BandwidthRatio: sc.Shortlist.BandwidthRatio(),
+		FallbackUsed:   false,
+	}, nil
+}
+
+func (sc *Inkling2DSparkDraftScorer) ScoreTargetWithFallback(x []float32, targetToken int, observeOnFallback bool) (Inkling2DSparkTargetScoreResult, error) {
+	if len(x) != sc.Head.Cols() {
+		return Inkling2DSparkTargetScoreResult{}, fmt.Errorf("inkling2 dspark scorer: hidden dim %d, want %d", len(x), sc.Head.Cols())
+	}
+	if targetToken < 0 || targetToken >= sc.Shortlist.FullVocab() {
+		return Inkling2DSparkTargetScoreResult{}, fmt.Errorf("inkling2 dspark scorer: target token %d out of range [0, %d)", targetToken, sc.Shortlist.FullVocab())
+	}
+	inShortlist := sc.Shortlist.Contains(targetToken)
+	score := sc.Head.DotBF16Exact(targetToken, x)
+	if !inShortlist && observeOnFallback {
+		sc.Shortlist.Observe(targetToken)
+	}
+	return Inkling2DSparkTargetScoreResult{
+		Token:        targetToken,
+		Score:        score,
+		InShortlist:  inShortlist,
+		FallbackUsed: !inShortlist,
+	}, nil
 }

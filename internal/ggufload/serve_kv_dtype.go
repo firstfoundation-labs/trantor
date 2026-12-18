@@ -17,6 +17,7 @@ const (
 	ServeKVAsym
 	ServeKVK2V1
 	ServeKVQ4_0
+	ServeKVQ6_0
 )
 
 // String returns the canonical KV dtype selector token for d.
@@ -36,6 +37,8 @@ func (d ServeKVDType) String() string {
 		return "k2v1"
 	case ServeKVQ4_0:
 		return "q4_0"
+	case ServeKVQ6_0:
+		return "q6_0"
 	default:
 		return "f32"
 	}
@@ -49,6 +52,8 @@ func (d ServeKVDType) BytesPerElement() float64 {
 		return 36.0 / 32.0
 	case ServeKVQ4_0:
 		return 24.0 / 32.0
+	case ServeKVQ6_0:
+		return 98.0 / 128.0
 	case ServeKVFP8:
 		return 1.0
 	case ServeKVNVFP4:
@@ -77,12 +82,14 @@ func ParseServeKVDType(raw string) (ServeKVDType, error) {
 		return ServeKVQ8_0, nil
 	case "q4_0", "q4":
 		return ServeKVQ4_0, nil
+	case "q6_0", "q6", "int6", "kv6":
+		return ServeKVQ6_0, nil
 	case "f16", "fp16":
 		return ServeKVF16, nil
 	case "", "f32", "fp32":
 		return ServeKVF32, nil
 	default:
-		return ServeKVF32, fmt.Errorf("serve: KV dtype %q is not f32, f16, q8_0, q4_0, fp8, nvfp4, fp8k_nvfp4v, or k2v1", raw)
+		return ServeKVF32, fmt.Errorf("serve: KV dtype %q is not f32, f16, q8_0, q6_0, q4_0, fp8, nvfp4, fp8k_nvfp4v, or k2v1", raw)
 	}
 }
 

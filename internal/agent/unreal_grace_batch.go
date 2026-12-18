@@ -1,6 +1,9 @@
 package agent
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // UnrealGraceBatcher coordinates a tool-completion grace window scoped to the
 // latest turn's calls and a heartbeat check-in only while waiting on tools.
@@ -53,4 +56,71 @@ func (g *UnrealGraceBatcher) DecideAction(now time.Time) string {
 		return "checkin"
 	}
 	return "wait"
+}
+
+func (g *UnrealGraceBatcher) AddCalls(now time.Time, callIDs []string) {
+	if g.pendingCalls == nil {
+		g.pendingCalls = make(map[string]bool, len(callIDs))
+	}
+	for _, id := range callIDs {
+		if id != "" {
+			g.pendingCalls[id] = true
+		}
+	}
+	if g.graceDeadline.IsZero() {
+		g.graceDeadline = now.Add(g.GraceWindow)
+	}
+	if g.lastCheckIn.IsZero() {
+		g.lastCheckIn = now
+	}
+}
+
+func (g *UnrealGraceBatcher) FlushCompleted(now time.Time) []string {
+	out := make([]string, len(g.completed))
+	copy(out, g.completed)
+	g.completed = nil
+	if len(g.pendingCalls) > 0 {
+		g.graceDeadline = now.Add(g.GraceWindow)
+		g.lastCheckIn = now
+	} else {
+		g.graceDeadline = time.Time{}
+	}
+	return out
+}
+
+func (g *UnrealGraceBatcher) PendingIDs() []string {
+	if len(g.pendingCalls) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.pendingCalls))
+	for id := range g.pendingCalls {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (g *UnrealGraceBatcher) HasPending() bool {
+	return len(g.pendingCalls) > 0
+}
+
+func (g *UnrealGraceBatcher) NextWakeDelay(now time.Time) (time.Duration, bool) {
+	if len(g.completed) > 0 {
+		d := g.graceDeadline.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	if len(g.pendingCalls) > 0 && len(g.completed) == 0 {
+		if g.HeartbeatWait <= 0 {
+			return 0, false
+		}
+		d := g.lastCheckIn.Add(g.HeartbeatWait).Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
 }

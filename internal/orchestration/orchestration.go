@@ -21,10 +21,11 @@ const SchemaVersion = "trantor-orchestration-plan/1"
 type Profile string
 
 const (
-	ProfileOff       Profile = "off"
-	ProfileAuto      Profile = "auto"
-	ProfileFast      Profile = "fast"
-	ProfileUltracode Profile = "ultracode"
+	ProfileOff        Profile = "off"
+	ProfileAuto       Profile = "auto"
+	ProfileFast       Profile = "fast"
+	ProfileUltracode  Profile = "ultracode"
+	ProfilePersistent Profile = "persistent"
 )
 
 type SupportLevel string
@@ -327,6 +328,7 @@ type WorkflowPlan struct {
 	Degradations []Degradation      `json:"degradations"`
 	Explanation  []string           `json:"explanation"`
 	Fast         *FastExecutionPlan `json:"fast,omitempty"`
+	Persistent   *PersistentPlan    `json:"persistent,omitempty"`
 	Width        *WidthSelection    `json:"width,omitempty"`
 	Warnings     []string           `json:"warnings,omitempty"`
 }
@@ -449,7 +451,7 @@ func Resolve(req OrchestrationProfile, task TaskSpec, caps HarnessCapabilities) 
 	if req.Name == "" {
 		req.Name = ProfileAuto
 	}
-	if req.Name != ProfileOff && req.Name != ProfileAuto && req.Name != ProfileFast && req.Name != ProfileUltracode {
+	if req.Name != ProfileOff && req.Name != ProfileAuto && req.Name != ProfileFast && req.Name != ProfileUltracode && req.Name != ProfilePersistent {
 		return Resolution{}, fmt.Errorf("unknown profile %q", req.Name)
 	}
 	workers, tokens, attended, witness := 1, int64(4096), false, false
@@ -474,6 +476,10 @@ func Resolve(req OrchestrationProfile, task TaskSpec, caps HarnessCapabilities) 
 	} else if req.Name == ProfileUltracode {
 		workers, tokens, witness = 4, 65536, true
 		prov = append(prov, Provenance{"profile", "preset.ultracode", resolvedProfile})
+	} else if req.Name == ProfilePersistent {
+		workers, tokens, witness = 1, 131072, true
+		resolvedProfile = ProfilePersistent
+		prov = append(prov, Provenance{"profile", "preset.persistent", resolvedProfile})
 	} else {
 		resolvedProfile = ProfileOff
 		prov = append(prov, Provenance{"profile", "preset.off", resolvedProfile})
@@ -565,13 +571,25 @@ func Resolve(req OrchestrationProfile, task TaskSpec, caps HarnessCapabilities) 
 	if req.Strict && len(deg) > 0 {
 		return Resolution{}, fmt.Errorf("%w: %s", ErrStrictDegradation, deg[0].Reason)
 	}
-	roles := []Role{{ID: "lead", Purpose: "decompose and reconcile", TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))}}
+	var roles []Role
 	var dag []Edge
-	if multi {
-		for i := 1; i < workers; i++ {
-			id := fmt.Sprintf("worker-%d", i)
-			roles = append(roles, Role{ID: id, Purpose: "execute leased task", TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))})
-			dag = append(dag, Edge{id, "lead"})
+	if resolvedProfile == ProfilePersistent {
+		roles = []Role{{ID: PersistentWorkerRoleID, Purpose: PersistentWorkerRolePurpose, TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))}}
+		if multi {
+			for i := 1; i < workers; i++ {
+				id := fmt.Sprintf("worker-%d", i)
+				roles = append(roles, Role{ID: id, Purpose: "execute leased task", TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))})
+				dag = append(dag, Edge{id, PersistentWorkerRoleID})
+			}
+		}
+	} else {
+		roles = []Role{{ID: "lead", Purpose: "decompose and reconcile", TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))}}
+		if multi {
+			for i := 1; i < workers; i++ {
+				id := fmt.Sprintf("worker-%d", i)
+				roles = append(roles, Role{ID: id, Purpose: "execute leased task", TaskID: task.ID, Access: ChildAccess{Mode: ChildAccessObserve}, Supervision: supervisionpolicy.IndependentChildSpec("orchestration", supervisionpolicy.DomainID(task.ID))})
+				dag = append(dag, Edge{id, "lead"})
+			}
 		}
 	}
 	if err := applyWorkerAccess(roles, task.WorkerAccess); err != nil {
@@ -593,7 +611,7 @@ func Resolve(req OrchestrationProfile, task TaskSpec, caps HarnessCapabilities) 
 	}
 	if task.Pins.Effort != "" {
 		effort := strings.ToLower(strings.TrimSpace(task.Pins.Effort))
-		if effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" {
+		if effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "persistent" {
 			return Resolution{}, fmt.Errorf("fast intent: invalid effort pin %q", task.Pins.Effort)
 		}
 		solRoute.ReasoningEffort = effort
@@ -621,10 +639,15 @@ func Resolve(req OrchestrationProfile, task TaskSpec, caps HarnessCapabilities) 
 		astraRoute.Selected = resolvedProfile == ProfileUltracode && workers > 1 && IsAstraModel(solRoute.WorkerModel)
 	}
 	explain := []string{fmt.Sprintf("profile %s resolved from %s work", resolvedProfile, task.WorkClass), fmt.Sprintf("budget capped at %d workers and %d tokens", workers, tokens), fmt.Sprintf("task execution remains delegated to taskmgr with engine reference %s", engine)}
+	var persistentPlan *PersistentPlan
+	if resolvedProfile == ProfilePersistent {
+		persistentPlan = DefaultPersistentPlan()
+		explain = append(explain, "geometry depth_first: single persistent lane iterates under durable deadline with external witness verification and critique (contrast breadth-first ultracode fan-out)")
+	}
 	for _, d := range deg {
 		explain = append(explain, "degraded: "+d.Reason)
 	}
-	plan := WorkflowPlan{Schema: SchemaVersion, Profile: resolvedProfile, TaskID: task.ID, WorkClass: task.WorkClass, Roles: roles, DAG: dag, Budget: Budget{workers, tokens}, Leases: LeasePolicy{"taskmgr", multi}, Witness: WitnessPolicy{witness, witness}, Reconcile: ReconcilePolicy{multi, "effect-readback"}, Interaction: InteractionPolicy{attended, multi, multi}, EngineRef: engine, SOLRoute: solRoute, AstraRoute: astraRoute, Degradations: deg, Explanation: explain, Width: width, Warnings: witnessWarnings}
+	plan := WorkflowPlan{Schema: SchemaVersion, Profile: resolvedProfile, TaskID: task.ID, WorkClass: task.WorkClass, Roles: roles, DAG: dag, Budget: Budget{workers, tokens}, Leases: LeasePolicy{"taskmgr", multi}, Witness: WitnessPolicy{witness, witness}, Reconcile: ReconcilePolicy{multi, "effect-readback"}, Interaction: InteractionPolicy{attended, multi, multi}, EngineRef: engine, SOLRoute: solRoute, AstraRoute: astraRoute, Degradations: deg, Explanation: explain, Persistent: persistentPlan, Width: width, Warnings: witnessWarnings}
 	if err := NormalizeWorkflowPlanAccess(&plan); err != nil {
 		return Resolution{}, err
 	}

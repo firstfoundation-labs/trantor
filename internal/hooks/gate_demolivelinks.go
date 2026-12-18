@@ -32,7 +32,7 @@ const (
 	demoLiveLinksPublishedURL        = "https://anthony-chaudhary.github.io/trantor/demos.html"
 	demoLiveLinksTrantorPublishedURL = "https://firstfoundation-labs.github.io/trantor/demos.html"
 	demoLiveLinksPreviewPath         = "visuals/social-preview.png"
-	demoLiveLinksPreviewURL          = "https://raw.githubusercontent.com/anthony-chaudhary/trantor/main/visuals/social-preview.png"
+	demoLiveLinksPreviewURL          = "https://raw.githubusercontent.com/firstfoundation-labs/trantor/release/visuals/social-preview.png"
 	demoLiveLinksTrantorPreviewURL   = "https://raw.githubusercontent.com/firstfoundation-labs/trantor/release/visuals/social-preview.png"
 	demoLiveLinksPNGMagic            = "\x89PNG\r\n\x1a\n"
 )

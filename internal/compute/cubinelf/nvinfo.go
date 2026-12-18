@@ -254,6 +254,11 @@ type RegCount struct {
 	RegCount    uint32
 }
 
+type FrameSize struct {
+	SymbolIndex uint32
+	FrameSize   uint32
+}
+
 func IterNVInfo(data []byte) iter.Seq2[NVInfoEntry, error] {
 	return func(yield func(NVInfoEntry, error) bool) {
 		pos := 0
@@ -436,5 +441,27 @@ func DecodeRegCount(e NVInfoEntry) (RegCount, error) {
 	return RegCount{
 		SymbolIndex: binary.LittleEndian.Uint32(e.Value[0:4]),
 		RegCount:    binary.LittleEndian.Uint32(e.Value[4:8]),
+	}, nil
+}
+
+func EncodeFrameSize(f FrameSize) NVInfoEntry {
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[0:4], f.SymbolIndex)
+	binary.LittleEndian.PutUint32(buf[4:8], f.FrameSize)
+	return NVInfoEntry{
+		Format: EIFMT_SVAL,
+		Attr:   EIATTR_FRAME_SIZE,
+		Value:  buf[:],
+	}
+}
+
+func DecodeFrameSize(e NVInfoEntry) (FrameSize, error) {
+	if e.Format != EIFMT_SVAL || e.Attr != EIATTR_FRAME_SIZE || len(e.Value) != 8 {
+		return FrameSize{}, fmt.Errorf("%w: FRAME_SIZE format=0x%02x attr=%s len=%d",
+			ErrNVInfoInvalidEntry, uint8(e.Format), e.Attr, len(e.Value))
+	}
+	return FrameSize{
+		SymbolIndex: binary.LittleEndian.Uint32(e.Value[0:4]),
+		FrameSize:   binary.LittleEndian.Uint32(e.Value[4:8]),
 	}, nil
 }

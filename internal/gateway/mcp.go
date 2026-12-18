@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -21,7 +22,6 @@ import (
 	"firstfoundation.si/trantor/internal/ctxmmu"
 	"firstfoundation.si/trantor/internal/gateway/mcpdesc"
 	"firstfoundation.si/trantor/internal/hil"
-	"firstfoundation.si/trantor/internal/numfmt"
 	"firstfoundation.si/trantor/internal/toolplugin"
 )
 
@@ -321,7 +321,7 @@ func (s *Server) initializeResult(params json.RawMessage) map[string]any {
 			},
 			"prompts": map[string]any{},
 		},
-		"serverInfo": map[string]any{"name": "trantor-gateway", "version": s.version},
+		"serverInfo": map[string]any{"name": s.mcpServerName(), "version": s.version},
 	}
 }
 
@@ -442,11 +442,11 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 		return nil, e
 	}
 	// Hidden tools return the same "unknown tool" error as missing ones to avoid existence leaks.
-	if s.exposeAllow != nil && !s.exposeAllow(p.Name) {
+	if s.exposeAllow != nil && !gatewayToolNameAllowed(s.exposeAllow, p.Name) {
 		return nil, &rpcError{Code: rpcInvalidParams, Message: "unknown tool: " + p.Name}
 	}
 	s.metrics.observeFakVerbCall()
-	switch p.Name {
+	switch gatewayDispatchToolName(p.Name) {
 	case remoteMaintenanceTool:
 		response, err := s.callRemoteMaintenance(ctx, p.Arguments)
 		if err != nil {
@@ -737,7 +737,7 @@ func unpageFakReadPayload(ctx context.Context, payload []byte) []byte {
 	if paged, _ := m["_paged"].(bool); !paged {
 		return payload
 	}
-	maxRead := numfmt.EnvPositiveInt("TRANTOR_READ_OVERSIZE_BYTES", ctxmmu.ReadOversizeBytes)
+	maxRead := gatewayEnvPositiveInt(os.Getenv, "TRANTOR_READ_OVERSIZE_BYTES", ctxmmu.ReadOversizeBytes)
 	if size, ok := m["size"].(float64); ok && int(size) > maxRead {
 		return payload
 	}
@@ -1063,12 +1063,22 @@ func SearchTools(descriptors []map[string]any, req ToolsSearchRequest) (ToolsSea
 	}
 
 	if selected != "" {
-		cleanSelected := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(selected, "mcp__trantor_guard__"), "mcp__trantor__"), "functions.")
+		cleanSelected := stripMCPToolPrefixes(selected)
 		t, ok := byName[selected]
 		if !ok {
 			t, ok = byName[cleanSelected]
 			if ok {
 				selected = cleanSelected
+			}
+		}
+		if !ok {
+			dispatchSelected := gatewayDispatchToolName(cleanSelected)
+			if t2, ok2 := byName[dispatchSelected]; ok2 {
+				t, ok, selected = t2, true, dispatchSelected
+			} else if alias, hasAlias := gatewayTrantorToolAlias(dispatchSelected); hasAlias {
+				if t3, ok3 := byName[alias]; ok3 {
+					t, ok, selected = t3, true, alias
+				}
 			}
 		}
 		if !ok {
@@ -1088,12 +1098,21 @@ func SearchTools(descriptors []map[string]any, req ToolsSearchRequest) (ToolsSea
 
 	trimmedQuery := strings.TrimSpace(req.Query)
 	if trimmedQuery != "" {
-		cleanQuery := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(trimmedQuery, "mcp__trantor_guard__"), "mcp__trantor__"), "functions.")
+		cleanQuery := stripMCPToolPrefixes(trimmedQuery)
 		target := ""
 		if _, ok := byName[trimmedQuery]; ok && (req.Limit == 1 || !strings.Contains(trimmedQuery, " ")) {
 			target = trimmedQuery
 		} else if _, ok := byName[cleanQuery]; ok && (req.Limit == 1 || !strings.Contains(cleanQuery, " ")) {
 			target = cleanQuery
+		} else if !strings.Contains(cleanQuery, " ") {
+			dispatchQuery := gatewayDispatchToolName(cleanQuery)
+			if _, ok := byName[dispatchQuery]; ok {
+				target = dispatchQuery
+			} else if alias, hasAlias := gatewayTrantorToolAlias(dispatchQuery); hasAlias {
+				if _, ok := byName[alias]; ok {
+					target = alias
+				}
+			}
 		}
 		if target != "" {
 			t := byName[target]

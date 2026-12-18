@@ -8,7 +8,6 @@ import (
 	"math"
 	"sort"
 
-	"firstfoundation.si/trantor/internal/codegraph"
 	"firstfoundation.si/trantor/internal/compute"
 	"firstfoundation.si/trantor/internal/model/activation"
 	"firstfoundation.si/trantor/internal/model/norm"
@@ -292,17 +291,19 @@ func InlineGraphFunctions(program GraphInlineProgram, maxInstructions int) (Grap
 		return GraphInlineProgram{}, GraphInlineReceipt{}, fmt.Errorf("entry function %q is missing", program.Entry)
 	}
 
-	calls := codegraph.NewGraph()
+	adj := make(map[string][]string, len(functions))
 	referenced := make(map[string]bool)
 	selfCall := make(map[string]bool)
 	for name, fn := range functions {
-		calls.AddNode(codegraph.NodeID(name), "model-graph-function")
+		if _, exists := adj[name]; !exists {
+			adj[name] = nil
+		}
 		for _, instruction := range fn.Instructions {
 			if instruction.Call != "" {
 				if _, ok := functions[instruction.Call]; !ok {
 					return GraphInlineProgram{}, GraphInlineReceipt{}, fmt.Errorf("function %q calls missing function %q", name, instruction.Call)
 				}
-				calls.AddEdge(codegraph.NodeID(name), codegraph.NodeID(instruction.Call), "calls")
+				adj[name] = append(adj[name], instruction.Call)
 				selfCall[instruction.Call] = selfCall[instruction.Call] || instruction.Call == name
 			}
 			if instruction.Reference != "" {
@@ -313,16 +314,7 @@ func InlineGraphFunctions(program GraphInlineProgram, maxInstructions int) (Grap
 			}
 		}
 	}
-	recursive := make(map[string]bool)
-	for _, component := range calls.StronglyConnectedComponents("calls") {
-		if len(component) > 1 {
-			for _, id := range component {
-				recursive[string(id)] = true
-			}
-		} else if selfCall[string(component[0])] {
-			recursive[string(component[0])] = true
-		}
-	}
+	recursive := findRecursiveGraphFunctions(adj, selfCall)
 
 	names := make([]string, 0, len(functions))
 	for name := range functions {
@@ -1007,4 +999,63 @@ func rewriteRegionValue(ops []compute.RegionSlotOp, from, to string) {
 		rewriteRegionValue(ops[i].Else, from, to)
 		rewriteRegionValue(ops[i].Body, from, to)
 	}
+}
+
+func findRecursiveGraphFunctions(adj map[string][]string, selfCall map[string]bool) map[string]bool {
+	index := 0
+	indices := make(map[string]int, len(adj))
+	lowlink := make(map[string]int, len(adj))
+	onStack := make(map[string]bool, len(adj))
+	var stack []string
+	recursive := make(map[string]bool)
+
+	var strongConnect func(v string)
+	strongConnect = func(v string) {
+		index++
+		indices[v] = index
+		lowlink[v] = index
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range adj[v] {
+			if indices[w] == 0 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] && indices[w] < lowlink[v] {
+				lowlink[v] = indices[w]
+			}
+		}
+		if lowlink[v] == indices[v] {
+			var comp []string
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				comp = append(comp, w)
+				if w == v {
+					break
+				}
+			}
+			if len(comp) > 1 {
+				for _, name := range comp {
+					recursive[name] = true
+				}
+			} else if selfCall[comp[0]] {
+				recursive[comp[0]] = true
+			}
+		}
+	}
+
+	nodes := make([]string, 0, len(adj))
+	for name := range adj {
+		nodes = append(nodes, name)
+	}
+	sort.Strings(nodes)
+	for _, name := range nodes {
+		if indices[name] == 0 {
+			strongConnect(name)
+		}
+	}
+	return recursive
 }

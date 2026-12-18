@@ -590,6 +590,33 @@ int fmetal_command_encode_attention_f32(void *opaque, void *dQ, void *dK, void *
     }
 }
 
+int fmetal_command_encode_copy_buffer(void *opaque, void *dstBuf, size_t dstOff,
+                                      void *srcBuf, size_t srcOff, size_t bytes) {
+    fmetal_command_owner *owner = opaque;
+    if (owner == NULL || owner->terminal || owner->command_buffer == nil ||
+        dstBuf == NULL || srcBuf == NULL || bytes == 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> d = (id<MTLBuffer>)dstBuf;
+        id<MTLBuffer> s = (id<MTLBuffer>)srcBuf;
+        NSUInteger dLen = [d length];
+        NSUInteger sLen = [s length];
+        if ((NSUInteger)dstOff > dLen || (NSUInteger)bytes > dLen - (NSUInteger)dstOff ||
+            (NSUInteger)srcOff > sLen || (NSUInteger)bytes > sLen - (NSUInteger)srcOff) {
+            return 0;
+        }
+        id<MTLBlitCommandEncoder> blit = [owner->command_buffer blitCommandEncoder];
+        if (blit == nil) return 0;
+        [blit copyFromBuffer:s
+                sourceOffset:(NSUInteger)srcOff
+                    toBuffer:d
+           destinationOffset:(NSUInteger)dstOff
+                        size:(NSUInteger)bytes];
+        [blit endEncoding];
+        owner->encoders++;
+        return 1;
+    }
+}
+
 int fmetal_command_finish(void *opaque, fmetal_command_receipt *receipt) {
     fmetal_command_owner *owner = opaque;
     if (receipt != NULL) memset(receipt, 0, sizeof(*receipt));
@@ -622,6 +649,19 @@ void fmetal_command_abort(void *opaque) {
     owner->terminal = 1;
     [owner->command_buffer release]; owner->command_buffer=nil;
     free(owner);
+}
+
+int fmetal_d2d(void *dstBuf, void *srcBuf, size_t bytes) {
+    if (dstBuf == NULL || srcBuf == NULL || bytes == 0) return 0;
+    if (dstBuf == srcBuf) return 1;
+    void *owner = fmetal_command_begin();
+    if (owner == NULL) return 0;
+    if (!fmetal_command_encode_copy_buffer(owner, dstBuf, 0, srcBuf, 0, bytes)) {
+        fmetal_command_abort(owner);
+        return 0;
+    }
+    fmetal_command_receipt receipt;
+    return fmetal_command_finish(owner, &receipt);
 }
 
 void fmetal_matmul_f32(void *dW, void *dX, void *dY, int out, int in, int P) {

@@ -503,10 +503,257 @@ type qwen4NgramEntry struct {
 	lastPos   int
 }
 
+const (
+	qwen4SamMaxTokensDefault = 65536
+	qwen4SamMaxQueryWindow   = 32
+	qwen4Ngram4RingBuckets   = 4096
+	qwen4Ngram4RingMask      = qwen4Ngram4RingBuckets - 1
+	qwen4Ngram4RingSlots     = 4
+)
+
+type qwen4SamEdge struct {
+	tok  int
+	next int
+}
+
+type qwen4SamState struct {
+	length   int
+	link     int
+	lastPos  int
+	prevPos  int
+	nInline  int
+	inline   [4]qwen4SamEdge
+	overflow map[int]int
+}
+
+func (st *qwen4SamState) getEdge(tok int) (int, bool) {
+	for i := 0; i < st.nInline; i++ {
+		if st.inline[i].tok == tok {
+			return st.inline[i].next, true
+		}
+	}
+	if st.overflow != nil {
+		nxt, ok := st.overflow[tok]
+		return nxt, ok
+	}
+	return 0, false
+}
+
+func (st *qwen4SamState) setEdge(tok, next int) {
+	for i := 0; i < st.nInline; i++ {
+		if st.inline[i].tok == tok {
+			st.inline[i].next = next
+			return
+		}
+	}
+	if st.nInline < len(st.inline) {
+		st.inline[st.nInline] = qwen4SamEdge{tok: tok, next: next}
+		st.nInline++
+		return
+	}
+	if st.overflow == nil {
+		st.overflow = make(map[int]int, 8)
+	}
+	st.overflow[tok] = next
+}
+
+func (st *qwen4SamState) cloneEdgesFrom(src *qwen4SamState) {
+	st.nInline = src.nInline
+	st.inline = src.inline
+	if len(src.overflow) > 0 {
+		st.overflow = make(map[int]int, len(src.overflow))
+		for k, v := range src.overflow {
+			st.overflow[k] = v
+		}
+	} else {
+		st.overflow = nil
+	}
+}
+
+type Qwen4SamLookup struct {
+	maxTokens int
+	tokens    []int
+	states    []qwen4SamState
+	last      int
+}
+
+func NewQwen4SamLookup(maxTokens int) *Qwen4SamLookup {
+	if maxTokens <= 0 {
+		maxTokens = qwen4SamMaxTokensDefault
+	}
+	s := &Qwen4SamLookup{
+		maxTokens: maxTokens,
+		tokens:    make([]int, 0, 256),
+		states:    make([]qwen4SamState, 1, 512),
+	}
+	s.states[0] = qwen4SamState{link: -1, lastPos: -1, prevPos: -1}
+	return s
+}
+
+func (s *Qwen4SamLookup) Reset() {
+	if s == nil {
+		return
+	}
+	s.tokens = s.tokens[:0]
+	s.states = s.states[:1]
+	s.states[0] = qwen4SamState{link: -1, lastPos: -1, prevPos: -1}
+	s.last = 0
+}
+
+func (s *Qwen4SamLookup) Observe(tokens []int) {
+	if s == nil || len(tokens) == 0 {
+		return
+	}
+	for _, tok := range tokens {
+		s.ObserveOne(tok)
+	}
+}
+
+func (s *Qwen4SamLookup) ObserveOne(tok int) {
+	if s == nil || len(s.tokens) >= s.maxTokens {
+		return
+	}
+	pos := len(s.tokens)
+	s.tokens = append(s.tokens, tok)
+
+	cur := len(s.states)
+	s.states = append(s.states, qwen4SamState{
+		length:  s.states[s.last].length + 1,
+		link:    0,
+		lastPos: pos,
+		prevPos: -1,
+	})
+	p := s.last
+	for p != -1 {
+		if _, exists := s.states[p].getEdge(tok); exists {
+			break
+		}
+		s.states[p].setEdge(tok, cur)
+		p = s.states[p].link
+	}
+	if p == -1 {
+		s.states[cur].link = 0
+	} else {
+		q, _ := s.states[p].getEdge(tok)
+		if s.states[p].length+1 == s.states[q].length {
+			s.states[cur].link = q
+			s.states[q].prevPos = s.states[q].lastPos
+			s.states[q].lastPos = pos
+		} else {
+			clone := len(s.states)
+			s.states = append(s.states, qwen4SamState{
+				length:  s.states[p].length + 1,
+				link:    s.states[q].link,
+				lastPos: pos,
+				prevPos: s.states[q].lastPos,
+			})
+			s.states[clone].cloneEdgesFrom(&s.states[q])
+			for p != -1 {
+				if nxt, ok := s.states[p].getEdge(tok); ok && nxt == q {
+					s.states[p].setEdge(tok, clone)
+					p = s.states[p].link
+				} else {
+					break
+				}
+			}
+			s.states[q].link = clone
+			s.states[cur].link = clone
+		}
+	}
+	s.last = cur
+}
+
+func (s *Qwen4SamLookup) Lookup(history []int, maxK, minMatch int, stopSet map[int]struct{}) ([]int, int) {
+	if s == nil || maxK <= 0 || len(history) == 0 || len(s.tokens) < 2 {
+		return nil, 0
+	}
+	if minMatch <= 0 {
+		minMatch = 2
+	}
+	start := 0
+	if len(history) > qwen4SamMaxQueryWindow {
+		start = len(history) - qwen4SamMaxQueryWindow
+	}
+	st := 0
+	matchLen := 0
+	for i := start; i < len(history); i++ {
+		tok := history[i]
+		for st != 0 {
+			if _, ok := s.states[st].getEdge(tok); ok {
+				break
+			}
+			st = s.states[st].link
+			matchLen = s.states[st].length
+		}
+		if nxt, ok := s.states[st].getEdge(tok); ok {
+			st = nxt
+			matchLen++
+		}
+	}
+	tokLen := len(s.tokens)
+	for cur := st; cur > 0; cur = s.states[cur].link {
+		effLen := matchLen
+		if s.states[cur].length < effLen {
+			effLen = s.states[cur].length
+		}
+		if effLen < minMatch {
+			break
+		}
+		candPos := s.states[cur].lastPos
+		if candPos < 0 || candPos+1 >= tokLen {
+			candPos = s.states[cur].prevPos
+		}
+		if candPos < 0 || candPos+1 >= tokLen {
+			continue
+		}
+		contPos := candPos + 1
+		if contPos < effLen {
+			continue
+		}
+		hBase := len(history) - effLen
+		tBase := contPos - effLen
+		verified := true
+		for j := 0; j < effLen; j++ {
+			if s.tokens[tBase+j] != history[hBase+j] {
+				verified = false
+				break
+			}
+		}
+		if !verified {
+			continue
+		}
+		draft := make([]int, 0, maxK)
+		for k := 0; k < maxK && contPos+k < tokLen; k++ {
+			tok := s.tokens[contPos+k]
+			draft = append(draft, tok)
+			if _, stop := stopSet[tok]; stop {
+				break
+			}
+		}
+		if len(draft) > 0 {
+			return draft, effLen
+		}
+	}
+	return nil, 0
+}
+
+type qwen4Ngram4Slot struct {
+	hash uint64
+	pos  int
+}
+
+type qwen4Ngram4Bucket struct {
+	slots [qwen4Ngram4RingSlots]qwen4Ngram4Slot
+	head  uint8
+	count uint8
+}
+
 type Qwen4MoeNGramIndex struct {
 	minN    int
 	maxN    int
 	tokens  []int
+	sam     *Qwen4SamLookup
+	ring4   []qwen4Ngram4Bucket
 	latest  map[uint64]int
 	nextMap map[uint64][]qwen4NgramEntry
 }
@@ -524,6 +771,8 @@ func NewQwen4MoeNGramIndex(minN, maxN int) *Qwen4MoeNGramIndex {
 	return &Qwen4MoeNGramIndex{
 		minN:    minN,
 		maxN:    maxN,
+		sam:     NewQwen4SamLookup(qwen4SamMaxTokensDefault),
+		ring4:   make([]qwen4Ngram4Bucket, qwen4Ngram4RingBuckets),
 		latest:  make(map[uint64]int, 512),
 		nextMap: make(map[uint64][]qwen4NgramEntry, 512),
 	}
@@ -545,6 +794,10 @@ func (idx *Qwen4MoeNGramIndex) Reset() {
 		return
 	}
 	idx.tokens = idx.tokens[:0]
+	if idx.sam != nil {
+		idx.sam.Reset()
+	}
+	clear(idx.ring4)
 	clear(idx.latest)
 	clear(idx.nextMap)
 }
@@ -564,6 +817,18 @@ func (idx *Qwen4MoeNGramIndex) ObserveOne(tok int) {
 	}
 	pos := len(idx.tokens)
 	idx.tokens = append(idx.tokens, tok)
+	if idx.sam != nil {
+		idx.sam.ObserveOne(tok)
+	}
+	if pos >= 4 && len(idx.ring4) == qwen4Ngram4RingBuckets {
+		key4 := qwen4HashNgram(idx.tokens[pos-4 : pos])
+		b := &idx.ring4[key4&qwen4Ngram4RingMask]
+		b.slots[b.head] = qwen4Ngram4Slot{hash: key4, pos: pos}
+		b.head = (b.head + 1) % qwen4Ngram4RingSlots
+		if b.count < qwen4Ngram4RingSlots {
+			b.count++
+		}
+	}
 	for n := idx.minN; n <= idx.maxN; n++ {
 		if pos >= n {
 			start := pos - n
@@ -572,6 +837,40 @@ func (idx *Qwen4MoeNGramIndex) ObserveOne(tok int) {
 			idx.recordTransition(key, tok, pos)
 		}
 	}
+}
+
+func (idx *Qwen4MoeNGramIndex) draftFrom4GramRing(history []int, maxK int, stopSet map[int]struct{}) ([]int, int) {
+	if idx == nil || len(history) < 4 || len(idx.ring4) != qwen4Ngram4RingBuckets || len(idx.tokens) < 5 {
+		return nil, 0
+	}
+	suffix := history[len(history)-4:]
+	key4 := qwen4HashNgram(suffix)
+	b := &idx.ring4[key4&qwen4Ngram4RingMask]
+	for step := 0; step < int(b.count); step++ {
+		slotIdx := (int(b.head) - 1 - step + qwen4Ngram4RingSlots*2) % qwen4Ngram4RingSlots
+		sl := b.slots[slotIdx]
+		if sl.hash != key4 || sl.pos < 4 || sl.pos >= len(idx.tokens) {
+			continue
+		}
+		if idx.tokens[sl.pos-4] != suffix[0] ||
+			idx.tokens[sl.pos-3] != suffix[1] ||
+			idx.tokens[sl.pos-2] != suffix[2] ||
+			idx.tokens[sl.pos-1] != suffix[3] {
+			continue
+		}
+		draft := make([]int, 0, maxK)
+		for k := 0; k < maxK && sl.pos+k < len(idx.tokens); k++ {
+			tok := idx.tokens[sl.pos+k]
+			draft = append(draft, tok)
+			if _, stop := stopSet[tok]; stop {
+				break
+			}
+		}
+		if len(draft) > 0 {
+			return draft, 4
+		}
+	}
+	return nil, 0
 }
 
 func (idx *Qwen4MoeNGramIndex) recordTransition(key uint64, nextTok, pos int) {
@@ -618,6 +917,16 @@ func (idx *Qwen4MoeNGramIndex) DraftPromptLookup(history []int, maxK int, stopSe
 		return nil, 0
 	}
 	if idx != nil && len(idx.tokens) > 0 {
+		if idx.sam != nil {
+			if draft, matchN := idx.sam.Lookup(history, maxK, idx.minN, stopSet); len(draft) > 0 {
+				return draft, matchN
+			}
+		}
+		if idx.minN <= 4 && idx.maxN >= 4 {
+			if draft, matchN := idx.draftFrom4GramRing(history, maxK, stopSet); len(draft) > 0 {
+				return draft, matchN
+			}
+		}
 		for n := idx.maxN; n >= idx.minN; n-- {
 			if len(history) < n {
 				continue

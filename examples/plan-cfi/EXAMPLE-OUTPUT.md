@@ -24,7 +24,7 @@ Expected output (PASS):
 === RUN   TestSessionIsolation
 --- PASS: TestSessionIsolation (0.00s)
 PASS
-ok  	github.com/anthony-chaudhary/trantor/internal/plancfi	0.0XXs
+ok  	firstfoundation.si/trantor/internal/plancfi	0.0XXs
 ```
 
 ## What each line proves

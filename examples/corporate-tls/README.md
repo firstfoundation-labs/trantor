@@ -15,7 +15,7 @@ inside trantor. Two independent reasons, one symptom ("trantor is broken"):
 This directory is the runnable proof that trantor now **names both at launch**, with a
 config-bail token, a read-only check, and a recovery plan — and that it raises
 nothing at all on a host that has neither. Shipped in
-[#8172](https://github.com/anthony-chaudhary/trantor/issues/8172).
+[#8172](https://github.com/firstfoundation-labs/trantor/issues/8172).
 
 ## Run it
 
@@ -174,4 +174,4 @@ worse than the refusal it replaced.
 - **The code:** [`../../internal/httptrust`](../../internal/httptrust) (resolve +
   assess + probe), [`../../internal/cloudroute`](../../internal/cloudroute) (route
   detection), `cmd/trantor/guard_upstream_trust.go` (the two launch gates)
-- **The issue:** [#8172](https://github.com/anthony-chaudhary/trantor/issues/8172)
+- **The issue:** [#8172](https://github.com/firstfoundation-labs/trantor/issues/8172)

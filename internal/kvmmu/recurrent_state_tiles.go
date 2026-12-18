@@ -172,6 +172,14 @@ func (p *StateTilePlan) Tile(layer, chunk int) (RecurrentStateTile, bool) {
 	}, true
 }
 
+func (p *StateTilePlan) NewRecurrentCOWHandle(layer, chunk int, initial []byte) (*RecurrentCOWHandle, error) {
+	tile, ok := p.Tile(layer, chunk)
+	if !ok {
+		return nil, ErrNonPositiveGeometry
+	}
+	return NewRecurrentCOWHandle(tile, initial)
+}
+
 func (p *StateTilePlan) tileKey(layer, chunk int) string {
 	return fmt.Sprintf("kvmmu/recstate/v1/%s/l%d/c%d/%s", p.modelID, layer, chunk, p.layout.Digest())
 }

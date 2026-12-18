@@ -12,7 +12,7 @@ trantor session compact-audit --guarded-only --since 2026-07-28 \
                                          --json --scrub --aggregate-only   # post-port
 ```
 
-This artifact is DoD item 3 of [#5254](https://github.com/anthony-chaudhary/trantor/issues/5254),
+This artifact is DoD item 3 of [#5254](https://github.com/firstfoundation-labs/trantor/issues/5254),
 run against the retargeted witness the 2026-07-19 decision note
 (`docs/notes/COMPACTION-REPEATED-TOOL-RESULT-DEDUP-2026-07-19.md`) specified after it
 measured that ~95% of the audited corpus never crossed trantor's wire. It reports **two

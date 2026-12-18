@@ -111,6 +111,11 @@ func compileToolExposeAllow(raw []string) (func(string) bool, error) {
 			if err != nil {
 				return nil, fmt.Errorf("gateway: --expose pattern %q is not a valid glob: %w", p, err)
 			}
+			if !ok {
+				if alias, hasAlias := fakToTrantorTool[n]; hasAlias {
+					ok, _ = path.Match(p, alias)
+				}
+			}
 			if ok {
 				matched = true
 			}
@@ -120,9 +125,21 @@ func compileToolExposeAllow(raw []string) (func(string) bool, error) {
 		}
 	}
 	return func(name string) bool {
+		dispatch := gatewayDispatchToolName(name)
+		alias, hasAlias := fakToTrantorTool[dispatch]
 		for _, p := range patterns {
 			if ok, _ := path.Match(p, name); ok {
 				return true
+			}
+			if dispatch != name {
+				if ok, _ := path.Match(p, dispatch); ok {
+					return true
+				}
+			}
+			if hasAlias && alias != name {
+				if ok, _ := path.Match(p, alias); ok {
+					return true
+				}
 			}
 		}
 		return false
@@ -160,5 +177,9 @@ func (s *Server) exposedToolDescriptors() []map[string]any {
 		}
 		out = append(out, td)
 	}
-	return out
+	mode := "trantor"
+	if s != nil {
+		mode = s.mcpToolNames
+	}
+	return applyMCPToolNamesMode(out, mode)
 }

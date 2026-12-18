@@ -27,6 +27,9 @@ type ScheduledItem struct {
 	IsLastChunk     bool     `json:"is_last_chunk"`    // true if this chunk completes prompt prefill
 	RemainingTokens int      `json:"remaining_tokens"` // tokens remaining after this step
 	StepCount       int      `json:"step_count"`       // number of steps this request has participated in
+	BranchSplit     bool     `json:"branch_split,omitempty"`
+	BranchPoint     int      `json:"branch_point,omitempty"`
+	SharedPeers     int      `json:"shared_peers,omitempty"`
 }
 
 // ScheduledBatch contains all prefill chunks and decode steps scheduled in one forward pass.
@@ -106,12 +109,15 @@ type InterleaverStats struct {
 	MaxDecodeInterval   int              `json:"max_decode_interval"`
 	ActivePrefillCount  int              `json:"active_prefill_count"`
 	ActiveDecodeCount   int              `json:"active_decode_count"`
+	BranchSplits        int              `json:"branch_splits,omitempty"`
+	AdoptedPrefixTokens int              `json:"adopted_prefix_tokens,omitempty"`
 	DecodePacingHistory map[string][]int `json:"decode_pacing_history,omitempty"`
 }
 
 type prefillRequest struct {
 	id              string
 	promptTokens    int
+	tokens          []int
 	processedTokens int
 	stepCount       int
 	createdAt       time.Time
@@ -188,6 +194,122 @@ func (s *ChunkedInterleaver) AddPrefill(id string, promptTokens int) error {
 		createdAt:    time.Now(),
 	})
 	return nil
+}
+
+// AddPrefillWithTokens enqueues a prompt prefill request with its token IDs so the
+// scheduler can detect concurrent prefix branch points against peer queued prefills
+// and split prefill chunks at branch boundaries before hybrid state advances past them.
+func (s *ChunkedInterleaver) AddPrefillWithTokens(id string, tokens []int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if id == "" {
+		return errors.New("request id cannot be empty")
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("prompt tokens must be positive, got %d", len(tokens))
+	}
+	if s.requests[id] {
+		return fmt.Errorf("request %q already exists", id)
+	}
+
+	cp := make([]int, len(tokens))
+	copy(cp, tokens)
+	s.requests[id] = true
+	s.prefills = append(s.prefills, &prefillRequest{
+		id:           id,
+		promptTokens: len(cp),
+		tokens:       cp,
+		createdAt:    time.Now(),
+	})
+	return nil
+}
+
+// AdoptSharedPrefix advances a pending prefill request's processed offset to reflect
+// prompt tokens reused from a forked prefix checkpoint without recomputing them.
+func (s *ChunkedInterleaver) AdoptSharedPrefix(id string, sharedTokens int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if sharedTokens <= 0 {
+		return nil
+	}
+	for i, p := range s.prefills {
+		if p.id != id {
+			continue
+		}
+		target := sharedTokens
+		if target > p.promptTokens {
+			target = p.promptTokens
+		}
+		if target <= p.processedTokens {
+			return nil
+		}
+		s.stats.AdoptedPrefixTokens += target - p.processedTokens
+		p.processedTokens = target
+		if p.processedTokens >= p.promptTokens {
+			s.prefills = append(s.prefills[:i], s.prefills[i+1:]...)
+			if s.config.AutoTransitionToDecode {
+				s.decodes = append(s.decodes, &decodeRequest{
+					id:           p.id,
+					targetTokens: s.config.DefaultDecodeTokens,
+					createdAt:    time.Now(),
+				})
+			} else {
+				delete(s.requests, p.id)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("prefill request %q not found", id)
+}
+
+// CommonPrefixLen returns the length of the longest common token prefix of a and b.
+func CommonPrefixLen(a, b []int) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// EarliestPrefixBranchPoint computes the earliest active branch point strictly inside
+// (offset, maxEnd) where at least one queued peer shares tokens[:lcp] and diverges at lcp.
+func EarliestPrefixBranchPoint(tokens []int, offset, maxEnd int, peers [][]int) (branchPoint int, sharedPeers int, split bool) {
+	if len(tokens) == 0 || offset < 0 || maxEnd <= offset || len(peers) == 0 {
+		return maxEnd, 0, false
+	}
+	if maxEnd > len(tokens) {
+		maxEnd = len(tokens)
+	}
+	earliest := maxEnd
+	for _, peer := range peers {
+		if len(peer) == 0 {
+			continue
+		}
+		lcp := CommonPrefixLen(tokens, peer)
+		if lcp > offset && lcp < earliest {
+			earliest = lcp
+		}
+	}
+	if earliest < maxEnd {
+		for _, peer := range peers {
+			if CommonPrefixLen(tokens, peer) >= earliest {
+				sharedPeers++
+			}
+		}
+		return earliest, sharedPeers, true
+	}
+	for _, peer := range peers {
+		if CommonPrefixLen(tokens, peer) >= maxEnd {
+			sharedPeers++
+		}
+	}
+	return maxEnd, sharedPeers, false
 }
 
 // AddDecode enqueues a decode request to generate the specified number of tokens (or DefaultDecodeTokens if omitted).
@@ -325,10 +447,43 @@ func (s *ChunkedInterleaver) Step() ScheduledBatch {
 	// In one forward pass, each prefill sequence can execute at most one chunk.
 	numPrefills := len(s.prefills)
 	var completedPrefillIDs []string
+	type activeTokenView struct {
+		id     string
+		tokens []int
+	}
+	var tokenViews []activeTokenView
+	for _, p := range s.prefills {
+		if len(p.tokens) > 0 {
+			tokenViews = append(tokenViews, activeTokenView{id: p.id, tokens: p.tokens})
+		}
+	}
+	var peerBuf [][]int
+	if len(tokenViews) > 1 {
+		peerBuf = make([][]int, 0, len(tokenViews)-1)
+	}
+	type branchLeader struct {
+		tokens []int
+		end    int
+	}
+	var leaders []branchLeader
 
 	for i := 0; i < numPrefills && availableTokens > 0 && availableSeqs > 0; i++ {
 		p := s.prefills[0]
 		s.prefills = s.prefills[1:]
+
+		if len(p.tokens) > 0 && len(leaders) > 0 {
+			coveredByLeader := false
+			for _, ld := range leaders {
+				if p.processedTokens < ld.end && CommonPrefixLen(p.tokens, ld.tokens) >= ld.end {
+					coveredByLeader = true
+					break
+				}
+			}
+			if coveredByLeader {
+				s.prefills = append(s.prefills, p)
+				continue
+			}
+		}
 
 		remPrompt := p.promptTokens - p.processedTokens
 		chunk := remPrompt
@@ -345,6 +500,27 @@ func (s *ChunkedInterleaver) Step() ScheduledBatch {
 		}
 
 		offset := p.processedTokens
+		branchSplit := false
+		branchPoint := 0
+		sharedPeers := 0
+		if len(p.tokens) > 0 && len(tokenViews) > 1 {
+			peerBuf = peerBuf[:0]
+			for _, v := range tokenViews {
+				if v.id != p.id {
+					peerBuf = append(peerBuf, v.tokens)
+				}
+			}
+			bp, sp, split := EarliestPrefixBranchPoint(p.tokens, offset, offset+chunk, peerBuf)
+			sharedPeers = sp
+			if split {
+				chunk = bp - offset
+				branchSplit = true
+				branchPoint = bp
+				s.stats.BranchSplits++
+				leaders = append(leaders, branchLeader{tokens: p.tokens, end: bp})
+			}
+		}
+
 		p.processedTokens += chunk
 		p.stepCount++
 		availableTokens -= chunk
@@ -362,6 +538,9 @@ func (s *ChunkedInterleaver) Step() ScheduledBatch {
 			IsLastChunk:     isLast,
 			RemainingTokens: remTokens,
 			StepCount:       p.stepCount,
+			BranchSplit:     branchSplit,
+			BranchPoint:     branchPoint,
+			SharedPeers:     sharedPeers,
 		}
 		batch.Items = append(batch.Items, item)
 		batch.PrefillTokens += chunk

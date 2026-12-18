@@ -233,7 +233,7 @@ func BuildCurrentSnapshot(graph Graph) (CurrentSnapshot, error) {
 				ExitWhen:       "The authoritative live lease readback no longer overlaps each selected packet, and every dispatched packet has its own assignment and disjoint lease.",
 				Evidence: []EvidenceRef{
 					{Class: "live-readback", Summary: "The current lease WAL names issue-9420-cache-weight-residency as owner of internal/model and internal/compute paths.", Ref: "dos lease-lane live (2026-08-27T16:24:05Z readback)"},
-					{Class: "issue", Summary: "The Mac umbrella records a worker-tree harvest/lease prerequisite rather than treating open work as runnable.", Ref: "https://github.com/anthony-chaudhary/trantor/issues/9430"},
+					{Class: "issue", Summary: "The Mac umbrella records a worker-tree harvest/lease prerequisite rather than treating open work as runnable.", Ref: "https://github.com/firstfoundation-labs/trantor/issues/9430"},
 				},
 			},
 			{
@@ -256,7 +256,7 @@ func BuildCurrentSnapshot(graph Graph) (CurrentSnapshot, error) {
 				AuthorityOwner: "M1 keep/reject parent #8325; landed mechanism #9073; closed hold evidence #8972",
 				NextAction:     "Run the exact #8325 startup/steady-memory measurement from trunk containing #9073. If the bound remains above 36 GiB, reserve a sanctioned >=64 GiB Apple-Silicon node for the replacement M5 receipt.",
 				ExitWhen:       "The exact current-runtime campaign reaches readiness without positive swap on an admitted Mac, either after a witnessed allocation reduction or on a node satisfying the measured bound.",
-				Evidence:       []EvidenceRef{{Class: "witnessed-refusal", Summary: "Current trantor-native serve refused with METAL_GGUF_PEAK_TOO_BIG at a 55.73 GiB startup estimate on 36 GiB.", Ref: "https://github.com/anthony-chaudhary/trantor/issues/8972#issuecomment-5428177527"}},
+				Evidence:       []EvidenceRef{{Class: "witnessed-refusal", Summary: "Current trantor-native serve refused with METAL_GGUF_PEAK_TOO_BIG at a 55.73 GiB startup estimate on 36 GiB.", Ref: "https://github.com/firstfoundation-labs/trantor/issues/8972#issuecomment-5428177527"}},
 			},
 			{
 				ID: "metal-resident-decode", Name: "Metal resident decode", Type: ConstraintDependency, Horizon: HorizonStructural, State: ConstraintWaitingDependency,
@@ -268,7 +268,7 @@ func BuildCurrentSnapshot(graph Graph) (CurrentSnapshot, error) {
 				ReadyLeverIDs:  []string{"metal.command-buffer-amortization"},
 				Evidence: []EvidenceRef{
 					{Class: "accepted", Summary: "The frozen full-run Metal envelope remains 2.3-2.9 decode tok/s with functional PASS.", Ref: "docs/_witnesses/qwen38-27b-2026-08-20/metal-native-run-summary.json"},
-					{Class: "approximate", Summary: "The later observation is 3.3 vs 6.966061 tok/s, P31/T64 vs P32/T64, without a joint quality-complete receipt.", Ref: "https://github.com/anthony-chaudhary/trantor/issues/8697"},
+					{Class: "approximate", Summary: "The later observation is 3.3 vs 6.966061 tok/s, P31/T64 vs P32/T64, without a joint quality-complete receipt.", Ref: "https://github.com/firstfoundation-labs/trantor/issues/8697"},
 				},
 			},
 			{
@@ -281,7 +281,7 @@ func BuildCurrentSnapshot(graph Graph) (CurrentSnapshot, error) {
 				ReadyLeverIDs:  append([]string(nil), readyByEnvelope[cudaEnvelope]...),
 				Evidence: []EvidenceRef{
 					{Class: "accepted", Summary: "Five cold unique runs were 5/5 exact at 11.8-12.1 decode tok/s on `A100-SXM4-40GB`.", Ref: "docs/_witnesses/issue-8819-qwen38-cache-attribution/summary.json"},
-					{Class: "hypothesis", Summary: "Q8_1 activation quantization followed by signed DP4A Q4_K MMVQ is the issue-owned P=1 sequence; no gain is assumed.", Ref: "https://github.com/anthony-chaudhary/trantor/issues/8635"},
+					{Class: "hypothesis", Summary: "Q8_1 activation quantization followed by signed DP4A Q4_K MMVQ is the issue-owned P=1 sequence; no gain is assumed.", Ref: "https://github.com/firstfoundation-labs/trantor/issues/8635"},
 				},
 			},
 			{

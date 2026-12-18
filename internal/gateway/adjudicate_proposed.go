@@ -160,6 +160,10 @@ func (s *Server) adjudicateProposedServed(ctx context.Context, calls []chatabi.T
 		}
 		tool := tc.Function.Name
 		argsDigest := guardrsi.ArgsDigest(tc.Function.Arguments)
+		if tc.Type == "custom" {
+			keep(tc)
+			continue
+		}
 		if strings.EqualFold(tool, "read") && conflictingReadPathArguments(tc.Function.Arguments) {
 			dropped++
 			adjs = append(adjs, ToolAdjudication{ToolCallID: tc.ID, Tool: tool, ArgsDigest: argsDigest, Admitted: false,
@@ -274,7 +278,7 @@ func (s *Server) admitServedHit(ctx context.Context, tc chatabi.ToolCall, origin
 		return false, nil
 	}
 	tool := advertisedClientToolName(ctx, tc.Function.Name)
-	policyArgs := clientToolPolicyArguments(tool, tc.Function.Arguments)
+	policyArgs := toolCallPolicyArguments(tool, tc)
 	seq := s.nextOriginSeq()
 	wv, repaired, from, gen, err := s.adjudicateWithSeqGen(ctx, tool, policyArgs, false, "", reqTrace, seq)
 	if err != nil {
@@ -299,7 +303,7 @@ func (s *Server) restoreExplicitDeny(ctx context.Context, tc chatabi.ToolCall, o
 		return nil
 	}
 	tool := advertisedClientToolName(ctx, tc.Function.Name)
-	policyArgs := clientToolPolicyArguments(tool, tc.Function.Arguments)
+	policyArgs := toolCallPolicyArguments(tool, tc)
 	seq := s.nextOriginSeq()
 	wv, repaired, from, gen, err := s.adjudicateWithSeqGen(ctx, tool, policyArgs, false, "", reqTrace, seq)
 	if err != nil {
@@ -480,9 +484,7 @@ func reusableCapabilityDiscovery(a ToolAdjudication) bool {
 	if !a.Admitted || a.Verdict.Kind != "ALLOW" {
 		return false
 	}
-	return a.Tool == "trantor_capabilities" ||
-		a.Tool == "mcp__trantor__trantor_capabilities" ||
-		a.Tool == "mcp__trantor_guard__trantor_capabilities"
+	return gatewayDispatchToolName(a.Tool) == "trantor_capabilities"
 }
 
 func (s *Server) annotateToolLivelock(trace string, adjs []ToolAdjudication) map[string]struct{} {
@@ -683,13 +685,13 @@ func (s *Server) adjudicateProposedMemo(ctx context.Context, calls []chatabi.Too
 		s.observePrunedToolProposal(reqTrace, originalTool)
 		s.observeDeferredToolProposal(reqTrace, originalTool)
 		argsDigest := guardrsi.ArgsDigest(tc.Function.Arguments)
-		if conflictingClientToolArguments(tool, tc.Function.Arguments) {
+		if tc.Type != "custom" && conflictingClientToolArguments(tool, tc.Function.Arguments) {
 			dropped++
 			adjs = append(adjs, ToolAdjudication{ToolCallID: tc.ID, Tool: tool, ArgsDigest: argsDigest, Admitted: false,
 				Verdict: WireVerdict{Kind: "DENY", Reason: "MALFORMED", Disposition: "RETRYABLE"}})
 			continue
 		}
-		policyArguments := clientToolPolicyArguments(tool, tc.Function.Arguments)
+		policyArguments := toolCallPolicyArguments(tool, tc)
 		var seq uint64
 		if wv, refused := s.subagentDepthRefusal(ctx, tool); refused {
 			dropped++
@@ -725,16 +727,23 @@ func (s *Server) adjudicateProposedMemo(ctx context.Context, calls []chatabi.Too
 		switch wv.Kind {
 		case "ALLOW":
 			adj.Admitted = true
-			tc.Function.Arguments = clientToolArguments(ctx, tool, tc.Function.Arguments, tc.Function.Arguments)
+			if tc.Type != "custom" {
+				tc.Function.Arguments = clientToolArguments(ctx, tool, tc.Function.Arguments, tc.Function.Arguments)
+			}
 			s.rememberOriginSeqID(reqTrace, tc.ID, seq)
 			s.rememberOriginSeq(reqTrace, tool, tc.Function.Arguments, seq)
 			kept = append(kept, tc)
 		case "TRANSFORM":
 			adj.Admitted = true
 			if repaired != "" {
-				repaired = clientToolArguments(ctx, tool, tc.Function.Arguments, repaired)
-				tc.Function.Arguments = repaired
-				adj.RepairedArguments = json.RawMessage(repaired)
+				if tc.Type == "custom" {
+					tc.Function.Arguments = unwrapCustomToolRepairedInput(tc.Function.Arguments, repaired)
+					adj.RepairedArguments = json.RawMessage(repaired)
+				} else {
+					repaired = clientToolArguments(ctx, tool, tc.Function.Arguments, repaired)
+					tc.Function.Arguments = repaired
+					adj.RepairedArguments = json.RawMessage(repaired)
+				}
 			}
 			s.rememberOriginSeqID(reqTrace, tc.ID, seq)
 			s.rememberOriginSeq(reqTrace, tool, tc.Function.Arguments, seq)
@@ -952,6 +961,31 @@ func clientToolArgumentAliases(tool string) [][]string {
 	default:
 		return nil
 	}
+}
+
+func toolCallPolicyArguments(tool string, tc chatabi.ToolCall) string {
+	if tc.Type == "custom" {
+		if encoded, err := json.Marshal(map[string]string{"input": tc.Function.Arguments}); err == nil {
+			return string(encoded)
+		}
+	}
+	return clientToolPolicyArguments(tool, tc.Function.Arguments)
+}
+
+func unwrapCustomToolRepairedInput(original, repaired string) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(repaired), &m) != nil || m == nil {
+		return original
+	}
+	raw, ok := m["input"]
+	if !ok {
+		return original
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return original
+	}
+	return s
 }
 
 func clientToolPolicyArguments(tool, raw string) string {
@@ -1185,5 +1219,5 @@ func turnHasEffectCapableCall(calls []chatabi.ToolCall) bool {
 }
 
 func isRestoreTool(tool string) bool {
-	return NormalizeToolName(tool) == "trantor_context_restore"
+	return gatewayDispatchToolName(NormalizeToolName(tool)) == "trantor_context_restore"
 }

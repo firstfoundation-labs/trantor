@@ -26,7 +26,7 @@ import (
 
 const (
 	receiptSchema = "trantor.local-hardware-benchmark.receipt/v1"
-	issueURL      = "https://github.com/anthony-chaudhary/trantor/issues/new"
+	issueURL      = "https://github.com/firstfoundation-labs/trantor/issues/new"
 )
 
 type Receipt struct {

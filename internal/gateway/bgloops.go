@@ -11,9 +11,14 @@ import (
 	"time"
 
 	"firstfoundation.si/trantor/internal/bgloop"
-	"firstfoundation.si/trantor/internal/marketing"
-	"firstfoundation.si/trantor/internal/scoreboard"
 )
+
+var marketingTickHook func(ctx context.Context, logf func(string, ...any)) error
+
+// RegisterMarketingTickHook registers an optional background marketing loop tick handler.
+func RegisterMarketingTickHook(fn func(ctx context.Context, logf func(string, ...any)) error) {
+	marketingTickHook = fn
+}
 
 const defaultHeartbeatInterval = 30 * time.Second
 
@@ -68,36 +73,10 @@ func marketingLoopInterval() time.Duration {
 }
 
 func (s *Server) marketingTick(ctx context.Context) error {
-	ch := marketing.ResolveChannel()
-	if ch == "" {
-		return nil // inert until configured — not a failure
+	if marketingTickHook == nil {
+		return nil
 	}
-	client, err := scoreboard.NewClient(marketing.ResolveToken())
-	if err != nil {
-		return nil // no token yet — inert, not a failure (a real token error surfaces on post)
-	}
-	opts := marketing.Opts{
-		Root:   ".",
-		Source: "serve",
-		Poster: marketingLoopPoster{client: client, channel: ch},
-	}
-	res, err := opts.Tick(ctx, time.Now())
-	if err != nil {
-		return err // a real post/transport error -> the supervisor records it + backs off
-	}
-	if res.Status == "posted" {
-		s.logf("trantor marketing: posted %d witnessed ship(s) to #marketing ts=%s", res.NewShips, res.PostedTS)
-	}
-	return nil
-}
-
-type marketingLoopPoster struct {
-	client  *scoreboard.Client
-	channel string
-}
-
-func (p marketingLoopPoster) PostArtifact(ctx context.Context, a marketing.Artifact) (string, error) {
-	return p.client.PostWithUpdate(ctx, p.channel, scoreboard.Update{Title: a.DedupeKey}, a.Text(), a.Blocks())
+	return marketingTickHook(ctx, s.logf)
 }
 
 func heartbeatInterval() time.Duration {

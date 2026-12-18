@@ -30,6 +30,8 @@ type CacheGeometryRequest struct {
 	KVCapacityTokens    int
 	DeviceBudgetBytes   int64
 	ResidentWeightBytes int64
+	ProducerMap         *KVProducerMap
+	UseKVGroupBounds    bool
 }
 
 // CacheRebuildReport is the witnessed terminal result of a rebuild.
@@ -71,7 +73,19 @@ func planCacheGeometry(cfg Config, req CacheGeometryRequest) (CacheGeometry, err
 	if req.ExpertRingBytes < 0 || req.KVCapacityTokens < 1 || req.DeviceBudgetBytes < 1 || req.ResidentWeightBytes < 0 {
 		return CacheGeometry{}, &CacheRebuildError{Reason: CacheRebuildInvalidBudget, Err: errors.New("expert and resident weight bytes must be non-negative and KV capacity and device budget must be positive")}
 	}
-	kv, ok := checkedMul(int64(cfg.NumLayers), int64(req.KVCapacityTokens), int64(cfg.NumKVHeads), int64(cfg.HeadDim), 3, 4)
+	var kv int64
+	var ok bool
+	switch {
+	case req.ProducerMap != nil:
+		totalPos := req.ProducerMap.TotalResidentPositions(cfg, req.KVCapacityTokens)
+		kv, ok = checkedMul(int64(totalPos), int64(cfg.NumKVHeads), int64(cfg.HeadDim), int64(kvGroupPlanes), 4)
+	case req.UseKVGroupBounds:
+		gb := cfg.KVGroupBudgetAt(req.KVCapacityTokens)
+		kvFloats := int64(gb.FullFloats) + int64(gb.WindowFloats)
+		kv, ok = checkedMul(kvFloats, 4)
+	default:
+		kv, ok = checkedMul(int64(cfg.NumLayers), int64(req.KVCapacityTokens), int64(cfg.NumKVHeads), int64(cfg.HeadDim), 3, 4)
+	}
 	if !ok {
 		return CacheGeometry{}, &CacheRebuildError{Reason: CacheRebuildInvalidBudget, Err: errors.New("KV geometry overflows int64")}
 	}

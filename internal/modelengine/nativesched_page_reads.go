@@ -34,3 +34,7 @@ func (w nativeRestoreReads) writeResult(r *abi.Result) {
 	r.Meta["kv_restore_unread_bytes_sum"] = strconv.FormatInt(w.unreadBytes, 10)
 	r.Meta["kv_restore_payload_bytes_read"] = strconv.FormatInt(w.readBytes, 10)
 }
+
+func (w *nativeRestoreReads) resolveCoStoredReads(spec CoStoredPageSpec, reqPositions []int, batchPosToRow map[int]int) ([]ResolvedRAWRead, int) {
+	return ResolveRAWForwardedReads(reqPositions, batchPosToRow), spec.PageSizeBytes()
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 
 	"firstfoundation.si/trantor/internal/compute"
 )
@@ -36,6 +37,32 @@ func (g *qwen4MoeGPUSession) gatherPLERowsParallel(tokenID int) error {
 		headDim = 128
 	}
 	clear(g.pleBuf)
+	if len(rowIDs) >= 8 {
+		const workers = 4
+		var wg sync.WaitGroup
+		var firstErr error
+		var errOnce sync.Once
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			wid := w
+			go func() {
+				defer wg.Done()
+				for i := wid; i < len(rowIDs); i += workers {
+					row, rerr := ple.LookupRow(rowIDs[i])
+					if rerr != nil {
+						errOnce.Do(func() { firstErr = rerr })
+						return
+					}
+					off := i * headDim
+					if off+headDim <= g.hidden {
+						copy(g.pleBuf[off:off+headDim], row[:headDim])
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return firstErr
+	}
 	for i, rid := range rowIDs {
 		row, rerr := ple.LookupRow(rid)
 		if rerr != nil {
@@ -202,7 +229,8 @@ func (g *qwen4MoeGPUSession) emitArgmaxFromDStreamsPreNormed(preNormed, preNorme
 		return 0, err
 	}
 	if g.hybrid == nil || !g.hybrid.isAllVRAM() {
-		g.ops.Qwen4MoeLRUPromotePending(64)
+		promoted := g.ops.Qwen4MoeLRUPromotePending(LiveQwen4Policy().LRUPromoteBudget)
+		recordQwen4ExpertLRUStep(int(globalQwen4ExpertLRU.mappedLayers.Load())*g.maxTopK, promoted)
 	}
 	g.greedyRetained = true
 	return idx, nil
@@ -221,7 +249,7 @@ func (g *qwen4MoeGPUSession) graphCaptureSafe(greedy, wantLogits bool) (bool, in
 		gl := &g.layers[l]
 		lp := &g.params.Layers[l]
 		if gl.kind != "linear_attention" && gl.qsaCurPos >= g.maxPos {
-			if err := g.ensureQSACapacity(gl.qsaCurPos + 1); err != nil {
+			if err := g.ensureQSACapacityKV(gl.qsaCurPos + 1); err != nil {
 				return false, 0, err
 			}
 			canGraph = false
@@ -283,11 +311,25 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 		copy(g.embedBuf[c*g.hidden:(c+1)*g.hidden], emb)
 	}
 	compute.UploadConstantParam(g.dStreams, g.embedBuf, 0, nil)
+	canGraph, curQSA, err := g.graphCaptureSafe(greedy, wantLogits)
+	if err != nil {
+		return nil, 0, err
+	}
+	curPLE := g.pleRingLen
+
+	pleOverlapped := false
+	var pleErrCh chan error
 	if g.hasPLE {
 		if g.devPLE != nil {
 			if err := g.devPLE.gatherTokenDevice(int64(tokenID), g.pleState, g.dPLEGathered); err != nil {
 				return nil, 0, err
 			}
+		} else if !canGraph && g.pleLayerIdx > 0 {
+			pleOverlapped = true
+			pleErrCh = make(chan error, 1)
+			go func() {
+				pleErrCh <- g.gatherPLERowsParallel(tokenID)
+			}()
 		} else {
 			if err := g.gatherPLERowsParallel(tokenID); err != nil {
 				return nil, 0, err
@@ -296,14 +338,17 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 		}
 	}
 
-	canGraph, curQSA, err := g.graphCaptureSafe(greedy, wantLogits)
-	if err != nil {
-		return nil, 0, err
-	}
-	curPLE := g.pleRingLen
-
 	if canGraph {
+		curGraphGen := compute.CUDAHotReloadGraphGeneration()
+		curPolicyGen := LiveQwen4PolicyGeneration()
 		qwen4GraphMu.Lock()
+		if g.graphReady && (g.graphGen != curGraphGen || g.policyGen != curPolicyGen) {
+			g.graphReady = false
+			if qwen4GraphOwner == g {
+				g.ops.Qwen4MoeGraphReset()
+				qwen4GraphOwner = nil
+			}
+		}
 		ready := g.graphReady && qwen4GraphOwner == g
 		if ready {
 			next, rerr := g.ops.Qwen4MoeGraphReplay(curQSA, pos.Temporal, pos.Height, pos.Width, curPLE, g.dArgmaxIdx)
@@ -318,7 +363,8 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 					g.pleRingLen++
 				}
 				if g.hybrid == nil || !g.hybrid.isAllVRAM() {
-					g.ops.Qwen4MoeLRUPromotePending(64)
+					promoted := g.ops.Qwen4MoeLRUPromotePending(LiveQwen4Policy().LRUPromoteBudget)
+					recordQwen4ExpertLRUStep(int(globalQwen4ExpertLRU.mappedLayers.Load())*g.maxTopK, promoted)
 				}
 				g.greedyRetained = true
 				return nil, next, nil
@@ -333,6 +379,7 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 	}
 
 	capturing := false
+	var captureGraphGen, capturePolicyGen uint64
 	if canGraph && g.graphEagerWarm {
 		qwen4GraphMu.Lock()
 		if !g.graphReady || qwen4GraphOwner != g {
@@ -343,6 +390,8 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 				g.ops.Qwen4MoeGraphReset()
 				qwen4GraphOwner = nil
 			}
+			captureGraphGen = compute.CUDAHotReloadGraphGeneration()
+			capturePolicyGen = LiveQwen4PolicyGeneration()
 			if cerr := g.ops.Qwen4MoeGraphBeginCapture(); cerr == nil {
 				capturing = true
 			} else {
@@ -353,6 +402,10 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 	}
 
 	abortCapture := func() {
+		if pleOverlapped && pleErrCh != nil {
+			<-pleErrCh
+			pleOverlapped = false
+		}
 		if capturing {
 			qwen4GraphMu.Lock()
 			g.ops.Qwen4MoeGraphReset()
@@ -371,6 +424,15 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 		gl := &g.layers[l]
 		lp := &g.params.Layers[l]
 		if g.hasPLE && g.pleLayerIdx == l {
+			if pleOverlapped && pleErrCh != nil {
+				pleErr := <-pleErrCh
+				pleOverlapped = false
+				if pleErr != nil {
+					abortCapture()
+					return nil, 0, pleErr
+				}
+				compute.UploadConstantParam(g.dPLEGathered, g.pleBuf, 0, nil)
+			}
 			if err := g.stepPLEDeviceOnly(); err != nil {
 				abortCapture()
 				return nil, 0, err
@@ -492,7 +554,7 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 					abortCapture()
 					return nil, 0, fmt.Errorf("qwen4moe gpu: QSA pos %d exceeds maxPos %d", gl.qsaCurPos, g.maxPos)
 				}
-				if err := g.ensureQSACapacity(gl.qsaCurPos + 1); err != nil {
+				if err := g.ensureQSACapacityKV(gl.qsaCurPos + 1); err != nil {
 					return nil, 0, err
 				}
 			}
@@ -518,7 +580,7 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 			if err := g.ops.Qwen4MoeQSAStep(g.dQRaw, g.dKIn, g.dVIn, gl.qsaQNorm, gl.qsaKNorm,
 				g.dQBuf, g.dGateBuf, gl.qsaKCache, gl.qsaVCache, g.dQSACore,
 				lp.QSA.NumHeads, lp.QSA.NumKVHeads, lp.QSA.HeadDim, ropeCfg.RotaryDim(), ropeCfg.RopeTheta,
-				pos.Temporal, pos.Height, pos.Width, ropeCfg.MRoPESection[1], ropeCfg.MRoPESection[2],
+				pos.Temporal, pos.Height, pos.Width, g.encodeQSASecH(ropeCfg.MRoPESection[1]), ropeCfg.MRoPESection[2],
 				gl.qsaCurPos, g.maxPos, g.eps, g.gain1p, lp.QSA.OutputGateSigmoid); err != nil {
 				abortCapture()
 				return nil, 0, err
@@ -675,23 +737,43 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 					return nil, 0, err
 				}
 			} else {
-				if err := runShared(); err != nil {
-					abortCapture()
-					return nil, 0, err
-				}
 				sl := &g.hybrid.vramLayers[l]
 				if sl.isMapped {
-					if err := g.ops.Qwen4MoeMoEQ4KMappedLRUStep(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					q8ReadyForMoE, err := runSharedGateUp()
+					if err != nil {
+						abortCapture()
+						return nil, 0, err
+					}
+					reuseQ8 := q8ReadyForMoE && g.fastOps != nil && g.hidden%256 == 0 && lp.MoE.MoEInter%256 == 0
+					forceScalar := LiveQwen4Policy().DecodeMoEKernel == "scalar"
+					if lruFast, ok := g.be.(compute.Qwen4MoeMappedLRUFastOps); ok && lruFast != nil {
+						err = lruFast.Qwen4MoeMoEQ4KMappedLRUStepMode(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+							g.dTopIDs, g.dExpW, lp.MoE.TopK, g.dCollapsed, g.dMoEOut, g.dExpMid, g.dExpDown,
+							lp.MoE.MoEInter, g.hidden, reuseQ8, forceScalar)
+					} else {
+						err = g.ops.Qwen4MoeMoEQ4KMappedLRUStep(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+							g.dTopIDs, g.dExpW, lp.MoE.TopK, g.dCollapsed, g.dMoEOut, g.dExpMid, g.dExpDown,
+							lp.MoE.MoEInter, g.hidden)
+					}
+					if err != nil {
+						abortCapture()
+						return nil, 0, err
+					}
+					if err := runSharedDown(); err != nil {
+						abortCapture()
+						return nil, 0, err
+					}
+				} else {
+					if err := runShared(); err != nil {
+						abortCapture()
+						return nil, 0, err
+					}
+					if err := g.ops.Qwen4MoeMoEQ4KSlabStep(sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
 						g.dTopIDs, g.dExpW, lp.MoE.TopK, g.dCollapsed, g.dMoEOut, g.dExpMid, g.dExpDown,
 						lp.MoE.MoEInter, g.hidden); err != nil {
 						abortCapture()
 						return nil, 0, err
 					}
-				} else if err := g.ops.Qwen4MoeMoEQ4KSlabStep(sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
-					g.dTopIDs, g.dExpW, lp.MoE.TopK, g.dCollapsed, g.dMoEOut, g.dExpMid, g.dExpDown,
-					lp.MoE.MoEInter, g.hidden); err != nil {
-					abortCapture()
-					return nil, 0, err
 				}
 			}
 		} else if g.hybrid != nil {
@@ -808,6 +890,8 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 				qwen4GraphMu.Unlock()
 				return nil, 0, err
 			}
+			g.graphGen = captureGraphGen
+			g.policyGen = capturePolicyGen
 			g.graphReady = true
 			qwen4GraphOwner = g
 			next, err := g.ops.Qwen4MoeGraphReplay(curQSA, pos.Temporal, pos.Height, pos.Width, curPLE, g.dArgmaxIdx)
@@ -820,7 +904,8 @@ func (g *qwen4MoeGPUSession) stepTokenMode(tokenID int, wantLogits bool, greedy 
 			}
 			qwen4GraphMu.Unlock()
 			if g.hybrid == nil || !g.hybrid.isAllVRAM() {
-				g.ops.Qwen4MoeLRUPromotePending(64)
+				promoted := g.ops.Qwen4MoeLRUPromotePending(LiveQwen4Policy().LRUPromoteBudget)
+				recordQwen4ExpertLRUStep(int(globalQwen4ExpertLRU.mappedLayers.Load())*g.maxTopK, promoted)
 			}
 			g.greedyRetained = true
 			return nil, next, nil

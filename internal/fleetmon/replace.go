@@ -129,7 +129,7 @@ func RenderReplacementPrompt(w PlanWorker, template string) string {
 	}
 	url := w.IssueURL
 	if url == "" {
-		url = fmt.Sprintf("https://github.com/anthony-chaudhary/trantor/issues/%d", w.Issue)
+		url = fmt.Sprintf("https://github.com/firstfoundation-labs/trantor/issues/%d", w.Issue)
 	}
 	area := w.Area
 	if area == "" {

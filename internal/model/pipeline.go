@@ -6,10 +6,84 @@ import (
 	"math"
 )
 
+type StageTensorDesc struct {
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Shape       []int  `json:"shape,omitempty"`
+	DType       string `json:"dtype"`
+	StreamIndex int    `json:"stream_index"`
+}
+
+type StageCutSignature struct {
+	Tensors []StageTensorDesc `json:"tensors"`
+}
+
+func DefaultStageCutSignature() StageCutSignature {
+	return StageCutSignature{
+		Tensors: []StageTensorDesc{
+			{Name: "hidden", Role: "residual", DType: "f32", StreamIndex: 0},
+		},
+	}
+}
+
+func validateStageCutSignature(label string, sig *StageCutSignature) error {
+	if sig == nil {
+		return nil
+	}
+	if len(sig.Tensors) == 0 {
+		return fmt.Errorf("model: %s cut signature has no tensors", label)
+	}
+	for idx, td := range sig.Tensors {
+		if td.Name == "" || td.Role == "" || td.DType == "" {
+			return fmt.Errorf("model: %s tensor[%d] requires non-empty name, role, and dtype", label, idx)
+		}
+		if td.StreamIndex < 0 {
+			return fmt.Errorf("model: %s tensor[%d] %q has negative stream_index %d", label, idx, td.Name, td.StreamIndex)
+		}
+		for _, dim := range td.Shape {
+			if dim <= 0 {
+				return fmt.Errorf("model: %s tensor[%d] %q has non-positive shape dim %d", label, idx, td.Name, dim)
+			}
+		}
+	}
+	return nil
+}
+
+func effectiveStageCut(sig *StageCutSignature) StageCutSignature {
+	if sig == nil {
+		return DefaultStageCutSignature()
+	}
+	return *sig
+}
+
+func stageCutSignaturesMatch(out, in StageCutSignature) error {
+	if len(out.Tensors) != len(in.Tensors) {
+		return fmt.Errorf("tensor count mismatch: output has %d tensors, input expects %d", len(out.Tensors), len(in.Tensors))
+	}
+	for i := range out.Tensors {
+		a, b := out.Tensors[i], in.Tensors[i]
+		if a.Name != b.Name || a.Role != b.Role || a.DType != b.DType || a.StreamIndex != b.StreamIndex {
+			return fmt.Errorf("tensor[%d] mismatch: out=(%s,%s,%s,stream=%d) vs in=(%s,%s,%s,stream=%d)",
+				i, a.Name, a.Role, a.DType, a.StreamIndex, b.Name, b.Role, b.DType, b.StreamIndex)
+		}
+		if len(a.Shape) != len(b.Shape) {
+			return fmt.Errorf("tensor[%d] %q shape rank mismatch: out=%v vs in=%v", i, a.Name, a.Shape, b.Shape)
+		}
+		for d := range a.Shape {
+			if a.Shape[d] != b.Shape[d] {
+				return fmt.Errorf("tensor[%d] %q shape mismatch: out=%v vs in=%v", i, a.Name, a.Shape, b.Shape)
+			}
+		}
+	}
+	return nil
+}
+
 type StageSpec struct {
-	Lo, Hi int
-	First  bool
-	Last   bool
+	Lo, Hi    int
+	First     bool
+	Last      bool
+	InputCut  *StageCutSignature `json:"input_cut,omitempty"`
+	OutputCut *StageCutSignature `json:"output_cut,omitempty"`
 }
 
 type PipelineStage struct {
@@ -78,6 +152,19 @@ func (p PartitionPlan) Validate(cfg Config) error {
 		}
 		if i > 0 && cfg.isGLMMoeDsa() && !glmDsaBandStartOK(cfg, s.Lo) {
 			return fmt.Errorf("model: stage %d boundary at GLM shared-indexer layer %d (boundaries must fall on full- or dense-indexer layers)", i, s.Lo)
+		}
+		if err := validateStageCutSignature(fmt.Sprintf("stage %d input", i), s.InputCut); err != nil {
+			return err
+		}
+		if err := validateStageCutSignature(fmt.Sprintf("stage %d output", i), s.OutputCut); err != nil {
+			return err
+		}
+		if i > 0 {
+			prevOut := effectiveStageCut(p.Stages[i-1].OutputCut)
+			curIn := effectiveStageCut(s.InputCut)
+			if err := stageCutSignaturesMatch(prevOut, curIn); err != nil {
+				return fmt.Errorf("model: stage %d -> %d cut signature mismatch: %w", i-1, i, err)
+			}
 		}
 	}
 	if p.Stages[len(p.Stages)-1].Hi != p.NumLayers {

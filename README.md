@@ -10,7 +10,7 @@ Static inference servers lock knobs behind startup flags, wipe warm KV caches on
 
 Every optimization cycle runs as a closed ratchet:
 
-1. **Propose:** An agent edits a CUDA kernel, routing rule, or KV policy through MCP or the SHA-256 file watcher.
+1. **Propose:** A human or agent edits a CUDA kernel, routing rule, or KV policy through `trantor-engine dev`, `/v1/engine/mcp`, or the SHA-256 file watcher.
 2. **Gate:** Trantor compiles in-process, checks numerical parity against the active baseline, and enforces locked policy floors.
 3. **Promote or auto-rollback:** Verified wins switch live with zero weight re-upload. Parity failures or regressions revert automatically in under `0.1 ms`.
 
@@ -18,6 +18,17 @@ Every optimization cycle runs as a closed ratchet:
 - **Human-owned policy floors:** Runs `default_open` by default with the compiled-in structural safety floor active; pass `--posture fail_closed` or pin `zero_egress`, `quarantine`, `tenant_isolation`, `signed_receipts`, and `ControlGuardrails` so any attempt to weaken a floor returns `HTTP 403 policy_violation`.
 - **One zero-Python binary from 16 GB GPUs to cluster fronting:** Keep `128K` context (`24/24` expert layers, `0 GiB` host spill) resident on a 16 GB Blackwell GPU via opt-in `nvfp4` KV cache, or front existing vLLM and SGLang clusters under the same OpenAI API, policy floors, and receipts.
 - **Own your engine, keep upgrading (`pkg/enginekit`):** Compose 8 typed Go planes (`hardware`, `model`, `kvmmu`, `scheduler`, `decoding`, `cybernetics`, `cyber`, `surface`) from 6 built-in presets; `engine.lock.json` separates user-owned `engine/spec.go`, `engine/hooks.go`, and `engine/kernel.go` from generated runtime scaffolding so upstream upgrades never clobber your code.
+
+### Explore Hot Reload
+
+| Guide | What You Learn |
+| :--- | :--- |
+| [Getting Started](docs/hot-reload/getting-started.md) | 60-second live-dev loop (`init`, `serve`, `dev`, `reload`, `rollback`, `guide`) |
+| [Mental Models](docs/hot-reload/mental-models.md) | Lifetime decoupling, 4-tier knob taxonomy, 5 hot-path invariants & update spectrum |
+| [Hot Reload vs. Forking](docs/hot-reload/vs-forking.md) | Why `engine.lock.json` + 8-plane hooks beat maintaining an engine fork |
+| [Agent Quickstart](docs/hot-reload/agent-quickstart.md) | `/v1/engine/schema`, 9 typed MCP tools, SSE telemetry & parity bands |
+| [Deploy & Upgrades](docs/hot-reload/deploy-upgrades.md) | Persisting deltas, `trantor-engine upgrade`, packaging & Day-2 safety |
+| [Human-Scale & Social](docs/hot-reload/human-scale-and-social.md) | Policy floors, honest receipts, calm narration & community presets |
 
 ## Measured on Real Silicon
 
@@ -94,13 +105,14 @@ Pass `--toolchain nvcc-ptx` on `dev`/`reload` for live CUDA PTX kernel swaps, or
 - **Cluster fronting today:** Front existing vLLM or SGLang clusters under the same OpenAI API, policy floors, and receipts.
 - **Active roadmap:** Multi-GPU tensor and pipeline parallelism, higher-concurrency (`C>=2`) aggregate batching scaling, and runtime shader hot-reload for Metal and Vulkan.
 
-## Release Channels (`release` · `nightly` · `canary`)
+## Release Channels (`release` · `candidate` · `nightly` · `canary`)
 
 | Channel | Cadence | How to Install |
 | :--- | :--- | :--- |
-| **Stable (`release`, default)** | Milestone releases (`v0.X.0` / `v1.X.0`) + urgent patches | `go install firstfoundation.si/trantor/cmd/trantor@latest` |
-| **Nightly (`nightly`, optional)** | Daily rolling snapshot (`release + 1` commit) when tests pass | Download from [GitHub Releases (`nightly`)](https://github.com/firstfoundation-labs/trantor/releases/tag/nightly) or `GOPROXY=direct go install firstfoundation.si/trantor/cmd/trantor@nightly` |
-| **Canary (`:canary`, optional)** | Airlocked container image for automated test fleets (no Git noise) | `docker pull ghcr.io/firstfoundation-labs/trantor:canary` |
+| **Stable Milestones (`release`, default)** | Curated milestone releases (`v0.X.0` / `v1.X.0`) every 1–2 weeks + urgent patches | `go install firstfoundation.si/trantor/cmd/trantor@latest` |
+| **Release Candidates (`v0.X.0-rc.N`)** | Pre-release cuts for soak validation before a stable milestone | Download from [GitHub Pre-Releases](https://github.com/firstfoundation-labs/trantor/releases) or `go install firstfoundation.si/trantor/cmd/trantor@v0.X.0-rc.N` |
+| **Daily Nightly (`nightly`, optional)** | Rolling `nightly` branch + single clobbered GitHub Pre-Release (max 1x/day, 0 emails) | Download prebuilt assets from [GitHub Releases (`nightly`)](https://github.com/firstfoundation-labs/trantor/releases/tag/nightly) or `GOPROXY=direct go install firstfoundation.si/trantor/cmd/trantor@nightly` |
+| **Canary (`:canary`, off-Git)** | Airlocked container image for automated test fleets (no Git commits or releases) | `docker pull ghcr.io/firstfoundation-labs/trantor:canary` |
 
 External pull requests integrate on **`next`** (PRs opened against `release` or `nightly` are retargeted automatically). See `CONTRIBUTING.md`.
 

@@ -189,6 +189,7 @@ func (p *anthropicPassthrough) flushHeldTools() {
 			Function: agent.Func{Name: ta.name, Arguments: args},
 		})
 	}
+	p.s.metrics.observeToolCallParse(toolCallParseOutcomeStructured, "", "")
 	kept, adjs, dropped, servedText, servedHits := p.s.adjudicateProposedServed(p.r.Context(), calls, p.reqTrace)
 	p.keptTools = len(kept)
 	p.servedTools = servedHits

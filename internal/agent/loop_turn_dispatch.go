@@ -14,6 +14,7 @@ import (
 	"firstfoundation.si/trantor/internal/sessionctl"
 	"firstfoundation.si/trantor/internal/stopgate"
 	"firstfoundation.si/trantor/pkg/harnesskit"
+	"firstfoundation.si/trantor/pkg/stepspan"
 )
 
 type toolExecResult struct {
@@ -27,6 +28,8 @@ type toolExecResult struct {
 	suppressTrace bool
 	specCommitted bool
 	specSquashed  bool
+	startUnixNano int64
+	endUnixNano   int64
 }
 
 func selectStreamingFSMCallIndex(fsm *StreamingToolFSM, calls []ToolCall) int {
@@ -133,7 +136,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 				r.cfg.emitProgress(ProgressEvent{Kind: ProgressToolStarted, Turn: turn + 1, CallID: call.ID, Tool: call.Function.Name})
 				if r.envelopeSink != nil {
 					callID := envelopeCallID(call.ID, call.Function.Name, turn, index, totalCalls)
-					r.emitEnvelope(harnesskit.EventToolStarted, harnesskit.ToolPayload{
+					r.emitEnvelope(turn+1, harnesskit.EventToolStarted, harnesskit.ToolPayload{
 						CallID: callID,
 						Name:   call.Function.Name,
 						Status: "started",
@@ -145,6 +148,8 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 				boundCall.Function.Arguments = r.codeReads.bind(boundCall.Function.Name, boundCall.Function.Arguments)
 				execStart := time.Now()
 				res := r.execOneToolCall(ctx, turn, boundCall, useStreamingFSM)
+				res.startUnixNano = execStart.UnixNano()
+				res.endUnixNano = time.Now().UnixNano()
 				if ctx.Err() == nil && continuationWaitMeasurable(res.isErr, res.verdict, res.ev, res.content) {
 					r.cont.recordWait(boundCall.Function.Name, time.Since(execStart))
 				}
@@ -159,6 +164,7 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 						skip = interruptedToolSkip()
 					}
 					v := abi.Verdict{Kind: abi.VerdictDefer, By: skip.by, Reason: abi.ReasonNone}
+					nowNano := time.Now().UnixNano()
 					res = toolExecResult{
 						tc: call, content: outcome.content,
 						ev: traceEvent{
@@ -168,10 +174,16 @@ func (r *armRunner) dispatchToolCalls(ctx context.Context, turn int, asst Messag
 						},
 						verdict:       &v,
 						suppressTrace: skip.suppressTrace,
+						startUnixNano: nowNano,
+						endUnixNano:   nowNano,
 					}
 				}
 				allResults = append(allResults, res)
-				r.finish.observe(res.tc.Function.Name, res.tc.Function.Arguments, res.content, finishSucceeded(res.isErr, res.verdict, res.ev.Verdict, res.content), r.hasTool(codetools.ToolBash))
+				succeeded := finishSucceeded(res.isErr, res.verdict, res.ev.Verdict, res.content)
+				r.finish.observe(res.tc.Function.Name, res.tc.Function.Arguments, res.content, succeeded, r.hasTool(codetools.ToolBash))
+				if r.persistent != nil {
+					r.persistent.ObserveToolCall(res.tc.Function.Name, res.tc.Function.Arguments, res.content, succeeded)
+				}
 				return r.commitOneToolResult(ctx, turn, index, totalCalls, res, &turnResults, &repeatedEndRun)
 			},
 		})
@@ -340,6 +352,13 @@ func (r *armRunner) commitOneToolResult(ctx context.Context, turn, index, totalC
 		Kind: ProgressCallAdjudicated, Turn: turn + 1, CallID: tc.ID, Tool: tool,
 		Verdict: ev.Verdict, Reason: ev.Reason,
 	})
+	if r.spans != nil {
+		callID := envelopeCallID(tc.ID, tool, turn, index, totalCalls)
+		status := stepSpanToolStatus(ev, res.verdict, res.isErr, ctx.Err())
+		attrs := stepspan.Attrs{Tool: tool, Verdict: ev.Verdict}
+		r.spans.emitInstant(r.currentTurnSpanID, turn, stepspan.Adjudicate, tool, status, callID, attrs)
+		r.spans.emitDuration(r.spans.newSpanID(), r.currentTurnSpanID, turn, stepspan.ToolCall, tool, res.startUnixNano, res.endUnixNano, status, callID, attrs)
+	}
 	if r.log != nil && !res.suppressTrace {
 		*r.log = append(*r.log, ev)
 	}
@@ -373,6 +392,12 @@ func (r *armRunner) commitOneToolResult(ctx context.Context, turn, index, totalC
 		}
 		endRun = r.noteRepeatedFailureTrip(tool, content)
 	}
+	if tool == ToolTaskWait && r.cfg != nil && r.cfg.toolTerminalWake != nil && r.cfg.toolTerminalWake.reactiveTasks {
+		var receipt TaskWaitReceipt
+		if err := json.Unmarshal([]byte(content), &receipt); err == nil && receipt.Status == "yielded" {
+			r.awaitingWake = true
+		}
+	}
 	r.messages = append(r.messages, Message{Role: RoleTool, ToolCallID: tc.ID, Name: tool, Content: r.settleToolResultContentForTool(tool, content)})
 	r.cfg.emitProgress(ProgressEvent{
 		Kind: ProgressResultAdmitted, Turn: turn + 1, CallID: tc.ID, Tool: tool,
@@ -386,7 +411,7 @@ func (r *armRunner) commitOneToolResult(ctx context.Context, turn, index, totalC
 		} else if res.isErr {
 			status = "error"
 		}
-		r.emitEnvelope(harnesskit.EventToolCompleted, harnesskit.ToolPayload{
+		r.emitEnvelope(turn+1, harnesskit.EventToolCompleted, harnesskit.ToolPayload{
 			CallID:  callID,
 			Name:    tool,
 			Status:  status,

@@ -113,6 +113,45 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			return data[i]["id"].(string) < data[j]["id"].(string)
 		})
 	}
+	if aliases := s.ModelAliases(); len(aliases) > 0 {
+		seen := make(map[string]struct{}, len(data)+len(aliases))
+		windowByID := make(map[string]int, len(data))
+		for _, item := range data {
+			id := strings.TrimSpace(fmt.Sprint(item["id"]))
+			if id == "" {
+				continue
+			}
+			seen[id] = struct{}{}
+			if cw, ok := item["context_length"].(int); ok && cw > 0 {
+				windowByID[id] = cw
+			}
+		}
+		for _, entry := range aliases {
+			if _, ok := seen[entry.Alias]; ok {
+				continue
+			}
+			seen[entry.Alias] = struct{}{}
+			row := modelCatalogRow(entry.Alias, "trantor-alias", windowByID[entry.Physical], "")
+			row["is_alias"] = true
+			row["target_model"] = entry.Physical
+			data = append(data, row)
+		}
+	}
+	for _, row := range data {
+		id := strings.TrimSpace(fmt.Sprint(row["id"]))
+		if id == "" {
+			continue
+		}
+		hr := s.modelKeyringHeadroomSnapshot(r.Context(), id)
+		if hr == nil {
+			if target, ok := row["target_model"].(string); ok && target != "" {
+				hr = s.modelKeyringHeadroomSnapshot(r.Context(), target)
+			}
+		}
+		if hr != nil {
+			row["keyring_headroom"] = hr
+		}
+	}
 	tiers, tierRows := []string{}, []map[string]string{}
 	if contract, ok := modelroute.LookupProviderContract("openai"); ok {
 		tiers, tierRows = modelroute.SupportedServiceTierMetadata(contract)
@@ -164,11 +203,18 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 		codexModels = append(codexModels, catalogRow)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"object": "list",
 		"data":   data,
 		"models": codexModels,
-	})
+	}
+	if aliasMap := s.modelAliases.Map(); len(aliasMap) > 0 {
+		payload["aliases"] = aliasMap
+	}
+	if hr := s.keyringHeadroomSnapshot(r.Context()); hr != nil {
+		payload["keyring_headroom"] = hr
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) ownsSessionLoop() bool {

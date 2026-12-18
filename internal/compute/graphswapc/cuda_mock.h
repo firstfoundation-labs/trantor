@@ -12,11 +12,11 @@ typedef enum {
     CUDA_ERROR_INVALID_VALUE                  = 1,
     CUDA_ERROR_OUT_OF_MEMORY                  = 2,
     CUDA_ERROR_NOT_INITIALIZED                = 3,
-    CUDA_ERROR_INVALID_KERNEL_IMAGE           = 200,
+    CUDA_ERROR_INVALID_IMAGE                  = 200,
     CUDA_ERROR_INVALID_CONTEXT                = 201,
     CUDA_ERROR_SHARED_OBJECT_INIT_FAILED      = 302,
-    CUDA_ERROR_INVALID_BLOCK_SIZE             = 306,
     CUDA_ERROR_NOT_READY                      = 600,
+    CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES        = 701,
     CUDA_ERROR_NOT_PERMITTED                  = 800
 } CUresult;
 
@@ -68,5 +68,6 @@ CUresult cuEventCreate(CUevent* phEvent, unsigned int Flags);
 CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
 CUresult cuEventQuery(CUevent hEvent);
 CUresult cuEventDestroy(CUevent hEvent);
+CUresult cuModuleUnload(CUmodule hmod);
 
 #endif // TRANTOR_CUDA_MOCK

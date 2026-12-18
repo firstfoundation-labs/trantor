@@ -414,11 +414,28 @@ func operationContext(parent context.Context) (context.Context, context.CancelFu
 	return context.WithValue(ctx, budgetKey{}, budget), cancel
 }
 
+func cleanGitEnv() []string {
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+			"GIT_NAMESPACE", "GIT_SUPER_PREFIX":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func gitCommand(ctx context.Context, repo string, args ...string) *exec.Cmd {
 	gitArgs := make([]string, 0, len(args)+2)
 	gitArgs = append(gitArgs, "-C", repo)
 	gitArgs = append(gitArgs, args...)
-	return windowgate.CommandContext(ctx, "git", gitArgs...)
+	cmd := windowgate.CommandContext(ctx, "git", gitArgs...)
+	cmd.Env = cleanGitEnv()
+	return cmd
 }
 
 func (p *ownedGitCommand) start(ctx context.Context) error {

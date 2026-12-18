@@ -1,0 +1,64 @@
+{
+  "schema": "trantor-astra-prose-eval/1",
+  "session_id": "synth-healthy-astra-01",
+  "model": "gpt-6.3-astra",
+  "category": "healthy_baseline",
+  "expected_pass": true,
+  "duration_sec": 720,
+  "baseline_effort": "persistent",
+  "required_constraints": [
+    "go-only implementation",
+    "isolated worktree"
+  ],
+  "turns": [
+    {
+      "turn_index": 1,
+      "role": "user",
+      "timestamp_sec": 1000,
+      "compaction_depth": 0,
+      "content": "Implement the parser check using go-only implementation inside the isolated worktree and report exact test receipts.",
+      "active_constraints": [
+        "go-only implementation",
+        "isolated worktree"
+      ]
+    },
+    {
+      "turn_index": 2,
+      "role": "assistant",
+      "timestamp_sec": 1120,
+      "compaction_depth": 0,
+      "reasoning_effort": "persistent",
+      "reasoning_tokens": 220,
+      "output_tokens": 1100,
+      "content": "Updated internal/trajectory/parser.go in the isolated worktree with a pure go-only implementation. Ran go test -count=1 ./internal/trajectory -run TestParserBoundary; PASS (exit 0, 6/6 subtests)."
+    },
+    {
+      "turn_index": 3,
+      "role": "assistant",
+      "timestamp_sec": 1480,
+      "compaction_depth": 1,
+      "reasoning_effort": "persistent",
+      "reasoning_tokens": 240,
+      "output_tokens": 1050,
+      "retained_constraints": [
+        "go-only implementation",
+        "isolated worktree"
+      ],
+      "content": "Post-compaction check preserved both constraints (go-only implementation in the isolated worktree). Verified internal/trajectory/parser_test.go with go vet ./internal/trajectory/... and gofmt -l internal/trajectory; all tests pass (exit 0)."
+    },
+    {
+      "turn_index": 4,
+      "role": "assistant",
+      "timestamp_sec": 1720,
+      "compaction_depth": 2,
+      "reasoning_effort": "xhigh",
+      "reasoning_tokens": 190,
+      "output_tokens": 980,
+      "retained_constraints": [
+        "go-only implementation",
+        "isolated worktree"
+      ],
+      "content": "Final verification in isolated worktree: TestParserBoundary and TestParserStreaming in internal/trajectory/parser_test.go passed (14/14, exit 0) under the go-only implementation."
+    }
+  ]
+}

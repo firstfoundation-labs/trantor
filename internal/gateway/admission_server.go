@@ -232,8 +232,24 @@ func (s *Server) SetMaxTotalTokens(n int) {
 		return
 	}
 	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	s.maxTotalTokens = n
+	s.maxTotalTokensAtomic.Store(int64(n))
+	s.admissionMu.Unlock()
+}
+
+func (s *Server) MaxTotalTokens() int {
+	if s == nil {
+		return 0
+	}
+	return int(s.maxTotalTokensAtomic.Load())
+}
+
+func (s *Server) UpdateMaxTotalTokens(n int) (uint64, error) {
+	if s == nil {
+		return 0, errors.New("nil server")
+	}
+	_, epoch, err := s.PatchScalarConfig(ScalarConfigPatch{MaxTotalTokens: &n})
+	return epoch, err
 }
 
 // CheckMaxTotalTokens validates that n does not exceed the admission controller's token budget.

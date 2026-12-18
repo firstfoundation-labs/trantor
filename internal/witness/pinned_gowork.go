@@ -1,6 +1,7 @@
 package witness
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,52 @@ import (
 const PublicDependencyRootEnv = "TRANTOR_LAND_PUBLIC_DEPENDENCY_ROOT"
 
 const publicModulePath = "firstfoundation.si/trantor"
+
+// StripForeignGoWork removes GOWORK entries pointing outside dir while keeping empty, off, and in-dir values.
+func StripForeignGoWork(dir string, environ []string) []string {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, val, ok := strings.Cut(kv, "=")
+		if !ok || !strings.EqualFold(name, "GOWORK") {
+			out = append(out, kv)
+			continue
+		}
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" || strings.EqualFold(trimmed, "off") {
+			out = append(out, kv)
+			continue
+		}
+		if dir != "" && isPathInsideDir(cleanDir, trimmed) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func SetEnvOverride(environ []string, key, value string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if name, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(name, key) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, key+"="+value)
+}
+
+func isPathInsideDir(cleanDir, rawPath string) bool {
+	cand := filepath.FromSlash(strings.Trim(strings.TrimSpace(rawPath), `"'`))
+	if !filepath.IsAbs(cand) {
+		cand = filepath.Join(cleanDir, cand)
+	}
+	cand = filepath.Clean(cand)
+	rel, err := filepath.Rel(cleanDir, cand)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
 
 // PinnedGoWork rewrites the go.work of dir so every use of the public module
 // resolves to the pinned root in environ. It returns the temp go.work path and a
@@ -74,7 +121,7 @@ func rewriteGoWorkUses(body, wtPath, tmp, pin string) (string, bool) {
 			dir = filepath.Join(wtPath, dir)
 		}
 		dir = filepath.Clean(dir)
-		if !strings.EqualFold(dir, pin) && isPublicModuleRoot(dir) {
+		if !strings.EqualFold(dir, pin) && (isPublicModuleRoot(dir) || isMissingRelativePublicSibling(raw, dir)) {
 			dir, replaced = pin, true
 		}
 		if rel, err := filepath.Rel(tmp, dir); err == nil {
@@ -99,6 +146,22 @@ func rewriteGoWorkUses(body, wtPath, tmp, pin string) (string, bool) {
 		}
 	}
 	return strings.Join(lines, "\n"), replaced
+}
+
+func isMissingRelativePublicSibling(raw, resolvedDir string) bool {
+	trimmed := filepath.ToSlash(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if trimmed == "" || trimmed == "." || filepath.IsAbs(filepath.FromSlash(trimmed)) {
+		return false
+	}
+	if _, err := os.Stat(resolvedDir); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(resolvedDir)) {
+	case "trantor-lab", "trantor":
+		return true
+	default:
+		return false
+	}
 }
 
 func isPublicModuleRoot(dir string) bool {

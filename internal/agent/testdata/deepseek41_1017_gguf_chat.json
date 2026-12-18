@@ -1,5 +1,5 @@
 {
-  "issue": "https://github.com/anthony-chaudhary/trantor/issues/13892",
+  "issue": "https://github.com/firstfoundation-labs/trantor/issues/13892",
   "artifact_revision": "1df54e7d1b1e442051ad393ce871870a929f243e",
   "artifact_file": "Q4_K_M/DeepSeek-V4.1-Flash-1017-Q4_K_M-00001-of-00010.gguf",
   "template_source": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/blob/1df54e7d1b1e442051ad393ce871870a929f243e/Q4_K_M/DeepSeek-V4.1-Flash-1017-Q4_K_M-00001-of-00010.gguf",

@@ -27,6 +27,7 @@
 #define V41Q8C_IQ2XXS 0
 #define V41Q8C_IQ2XS 1
 #define V41Q8C_IQ1M 2
+#define V41Q8C_Q2K 3
 #define V41Q8C_MAX_K 8
 
 // q8c expf (bit-identical to hostiq.SwiGLU / q8c_expf in internal/compute/hostiq): range
@@ -59,7 +60,7 @@ __device__ static __forceinline__ unsigned v41f_u32e(const unsigned char *p) {
 }
 
 __device__ static __forceinline__ int v41q8c_block_bytes(int fmt) {
-  return fmt == V41Q8C_IQ2XXS ? 66 : (fmt == V41Q8C_IQ2XS ? 74 : 56);
+  return fmt == V41Q8C_IQ2XXS ? 66 : (fmt == V41Q8C_IQ2XS ? 74 : (fmt == V41Q8C_Q2K ? 84 : 56));
 }
 
 __device__ static __forceinline__ float v41q8c_f16(const unsigned char *p) {
@@ -153,6 +154,40 @@ __device__ static float v41q8c_row_dot(int fmt, const unsigned char *wrow, int n
   const int ib32 = lane >> 2, l = lane & 3;
   const int bb = v41q8c_block_bytes(fmt);
   float acc = 0.f;
+  if (fmt == V41Q8C_Q2K) {
+    const int e0 = lane * 8;
+    const int h = e0 >> 7;
+    const int j = (e0 & 127) >> 5;
+    const int sub = (e0 & 31) >> 4;
+    const int l0 = e0 & 15;
+    const int scIdx = 8 * h + 2 * j + sub;
+    const int qsOff = 16 + 32 * h + sub * 16 + l0;
+    const int sh = 2 * j;
+    for (int b = 0; b < nb; ++b) {
+      const unsigned char *blk = wrow + (size_t)b * bb;
+      const signed char *q = qq + (size_t)b * 256 + e0;
+      const float ad = qd[b];
+      const unsigned char sc = blk[scIdx];
+      const float dw = v41q8c_f16(blk + 80);
+      const float dm = v41q8c_f16(blk + 82);
+      const int scq = (int)(sc & 0x0fu);
+      const int scm = (int)(sc >> 4);
+      int sq_val = 0, s_sum = 0;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        const int qv = (int)((blk[qsOff + t] >> sh) & 3u);
+        const int a = (int)q[t];
+        sq_val += qv * a;
+        s_sum += a;
+      }
+      sq_val = v41q8c_warp_sum(sq_val * scq);
+      s_sum = v41q8c_warp_sum(s_sum * scm);
+      const float term = __fsub_rn(__fmul_rn(__fmul_rn(dw, ad), (float)sq_val),
+                                   __fmul_rn(__fmul_rn(dm, ad), (float)s_sum));
+      acc = __fadd_rn(acc, term);
+    }
+    return acc;
+  }
   for (int b = 0; b < nb; ++b) {
     const unsigned char *blk = wrow + (size_t)b * bb;
     const signed char *q = qq + (size_t)b * 256 + ib32 * 32 + l * 8;
@@ -288,7 +323,7 @@ __global__ void k_v41q8c_down(int fmt, const unsigned char *__restrict__ Wd, siz
 #define V41F_RPW 4          // rows per warp per block: block covers 8 warps * 4 rows = 32 output rows
 #define V41F_MAXNB 32       // nb <= 32 so one lane owns one block
 #define V41F_QSTRIDE 260    // smem bytes per q8 block: 256 quants + 4 pad (conflict-free word reads)
-#define V41F_ROWMAX (32 * 74)
+#define V41F_ROWMAX (32 * 84)
 
 // Byte-mask for a 7-bit IQ2 sign index: the 8-bit pattern ks = ksigns[idx] makes byte j 0xff
 // exactly when bit j of ks is set. Low 32 bits cover bytes 0..3, high 32 bits cover bytes 4..7.
@@ -348,6 +383,37 @@ __device__ static __forceinline__ float v41f_block_term(const unsigned char *blk
       }
     }
     return __fmul_rn(__fmul_rn(__fmul_rn(dw, ad), 0.125f), (float)isum);
+  } else if (FMT == V41Q8C_Q2K) {
+    const float dw = v41q8c_f16(blk + 80);
+    const float dm = v41q8c_f16(blk + 82);
+    int isum_q = 0, isum_m = 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int sh = 2 * j;
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+          const unsigned char sc = blk[8 * h + 2 * j + sub];
+          const int scq = (int)(sc & 0x0fu);
+          const int scm = (int)(sc >> 4);
+          const unsigned char *qp = blk + 16 + 32 * h + sub * 16;
+          const signed char *qqp = (const signed char *)(sq + h * 128 + j * 32 + sub * 16);
+          int qs_acc = 0, qa_acc = 0;
+#pragma unroll
+          for (int l = 0; l < 16; ++l) {
+            const int qv = (int)((qp[l] >> sh) & 3u);
+            const int a = (int)qqp[l];
+            qs_acc += qv * a;
+            qa_acc += a;
+          }
+          isum_q += scq * qs_acc;
+          isum_m += scm * qa_acc;
+        }
+      }
+    }
+    return __fsub_rn(__fmul_rn(__fmul_rn(dw, ad), (float)isum_q),
+                     __fmul_rn(__fmul_rn(dm, ad), (float)isum_m));
   } else {
     const unsigned sc0 = v41q8c_u16(blk + 48), sc1 = v41q8c_u16(blk + 50);
     const unsigned sc2 = v41q8c_u16(blk + 52), sc3 = v41q8c_u16(blk + 54);
@@ -380,11 +446,47 @@ __device__ static __forceinline__ float v41f_block_term(const unsigned char *blk
 }
 
 // One row dot: lane b computes block b's term; terms are added in block order (v1 float order).
+// For V41Q8C_Q2K, all 32 lanes cooperate on each 256-weight block (8 weights/lane) via warp sum.
 template <int FMT>
 __device__ static __forceinline__ float v41f_row_dot(const unsigned char *rowb, int nb, const float *sqd,
                                                      const unsigned char *sq, const unsigned long long *g64,
                                                      const unsigned long long *smask, const unsigned int *g32) {
   const int lane = threadIdx.x & 31;
+  if (FMT == V41Q8C_Q2K) {
+    const int e0 = lane * 8;
+    const int h = e0 >> 7;
+    const int j = (e0 & 127) >> 5;
+    const int sub = (e0 & 31) >> 4;
+    const int l0 = e0 & 15;
+    const int scIdx = 8 * h + 2 * j + sub;
+    const int qsOff = 16 + 32 * h + sub * 16 + l0;
+    const int sh = 2 * j;
+    float acc = 0.f;
+    for (int b = 0; b < nb; ++b) {
+      const unsigned char *blk = rowb + b * 84;
+      const signed char *q = (const signed char *)(sq + b * V41F_QSTRIDE + e0);
+      const float ad = sqd[b];
+      const unsigned char sc = blk[scIdx];
+      const float dw = v41q8c_f16(blk + 80);
+      const float dm = v41q8c_f16(blk + 82);
+      const int scq = (int)(sc & 0x0fu);
+      const int scm = (int)(sc >> 4);
+      int sq_val = 0, s_sum = 0;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        const int qv = (int)((blk[qsOff + t] >> sh) & 3u);
+        const int a = (int)q[t];
+        sq_val += qv * a;
+        s_sum += a;
+      }
+      sq_val = v41q8c_warp_sum(sq_val * scq);
+      s_sum = v41q8c_warp_sum(s_sum * scm);
+      const float term = __fsub_rn(__fmul_rn(__fmul_rn(dw, ad), (float)sq_val),
+                                   __fmul_rn(__fmul_rn(dm, ad), (float)s_sum));
+      acc = __fadd_rn(acc, term);
+    }
+    return acc;
+  }
   float term = 0.f;
   if (lane < nb)
     term = v41f_block_term<FMT>(rowb + lane * v41q8c_block_bytes(FMT), sq + lane * V41F_QSTRIDE, sqd[lane], g64,
@@ -402,14 +504,14 @@ __device__ static __forceinline__ void v41f_stage_row(const unsigned char *g, in
     const uint2 *s = (const uint2 *)g;
     uint2 *d = (uint2 *)dst;
     const int n = nbytes >> 3;
-    uint2 v[10];  // ceil(V41F_ROWMAX / 8 / 32) = 10
+    uint2 v[11];  // ceil(V41F_ROWMAX / 8 / 32) = 11
 #pragma unroll
-    for (int j = 0; j < 10; ++j) {
+    for (int j = 0; j < 11; ++j) {
       const int i = lane + 32 * j;
       if (i < n) v[j] = s[i];
     }
 #pragma unroll
-    for (int j = 0; j < 10; ++j) {
+    for (int j = 0; j < 11; ++j) {
       const int i = lane + 32 * j;
       if (i < n) d[i] = v[j];
     }
@@ -440,7 +542,7 @@ __device__ static __forceinline__ void v41f_load_tables(unsigned long long *g64,
     for (int i = tid; i < 512; i += blockDim.x) g64[i] = fcuda_iq2xs_grid[i];
   if (FMT == V41Q8C_IQ1M)
     for (int i = tid; i < 2048; i += blockDim.x) g32[i] = fcuda_iq1s_grid_gpu[i];
-  if (FMT != V41Q8C_IQ1M)
+  if (FMT == V41Q8C_IQ2XXS || FMT == V41Q8C_IQ2XS)
     for (int i = tid; i < 128; i += blockDim.x) smask[i] = v41f_signmask(fcuda_ksigns_iq2xs[i]);
 }
 
@@ -561,7 +663,7 @@ extern "C" int fcuda_v41q8c_quantize(const float *dX, int nblk, float *dQD, sign
 
 extern "C" int fcuda_v41q8c_rowdot(int fmt, const uint8_t *dW, int nb, int rows, int T, const float *dQD,
                                    const signed char *dQQ, float *dOut) {
-  if (fmt < 0 || fmt > V41Q8C_IQ1M || nb <= 0 || rows <= 0 || T <= 0 || T > 65535) return 1;
+  if (fmt < 0 || fmt > V41Q8C_Q2K || nb <= 0 || rows <= 0 || T <= 0 || T > 65535) return 1;
   FCUDA_TS("k_v41q8c_rowdot", dim3((rows + 7) / 8, T),
            k_v41q8c_rowdot<<<dim3((rows + 7) / 8, T), 256, 0, g_stream>>>(fmt, dW, nb, rows, dQD, dQQ, dOut));
   return (int)cudaGetLastError();
@@ -577,7 +679,7 @@ extern "C" int fcuda_v41q8c_mmid_ref(int fmt, const uint8_t *dWg, const uint8_t 
                                  const float *dX, const int *dIds, const float *dPW, float swiglu_limit,
                                  float *dScratchQD, signed char *dScratchQQ, float *dH, float *dHQD,
                                  signed char *dHQQ, float *dOut) {
-  if (fmt < 0 || fmt > V41Q8C_IQ1M || hidden <= 0 || ff <= 0 || (hidden % 256) || (ff % 256)) return 1;
+  if (fmt < 0 || fmt > V41Q8C_Q2K || hidden <= 0 || ff <= 0 || (hidden % 256) || (ff % 256)) return 1;
   if (K < 1 || K > V41Q8C_MAX_K || T < 1 || T > 65535 || n_expert < 1) return 1;
   const int nb = hidden / 256, nbf = ff / 256;
   int rc = fcuda_v41q8c_quantize(dX, T * nb, dScratchQD, dScratchQQ);
@@ -606,7 +708,7 @@ static int v41f_mmid_launch(int fmt, const uint8_t *dWg, const uint8_t *dWu, con
                             const float *dX, const int *dIds, const float *dPW, float swiglu_limit,
                             float *dScratchQD, signed char *dScratchQQ, float *dH, float *dHQD, signed char *dHQQ,
                             float *dOut) {
-  if (fmt < 0 || fmt > V41Q8C_IQ1M || hidden <= 0 || ff <= 0 || (hidden % 256) || (ff % 256)) return 1;
+  if (fmt < 0 || fmt > V41Q8C_Q2K || hidden <= 0 || ff <= 0 || (hidden % 256) || (ff % 256)) return 1;
   if (K < 1 || K > V41Q8C_MAX_K || T < 1 || T > 65535 || n_expert < 1) return 1;
   // Stage-row fallback copies 2-byte units, so expert strides must keep 2-byte alignment.
   if (!PT && ((estride_gu & 1) || (estride_d & 1))) return 1;
@@ -624,6 +726,9 @@ static int v41f_mmid_launch(int fmt, const uint8_t *dWg, const uint8_t *dWu, con
   else if (fmt == V41Q8C_IQ2XS)
     FCUDA_TS("k_v41f_gate_up", gu_grid, k_v41f_gate_up<V41Q8C_IQ2XS, PT><<<gu_grid, 256, 0, g_stream>>>(dWg, dWu, tg, tu, estride_gu, ff, nb, K, n_expert,
                                                                     dIds, dScratchQD, dScratchQQ, swiglu_limit, dH));
+  else if (fmt == V41Q8C_Q2K)
+    FCUDA_TS("k_v41f_gate_up", gu_grid, k_v41f_gate_up<V41Q8C_Q2K, PT><<<gu_grid, 256, 0, g_stream>>>(dWg, dWu, tg, tu, estride_gu, ff, nb, K, n_expert,
+                                                                    dIds, dScratchQD, dScratchQQ, swiglu_limit, dH));
   else
     FCUDA_TS("k_v41f_gate_up", gu_grid, k_v41f_gate_up<V41Q8C_IQ1M, PT><<<gu_grid, 256, 0, g_stream>>>(dWg, dWu, tg, tu, estride_gu, ff, nb, K, n_expert,
                                                                    dIds, dScratchQD, dScratchQQ, swiglu_limit, dH));
@@ -637,6 +742,9 @@ static int v41f_mmid_launch(int fmt, const uint8_t *dWg, const uint8_t *dWu, con
                                                                  dPW, dHQD, dHQQ, dOut));
   else if (fmt == V41Q8C_IQ2XS)
     FCUDA_TS("k_v41f_down", d_grid, k_v41f_down<V41Q8C_IQ2XS, PT><<<d_grid, 256, 0, g_stream>>>(dWd, td, estride_d, hidden, nbf, K, n_expert, dIds,
+                                                                dPW, dHQD, dHQQ, dOut));
+  else if (fmt == V41Q8C_Q2K)
+    FCUDA_TS("k_v41f_down", d_grid, k_v41f_down<V41Q8C_Q2K, PT><<<d_grid, 256, 0, g_stream>>>(dWd, td, estride_d, hidden, nbf, K, n_expert, dIds,
                                                                 dPW, dHQD, dHQQ, dOut));
   else
     FCUDA_TS("k_v41f_down", d_grid, k_v41f_down<V41Q8C_IQ1M, PT><<<d_grid, 256, 0, g_stream>>>(dWd, td, estride_d, hidden, nbf, K, n_expert, dIds,

@@ -97,7 +97,7 @@ func (s *Server) handleFakControlMCP(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{
 			"protocolVersion": fakControlMCPVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "trantor-serve-control", "version": "1"},
+			"serverInfo":      map[string]any{"name": s.mcpControlServerName(), "version": "1"},
 		}
 	case "ping":
 		result = map[string]any{}

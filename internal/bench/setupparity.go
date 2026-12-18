@@ -46,6 +46,7 @@
 package bench
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -122,6 +123,7 @@ type Trial struct {
 	Setup []SetupField
 	// DurationMS is the measured wall time in milliseconds.
 	DurationMS float64
+	Rig        *RigLock
 }
 
 // TrialPair is one cold/warm comparison awaiting a parity verdict.
@@ -222,9 +224,10 @@ type TrialPairReceipt struct {
 	AllowlistBinding string   `json:"allowlist_binding"`
 	Allowlist        []string `json:"cache_state_allowlist"`
 
-	Cold   TrialFingerprint `json:"cold"`
-	Warm   TrialFingerprint `json:"warm"`
-	Deltas []SetupDelta     `json:"deltas"`
+	Cold          TrialFingerprint `json:"cold"`
+	Warm          TrialFingerprint `json:"warm"`
+	Deltas        []SetupDelta     `json:"deltas"`
+	RigLockDeltas []string         `json:"rig_lock_deltas,omitempty"`
 
 	// NonCacheParity is the headline invariant: the two legs' non-cache fingerprints
 	// are identical, so every undeclared setup field was held fixed.
@@ -247,6 +250,8 @@ type TrialPairReceipt struct {
 
 // ParityHolds reports whether this pair may back a cache-gain claim.
 func (r TrialPairReceipt) ParityHolds() bool { return r.Verdict == VerdictParityOK }
+
+func (r TrialPairReceipt) HasRigLockMismatch() bool { return len(r.RigLockDeltas) > 0 }
 
 // RefusedPair names one excluded pair and the typed reason it was excluded.
 type RefusedPair struct {
@@ -326,10 +331,65 @@ func canonicalSetup(fields []SetupField) ([]SetupField, string) {
 	return out, ""
 }
 
+func effectiveTrialSetup(t Trial) []SetupField {
+	if t.Rig == nil {
+		return t.Setup
+	}
+	return WithRigLock(t.Setup, *t.Rig)
+}
+
+func WithRigLock(fields []SetupField, rig RigLock) []SetupField {
+	present := make(map[string]bool, len(fields))
+	out := make([]SetupField, 0, len(fields)+4)
+	for _, f := range fields {
+		out = append(out, f)
+		if name := strings.TrimSpace(f.Name); name != "" {
+			present[name] = true
+		}
+	}
+	for _, rf := range rig.SetupFields() {
+		if !present[rf.Name] {
+			out = append(out, rf)
+		}
+	}
+	return out
+}
+
+func TrialWithRigLock(t Trial, rig RigLock) Trial {
+	rigCopy := rig
+	t.Setup = WithRigLock(t.Setup, rigCopy)
+	t.Rig = &rigCopy
+	return t
+}
+
+func TrialPairWithRigLock(pair TrialPair, rig RigLock) TrialPair {
+	pair.Cold = TrialWithRigLock(pair.Cold, rig)
+	pair.Warm = TrialWithRigLock(pair.Warm, rig)
+	return pair
+}
+
+func TrialPairWithLiveRigLock(ctx context.Context, pair TrialPair, probe *RigProbe) TrialPair {
+	p := DefaultRigProbe()
+	if probe != nil {
+		p = *probe
+	}
+	return TrialPairWithRigLock(pair, CaptureRigLockWithProbe(ctx, p))
+}
+
+func trialHasAllRigLockFields(t Trial) bool {
+	present := map[string]bool{}
+	for _, f := range effectiveTrialSetup(t) {
+		if name := strings.TrimSpace(f.Name); IsRigLockField(name) {
+			present[name] = true
+		}
+	}
+	return len(present) == 4
+}
+
 // fingerprintTrial canonicalizes one leg and digests it three ways: whole, non-cache
 // only, and cache-state only.
 func fingerprintTrial(t Trial, allow CacheStateAllowlist) (TrialFingerprint, []SetupField, string) {
-	canon, ambiguous := canonicalSetup(t.Setup)
+	canon, ambiguous := canonicalSetup(effectiveTrialSetup(t))
 	var nonCache, cacheState []SetupField
 	for _, f := range canon {
 		if allow.Allows(f.Name) {
@@ -429,8 +489,11 @@ func CompareTrialPair(pair TrialPair, allow CacheStateAllowlist) TrialPairReceip
 	r.NonCacheParity = coldFP.NonCache == warmFP.NonCache
 	r.CacheStateChanged = coldFP.CacheState != warmFP.CacheState
 
-	var omitted, added, changed []string
+	var omitted, added, changed, rigDeltas []string
 	for _, d := range r.Deltas {
+		if !d.Allowed && IsRigLockField(d.Field) {
+			rigDeltas = append(rigDeltas, d.Field)
+		}
 		switch d.Reason {
 		case ReasonFieldOmitted:
 			omitted = append(omitted, d.Field)
@@ -440,6 +503,7 @@ func CompareTrialPair(pair TrialPair, allow CacheStateAllowlist) TrialPairReceip
 			changed = append(changed, d.Field)
 		}
 	}
+	r.RigLockDeltas = rigDeltas
 
 	switch {
 	case coldFP.Fields == 0 || warmFP.Fields == 0:
@@ -484,6 +548,34 @@ func CompareTrialPair(pair TrialPair, allow CacheStateAllowlist) TrialPairReceip
 			coldFP.NonCache)
 	}
 	return r
+}
+
+type CompareTrialPairOptions struct {
+	AutoCaptureRigLock bool
+	RigProbe           *RigProbe
+}
+
+func CompareTrialPairWithOptions(ctx context.Context, pair TrialPair, allow CacheStateAllowlist, opts CompareTrialPairOptions) TrialPairReceipt {
+	if opts.AutoCaptureRigLock {
+		coldHasSetup := len(pair.Cold.Setup) > 0 || pair.Cold.Rig != nil
+		warmHasSetup := len(pair.Warm.Setup) > 0 || pair.Warm.Rig != nil
+		needCold := coldHasSetup && !trialHasAllRigLockFields(pair.Cold)
+		needWarm := warmHasSetup && !trialHasAllRigLockFields(pair.Warm)
+		if needCold || needWarm {
+			p := DefaultRigProbe()
+			if opts.RigProbe != nil {
+				p = *opts.RigProbe
+			}
+			rig := CaptureRigLockWithProbe(ctx, p)
+			if needCold {
+				pair.Cold = TrialWithRigLock(pair.Cold, rig)
+			}
+			if needWarm {
+				pair.Warm = TrialWithRigLock(pair.Warm, rig)
+			}
+		}
+	}
+	return CompareTrialPair(pair, allow)
 }
 
 func firstNonEmpty(vals ...string) string {

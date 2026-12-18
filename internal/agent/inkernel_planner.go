@@ -111,6 +111,7 @@ type InKernelPlanner struct {
 	qwen35MetalGDNSequence       bool
 	q4kGateUpOutputSlab          bool
 	denseGPULayers               int
+	speculativeMode              string
 	qwen35MetalGDNExecuted       atomic.Bool
 	// weightResidency memoizes the resident-weight byte split for /healthz (trantor#13567).
 	weightResidency      inKernelWeightResidencyCache

@@ -21,7 +21,7 @@
       "backend": "cpu",
       "flags": {"dtype": "f32", "threads": "1"}
     },
-    "code": {"name": "github.com/anthony-chaudhary/trantor", "revision": "git:62569409334b7089ae5ccb97c738cc7f694d8b3d"},
+    "code": {"name": "github.com/firstfoundation-labs/trantor", "revision": "git:62569409334b7089ae5ccb97c738cc7f694d8b3d"},
     "oracle": {"kind": "exact-greedy-trace", "revision": "sha256:oracle-v1"},
     "tolerance": {"metric": "exact-token", "revision": "policy:exact-v1"},
     "baseline": {"id": "canonical-v1-reference", "revision": "sha256:baseline-v1"},

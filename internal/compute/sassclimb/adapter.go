@@ -128,6 +128,7 @@ func (a *Adapter) Score(ctx context.Context, cand climb.PriorCandidate) (climb.P
 
 	var matchedAnti []string
 	seenAnti := make(map[string]bool)
+	unmitigatedAntiInDisasm := false
 	loweringDelta := 0.0
 	totalPreferredBoost := 0.0
 	for _, lw := range a.corpus.Lowering {
@@ -140,6 +141,9 @@ func (a *Adapter) Score(ctx context.Context, cand climb.PriorCandidate) (climb.P
 		prefInText := matchesAnySASSToken(candTextUpper, lw.PreferredSASS)
 
 		if antiInDisasm {
+			if !hasMitigation && !prefInDisasm {
+				unmitigatedAntiInDisasm = true
+			}
 			loweringDelta -= antiPatternPenalty
 			if !seenAnti[lw.ID] {
 				seenAnti[lw.ID] = true
@@ -174,7 +178,28 @@ func (a *Adapter) Score(ctx context.Context, cand climb.PriorCandidate) (climb.P
 	}
 
 	expectedGain := defaultBaseGain + modelBonus + bestClimbGain + extraClimbGain + loweringDelta
-	score := expectedGain / cost
+	var priorProb float64
+	if unmitigatedAntiInDisasm || (len(matchedAnti) > 0 && !hasMitigation && totalPreferredBoost == 0) || expectedGain <= 0 {
+		priorProb = 0.002
+	} else {
+		priorProb = 0.05
+		if len(matchedPairs) > 0 {
+			priorProb += math.Min(0.45, 0.15*float64(len(matchedPairs)))
+		}
+		if modelBonus > 0 {
+			priorProb += 0.15
+		}
+		if totalPreferredBoost > 0 {
+			priorProb += math.Min(0.15, (totalPreferredBoost/maxPreferredBoost)*0.15)
+		}
+		if priorProb < 0.0001 {
+			priorProb = 0.0001
+		}
+		if priorProb > 0.85 {
+			priorProb = 0.85
+		}
+	}
+	score := (priorProb * math.Max(expectedGain, 0)) / cost
 
 	reasonParts := make([]string, 0, 4)
 	if rootCausePipe != "" {
@@ -194,6 +219,8 @@ func (a *Adapter) Score(ctx context.Context, cand climb.PriorCandidate) (climb.P
 		ExpectedGain:        expectedGain,
 		Cost:                cost,
 		Score:               score,
+		PriorProb:           priorProb,
+		PriorProbSet:        true,
 		RootCausePipe:       rootCausePipe,
 		MatchedClimbPairs:   matchedPairs,
 		MatchedAntiPatterns: matchedAnti,

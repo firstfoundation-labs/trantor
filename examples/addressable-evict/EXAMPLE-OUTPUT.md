@@ -11,13 +11,13 @@ on any machine with Go.
 === RUN   TestWriteTimeEvictEqualsNeverSaw
     kvmmu_test.go:115: max|Δ| evict-vs-never = 0.000e+00 (want 0) ; poison-vs-never = 3.257e-01 (want >0)
 --- PASS: TestWriteTimeEvictEqualsNeverSaw (0.00s)
-ok  	github.com/anthony-chaudhary/trantor/internal/kvmmu	0.33s
+ok  	firstfoundation.si/trantor/internal/kvmmu	0.33s
 
 == 2/2 paged (non-contiguous) evict == contiguous evict, bit-for-bit ==
    internal/model.TestPagedEvictBitIdenticalToContiguous
 === RUN   TestPagedEvictBitIdenticalToContiguous
 --- PASS: TestPagedEvictBitIdenticalToContiguous (0.00s)
-ok  	github.com/anthony-chaudhary/trantor/internal/model	0.20s
+ok  	firstfoundation.si/trantor/internal/model	0.20s
 ```
 
 The one line to read is:

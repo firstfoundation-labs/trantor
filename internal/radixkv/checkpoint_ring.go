@@ -89,7 +89,8 @@ type CheckpointRing struct {
 	checkpts map[string]map[CheckpointID]*checkpoint
 	// order tracks, per lane, checkpoint ids in save order (oldest first) so the
 	// ring can evict the oldest when it exceeds capacity.
-	order map[string]*checkpointList
+	order     map[string]*checkpointList
+	residency *CoupledPrefixResidency
 }
 
 // NewCheckpointRing constructs a checkpoint ring over the given physical block
@@ -103,13 +104,21 @@ func NewCheckpointRing(alloc *ctxmmu.PhysicalBlockAllocator, capacity, minStep i
 		minStep = DefaultCheckpointMinStep
 	}
 	return &CheckpointRing{
-		alloc:    alloc,
-		capacity: capacity,
-		minStep:  minStep,
-		lanes:    make(map[string]*laneState),
-		checkpts: make(map[string]map[CheckpointID]*checkpoint),
-		order:    make(map[string]*checkpointList),
+		alloc:     alloc,
+		capacity:  capacity,
+		minStep:   minStep,
+		lanes:     make(map[string]*laneState),
+		checkpts:  make(map[string]map[CheckpointID]*checkpoint),
+		order:     make(map[string]*checkpointList),
+		residency: NewCoupledPrefixResidency(),
 	}
+}
+
+func (r *CheckpointRing) Residency() *CoupledPrefixResidency {
+	if r == nil {
+		return nil
+	}
+	return r.residency
 }
 
 // Capacity returns the configured per-lane ring capacity.

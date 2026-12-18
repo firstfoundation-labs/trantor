@@ -1,9 +1,11 @@
 package ggufload
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -35,10 +37,230 @@ const (
 	Inkling2KVF32   = ServeKVF32
 	Inkling2KVF16   = ServeKVF16
 	Inkling2KVQ8_0  = ServeKVQ8_0
+	Inkling2KVQ6_0  = ServeKVQ6_0
 	Inkling2KVFP8   = ServeKVFP8
 	Inkling2KVNVFP4 = ServeKVNVFP4
 	Inkling2KVAsym  = ServeKVAsym
 )
+
+const (
+	Inkling2KV6BitBlockSize   = 128
+	Inkling2KV6BitCodeBytes   = 96
+	Inkling2KV6BitScaleBytes  = 2
+	Inkling2KV6BitBlockBytes  = Inkling2KV6BitCodeBytes + Inkling2KV6BitScaleBytes
+	Inkling2SWAINT8BlockSize  = 128
+	Inkling2SWAINT8CodeBytes  = 128
+	Inkling2SWAINT8ScaleBytes = 2
+	Inkling2SWAINT8BlockBytes = Inkling2SWAINT8CodeBytes + Inkling2SWAINT8ScaleBytes
+	inkling2KV6BitZeroPoint   = 32
+	inkling2KV6BitMaxMag      = 31
+	inkling2SWAINT8MaxMag     = 127
+)
+
+type Inkling2KVScaleMetrics struct {
+	KVDType             string `json:"kv_dtype"`
+	LocalSWAKVDType     string `json:"local_swa_kv_dtype,omitempty"`
+	BytesPerToken       int64  `json:"bytes_per_token"`
+	ScalePackBytesSaved int64  `json:"scale_pack_bytes_saved"`
+}
+
+func (m Inkling2KVScaleMetrics) EnginekitFields() map[string]any {
+	return map[string]any{
+		"kv_dtype":               m.KVDType,
+		"local_swa_kv_dtype":     m.LocalSWAKVDType,
+		"bytes_per_token":        m.BytesPerToken,
+		"scale_pack_bytes_saved": m.ScalePackBytesSaved,
+	}
+}
+
+func Inkling2KV6BitBytesForDim(headDim int) int {
+	if headDim <= 0 {
+		return 0
+	}
+	return ((headDim + Inkling2KV6BitBlockSize - 1) / Inkling2KV6BitBlockSize) * Inkling2KV6BitBlockBytes
+}
+
+func Inkling2SWAINT8BytesForDim(headDim int) int {
+	if headDim <= 0 {
+		return 0
+	}
+	return ((headDim + Inkling2SWAINT8BlockSize - 1) / Inkling2SWAINT8BlockSize) * Inkling2SWAINT8BlockBytes
+}
+
+func QuantizeInkling2KV6Bit(src []float32) ([]byte, error) {
+	if len(src) == 0 || len(src)%Inkling2KV6BitBlockSize != 0 {
+		return nil, fmt.Errorf("inkling2 kv6: input length %d must be a positive multiple of %d", len(src), Inkling2KV6BitBlockSize)
+	}
+	nblk := len(src) / Inkling2KV6BitBlockSize
+	out := make([]byte, nblk*Inkling2KV6BitBlockBytes)
+	for b := 0; b < nblk; b++ {
+		vals := src[b*Inkling2KV6BitBlockSize : (b+1)*Inkling2KV6BitBlockSize]
+		maxAbs := float32(0)
+		for _, v := range vals {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, fmt.Errorf("inkling2 kv6: non-finite value %v", v)
+			}
+			av := float32(math.Abs(float64(v)))
+			if av > maxAbs {
+				maxAbs = av
+			}
+		}
+		scale := maxAbs / float32(inkling2KV6BitMaxMag)
+		scaleBits := inkling2F32ToF16Bits(scale)
+		effScale := inkling2F16BitsToF32(scaleBits)
+		invScale := float32(0)
+		if effScale > 0 {
+			invScale = 1.0 / effScale
+		}
+		blk := out[b*Inkling2KV6BitBlockBytes : (b+1)*Inkling2KV6BitBlockBytes]
+		binary.LittleEndian.PutUint16(blk[0:2], scaleBits)
+		codes := blk[2:]
+		for g := 0; g < Inkling2KV6BitBlockSize/4; g++ {
+			var u [4]uint8
+			for k := 0; k < 4; k++ {
+				q := int(math.Round(float64(vals[g*4+k] * invScale)))
+				if q < -inkling2KV6BitMaxMag {
+					q = -inkling2KV6BitMaxMag
+				} else if q > inkling2KV6BitMaxMag {
+					q = inkling2KV6BitMaxMag
+				}
+				u[k] = uint8(q + inkling2KV6BitZeroPoint)
+			}
+			codes[g*3+0] = (u[0] & 0x3F) | ((u[1] & 0x03) << 6)
+			codes[g*3+1] = ((u[1] >> 2) & 0x0F) | ((u[2] & 0x0F) << 4)
+			codes[g*3+2] = ((u[2] >> 4) & 0x03) | ((u[3] & 0x3F) << 2)
+		}
+	}
+	return out, nil
+}
+
+func DequantizeInkling2KV6Bit(dst []float32, packed []byte) error {
+	if len(dst) == 0 || len(dst)%Inkling2KV6BitBlockSize != 0 {
+		return fmt.Errorf("inkling2 kv6: output length %d must be a positive multiple of %d", len(dst), Inkling2KV6BitBlockSize)
+	}
+	nblk := len(dst) / Inkling2KV6BitBlockSize
+	if len(packed) != nblk*Inkling2KV6BitBlockBytes {
+		return fmt.Errorf("inkling2 kv6: packed length %d != expected %d", len(packed), nblk*Inkling2KV6BitBlockBytes)
+	}
+	for b := 0; b < nblk; b++ {
+		blk := packed[b*Inkling2KV6BitBlockBytes : (b+1)*Inkling2KV6BitBlockBytes]
+		scale := inkling2F16BitsToF32(binary.LittleEndian.Uint16(blk[0:2]))
+		codes := blk[2:]
+		vals := dst[b*Inkling2KV6BitBlockSize : (b+1)*Inkling2KV6BitBlockSize]
+		for g := 0; g < Inkling2KV6BitBlockSize/4; g++ {
+			b0, b1, b2 := codes[g*3+0], codes[g*3+1], codes[g*3+2]
+			u0 := int(b0 & 0x3F)
+			u1 := int(((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2))
+			u2 := int(((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4))
+			u3 := int((b2 >> 2) & 0x3F)
+			vals[g*4+0] = float32(u0-inkling2KV6BitZeroPoint) * scale
+			vals[g*4+1] = float32(u1-inkling2KV6BitZeroPoint) * scale
+			vals[g*4+2] = float32(u2-inkling2KV6BitZeroPoint) * scale
+			vals[g*4+3] = float32(u3-inkling2KV6BitZeroPoint) * scale
+		}
+	}
+	return nil
+}
+
+func QuantizeInkling2SWAINT8(src []float32) ([]byte, error) {
+	if len(src) == 0 || len(src)%Inkling2SWAINT8BlockSize != 0 {
+		return nil, fmt.Errorf("inkling2 swa int8: input length %d must be a positive multiple of %d", len(src), Inkling2SWAINT8BlockSize)
+	}
+	nblk := len(src) / Inkling2SWAINT8BlockSize
+	out := make([]byte, nblk*Inkling2SWAINT8BlockBytes)
+	for b := 0; b < nblk; b++ {
+		vals := src[b*Inkling2SWAINT8BlockSize : (b+1)*Inkling2SWAINT8BlockSize]
+		maxAbs := float32(0)
+		for _, v := range vals {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, fmt.Errorf("inkling2 swa int8: non-finite value %v", v)
+			}
+			av := float32(math.Abs(float64(v)))
+			if av > maxAbs {
+				maxAbs = av
+			}
+		}
+		scale := maxAbs / float32(inkling2SWAINT8MaxMag)
+		scaleBits := inkling2F32ToF16Bits(scale)
+		effScale := inkling2F16BitsToF32(scaleBits)
+		invScale := float32(0)
+		if effScale > 0 {
+			invScale = 1.0 / effScale
+		}
+		blk := out[b*Inkling2SWAINT8BlockBytes : (b+1)*Inkling2SWAINT8BlockBytes]
+		binary.LittleEndian.PutUint16(blk[0:2], scaleBits)
+		codes := blk[2:]
+		for i, v := range vals {
+			q := int(math.Round(float64(v * invScale)))
+			if q < -inkling2SWAINT8MaxMag {
+				q = -inkling2SWAINT8MaxMag
+			} else if q > inkling2SWAINT8MaxMag {
+				q = inkling2SWAINT8MaxMag
+			}
+			codes[i] = byte(int8(q))
+		}
+	}
+	return out, nil
+}
+
+func DequantizeInkling2SWAINT8(dst []float32, packed []byte) error {
+	if len(dst) == 0 || len(dst)%Inkling2SWAINT8BlockSize != 0 {
+		return fmt.Errorf("inkling2 swa int8: output length %d must be a positive multiple of %d", len(dst), Inkling2SWAINT8BlockSize)
+	}
+	nblk := len(dst) / Inkling2SWAINT8BlockSize
+	if len(packed) != nblk*Inkling2SWAINT8BlockBytes {
+		return fmt.Errorf("inkling2 swa int8: packed length %d != expected %d", len(packed), nblk*Inkling2SWAINT8BlockBytes)
+	}
+	for b := 0; b < nblk; b++ {
+		blk := packed[b*Inkling2SWAINT8BlockBytes : (b+1)*Inkling2SWAINT8BlockBytes]
+		scale := inkling2F16BitsToF32(binary.LittleEndian.Uint16(blk[0:2]))
+		codes := blk[2:]
+		vals := dst[b*Inkling2SWAINT8BlockSize : (b+1)*Inkling2SWAINT8BlockSize]
+		for i := 0; i < Inkling2SWAINT8BlockSize; i++ {
+			vals[i] = float32(int8(codes[i])) * scale
+		}
+	}
+	return nil
+}
+
+func inkling2F32ToF16Bits(f float32) uint16 {
+	bits := math.Float32bits(f)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits>>23)&0xFF) - 127 + 15
+	mant := bits & 0x007FFFFF
+	if exp <= 0 {
+		if exp < -10 {
+			return sign
+		}
+		mant = (mant | 0x00800000) >> uint(1-exp)
+		return sign | uint16((mant+0x00001000)>>13)
+	}
+	if exp >= 31 {
+		return sign | 0x7BFF
+	}
+	return sign | uint16(exp<<10) | uint16((mant+0x00001000)>>13)
+}
+
+func inkling2F16BitsToF32(h uint16) float32 {
+	sign := uint32(h&0x8000) << 16
+	exp := uint32((h >> 10) & 0x1F)
+	mant := uint32(h & 0x03FF)
+	if exp == 0 {
+		if mant == 0 {
+			return math.Float32frombits(sign)
+		}
+		return float32(math.Ldexp(float64(mant), -24)) * func() float32 {
+			if sign != 0 {
+				return -1
+			}
+			return 1
+		}()
+	}
+	if exp == 31 {
+		return math.Float32frombits(sign | 0x7F800000 | (mant << 13))
+	}
+	return math.Float32frombits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+}
 
 // ToKVCachePrecision maps Inkling2KVDType to the shared kvcache.Precision.
 func (d Inkling2KVDType) ToKVCachePrecision() kvcache.Precision {
@@ -75,7 +297,7 @@ func Inkling2KVDTypeFrom(lookup func(string) (string, bool)) (Inkling2KVDType, e
 	}
 	dt, err := ParseServeKVDType(v)
 	if err != nil {
-		return Inkling2KVF32, fmt.Errorf("inkling2 resident: TRANTOR_INKLING2_KV=%q is not f32, f16, fp8, nvfp4, or fp8k_nvfp4v", v)
+		return Inkling2KVF32, fmt.Errorf("inkling2 resident: TRANTOR_INKLING2_KV=%q is not f32, f16, q8_0, q6_0, fp8, nvfp4, or fp8k_nvfp4v", v)
 	}
 	if os.Getenv("TRANTOR_KVQUANTMETA_PREROPE") == "1" {
 		_ = kvquantmeta.PreRoPEPerChannelDescriptor("kvquant-pre-rope", "1", "warm", kvquantmeta.PrecisionINT4, 128)
@@ -165,6 +387,13 @@ func inkling2ResidentKVDType(be compute.Backend, req Inkling2KVDType) Inkling2KV
 			inkling2KVNVFP4Fallback("fp32", err.Error())
 			return Inkling2KVF32
 		}
+	case Inkling2KVQ6_0:
+		if fp8Err := inkling2BackendFP8KVErr(be); fp8Err == nil {
+			return Inkling2KVFP8
+		} else if halfErr := inkling2BackendHalfKVErr(be); halfErr == nil {
+			return Inkling2KVF16
+		}
+		return Inkling2KVF32
 	case Inkling2KVFP8:
 		if err := inkling2BackendFP8KVErr(be); err == nil {
 			return Inkling2KVFP8

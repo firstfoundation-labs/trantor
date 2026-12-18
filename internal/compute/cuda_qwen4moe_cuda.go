@@ -658,6 +658,36 @@ func (c *cudaBackend) Qwen4MoeMoEQ4KMappedLRUStep(layer int, gateMapped, upMappe
 	return nil
 }
 
+func (c *cudaBackend) Qwen4MoeMoEQ4KMappedLRUStepReuseQ8(layer int, gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int, dIDs, dWeights Tensor, k int, x, out, scratchMid, scratchDown Tensor, inter, hidden int, reuseQ8 bool) error {
+	return c.Qwen4MoeMoEQ4KMappedLRUStepMode(layer, gateMapped, upMapped, downMapped, gateStride, upStride, downStride, dIDs, dWeights, k, x, out, scratchMid, scratchDown, inter, hidden, reuseQ8, false)
+}
+
+func (c *cudaBackend) Qwen4MoeMoEQ4KMappedLRUStepMode(layer int, gateMapped, upMapped, downMapped unsafe.Pointer, gateStride, upStride, downStride int, dIDs, dWeights Tensor, k int, x, out, scratchMid, scratchDown Tensor, inter, hidden int, reuseQ8, forceScalar bool) error {
+	if k <= 0 {
+		return nil
+	}
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	flags := C.int(0)
+	if reuseQ8 {
+		flags |= 1
+	}
+	if forceScalar {
+		flags |= 2
+	}
+	rc := int(C.fcuda_qwen4moe_moe_q4k_mapped_lru_step_ex_f32(
+		C.int(layer),
+		(*C.uint8_t)(gateMapped), (*C.uint8_t)(upMapped), (*C.uint8_t)(downMapped),
+		C.size_t(gateStride), C.size_t(upStride), C.size_t(downStride),
+		(*C.int)(unsafe.Pointer(c.cf(dIDs))), c.cf(dWeights), C.int(k),
+		c.cf(x), c.cf(out), c.cf(scratchMid), c.cf(scratchDown),
+		C.int(inter), C.int(hidden), flags))
+	if rc != 0 {
+		return fmt.Errorf("cuda qwen4moe moe_q4k_mapped_lru_step_ex: status %d", rc)
+	}
+	return nil
+}
+
 func (c *cudaBackend) Qwen4MoePrefillStageBegin(layer int, gMapped, uMapped, dMapped unsafe.Pointer, gStride, uStride, dStride int, hEIDs []int32) bool {
 	if len(hEIDs) == 0 {
 		return false
@@ -906,3 +936,4 @@ func (c *cudaBackend) Qwen4MoeAllocZeroF32(shape []int, class MemoryClass, site 
 }
 
 var _ Qwen4MoeZeroAllocOps = (*cudaBackend)(nil)
+var _ Qwen4MoeMappedLRUFastOps = (*cudaBackend)(nil)

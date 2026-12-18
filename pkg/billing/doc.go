@@ -4,7 +4,7 @@
 // upstream such as SGLang/vLLM) can emit and a separate billing authority
 // can consume, without either side importing the other's internals.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/billing) on
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/billing) on
 // purpose. Placement follows two design sources, cited by reference only:
 //
 //   - BOUNDARY.md in the companion private repository lists "neutral usage

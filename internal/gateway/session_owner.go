@@ -3,14 +3,14 @@ package gateway
 import "net/http"
 
 func (s *Server) sessionOwnerAdmitted(caller, owner string) bool {
-	if s.keyset == nil || caller == "" {
+	if s.activeKeyset() == nil || caller == "" {
 		return true
 	}
 	return caller == owner
 }
 
 func (s *Server) tenantPrincipalOf(r *http.Request) (string, bool) {
-	if s.keyset == nil {
+	if s.activeKeyset() == nil {
 		return "", false
 	}
 	return principalFromContext(r.Context()), true
@@ -26,7 +26,7 @@ func (s *Server) foreignTraceRefused(r *http.Request, trace string) bool {
 }
 
 func (s *Server) SessionPrincipal(trace string) string {
-	if s == nil || s.keyset == nil || trace == "" {
+	if s == nil || s.activeKeyset() == nil || trace == "" {
 		return ""
 	}
 	owner, _ := s.traceOwnerOf(trace)

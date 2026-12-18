@@ -70,6 +70,7 @@ type EngineSpec struct {
 	Capabilities    []Capability      `json:"capabilities,omitempty"`
 	Components      []Component       `json:"components,omitempty"`
 	Invariants      []Invariant       `json:"invariants,omitempty"`
+	StateContract   *StateContract    `json:"state_contract,omitempty"`
 	Cybernetics     CyberneticsPolicy `json:"cybernetics"`
 	Cyber           CyberPolicy       `json:"cyber"`
 }
@@ -171,6 +172,13 @@ func (b *Builder) WithInvariants(invariants ...Invariant) *Builder {
 	return b
 }
 
+// WithStateContract attaches a declarative StateContract to the engine specification.
+func (b *Builder) WithStateContract(sc StateContract) *Builder {
+	cloned := sc.Clone()
+	b.spec.StateContract = &cloned
+	return b
+}
+
 // WithEvalGates attaches runtime EvalGates to the built Engine.
 func (b *Builder) WithEvalGates(gates ...EvalGate) *Builder {
 	b.evalGates = append(b.evalGates, gates...)
@@ -197,6 +205,16 @@ func (b *Builder) Build() (Engine, error) {
 	}
 	if s.Hardware.Backend == "" {
 		return Engine{}, &Error{Code: CodeInvalid, Op: "hardware", Err: errors.New("hardware backend is required")}
+	}
+	if s.Hardware.Driver != nil {
+		if err := ValidateDriverProvenance(*s.Hardware.Driver); err != nil {
+			return Engine{}, err
+		}
+	}
+	if s.Hardware.DriverCaps != nil {
+		if err := ValidateDriverCapabilities(*s.Hardware.DriverCaps); err != nil {
+			return Engine{}, err
+		}
 	}
 	if s.Model.ID == "" {
 		return Engine{}, &Error{Code: CodeInvalid, Op: "model", Err: errors.New("model id is required")}
@@ -246,6 +264,14 @@ func (b *Builder) Build() (Engine, error) {
 
 	if err := validateCyberPolicy(&s.Cyber); err != nil {
 		return Engine{}, err
+	}
+
+	if s.StateContract != nil {
+		if err := s.StateContract.Validate(); err != nil {
+			return Engine{}, err
+		}
+		canon := s.StateContract.Canonical()
+		s.StateContract = &canon
 	}
 
 	digest, err := computeSpecDigest(s)
@@ -352,6 +378,8 @@ func (s EngineSpec) Digest() (string, error) {
 func cloneEngineSpec(s EngineSpec) EngineSpec {
 	out := s
 	out.Hardware.Metadata = maps.Clone(s.Hardware.Metadata)
+	out.Hardware.Driver = cloneDriverProvenance(s.Hardware.Driver)
+	out.Hardware.DriverCaps = cloneDriverCapabilities(s.Hardware.DriverCaps)
 	out.Capabilities = slices.Clone(s.Capabilities)
 	out.Components = slices.Clone(s.Components)
 	for i := range out.Components {
@@ -362,6 +390,10 @@ func cloneEngineSpec(s EngineSpec) EngineSpec {
 	out.Invariants = slices.Clone(s.Invariants)
 	for i := range out.Invariants {
 		out.Invariants[i].Params = maps.Clone(s.Invariants[i].Params)
+	}
+	if s.StateContract != nil {
+		cloned := s.StateContract.Clone()
+		out.StateContract = &cloned
 	}
 	out.Cybernetics.Guardrails.AllowedKVTIers = slices.Clone(s.Cybernetics.Guardrails.AllowedKVTIers)
 	out.Cyber.LockedFloors = slices.Clone(s.Cyber.LockedFloors)

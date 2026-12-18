@@ -1120,6 +1120,32 @@ kernel void q4k_swiglu(device const float* gate [[buffer(0)]],
     out[i] = (g / (1.0f + exp(-g))) * up[i];
 }
 
+inline ushort mg_f32_to_bf16_bits(float x) {
+    uint bits = as_type<uint>(x);
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
+        return ushort((bits >> 16) | 0x0040u);
+    }
+    uint bias = 0x7FFFu + ((bits >> 16) & 1u);
+    return ushort((bits + bias) >> 16);
+}
+
+inline float mg_bf16_bits_to_f32(ushort b) {
+    return as_type<float>(uint(b) << 16);
+}
+
+// q4k_gelu_lut_gated: out[i] = GELU_bf16_lut(gate[i]) * up[i], zero-transcendental 128 KiB LUT.
+kernel void q4k_gelu_lut_gated(device const float*  gate [[buffer(0)]],
+                               device const float*  up   [[buffer(1)]],
+                               device float*        out  [[buffer(2)]],
+                               device const ushort* lut  [[buffer(3)]],
+                               constant int&        n    [[buffer(4)]],
+                               uint i [[thread_position_in_grid]]) {
+    if (i >= (uint)n) return;
+    ushort idx = mg_f32_to_bf16_bits(gate[i]);
+    float g = mg_bf16_bits_to_f32(lut[idx]);
+    out[i] = g * up[i];
+}
+
 // q6k_block_dot: dot one 210-B Q6_K super-block's 256 dequanted weights against the matching
 // 256-wide activation slice. Byte-for-byte internal/model.q6kDequantSuperBlock: layout is
 // ql(128) + qh(64) + scales(16, SIGNED int8) + d(f16 @ 208); the 6-bit code is
@@ -1397,7 +1423,8 @@ kernel void graph_quantize_q8(device const float* X [[buffer(0)]],
 }
 )MSL";
 
-static id<MTLComputePipelineState> psoQ4KGemv, psoQ4KGemvVectorized, psoQ4KGemvMulti[7], psoQ6KGemvMulti[7], psoQ4KGemm, psoQ4KGemmMM32, psoQ4KGemmM5CooperativeSMEM, psoQ4KMulMM, psoQ4KSwiGLU, psoQ6KGemv, psoQ6KGemm, psoQ6KMulMM, psoGraphQuantizeQ8;
+static id<MTLComputePipelineState> psoQ4KGemv, psoQ4KGemvVectorized, psoQ4KGemvMulti[7], psoQ6KGemvMulti[7], psoQ4KGemm, psoQ4KGemmMM32, psoQ4KGemmM5CooperativeSMEM, psoQ4KMulMM, psoQ4KSwiGLU, psoQ4KGeluLUTGated, psoQ6KGemv, psoQ6KGemm, psoQ6KMulMM, psoGraphQuantizeQ8;
+static id<MTLBuffer> gMlpGeluLutErf, gMlpGeluLutTanh;
 // trantor#13692 mul_mm ports share the Go Q4KGEMMMode / Q4KGEMMExecution numbering.
 #define MG_GEMM_MODE_MULMM 4
 #define MG_GEMM_MODE_MULMM_UNAVAILABLE (-4)
@@ -1696,6 +1723,11 @@ static int q4k_init(void) {
     psoQ4KMulMM = [gDev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4k_mul_mm"] error:&err];
     psoQ6KMulMM = [gDev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_mul_mm"] error:&err];
     psoQ4KSwiGLU = [gDev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4k_swiglu"] error:&err];
+    {
+        NSError *lutErr = nil;
+        id<MTLFunction> fnGeluLut = [lib newFunctionWithName:@"q4k_gelu_lut_gated"];
+        psoQ4KGeluLUTGated = fnGeluLut ? [gDev newComputePipelineStateWithFunction:fnGeluLut error:&lutErr] : nil;
+    }
     psoQ6KGemv = [gDev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_gemv"] error:&err];
     psoQ6KGemm = [gDev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_gemm"] error:&err];
     // q6k_gemv_multiN (small-P, trantor#13694) is optional: a missing pipeline keeps q6k_gemm.
@@ -1913,6 +1945,99 @@ void mg_q4k_mlp(int gate_wid, int up_wid, int down_wid, const float* x, float* y
             mg_execution_event_readback(event);
         }
     }
+}
+
+int mg_q4k_upload_gelu_lut(int act_kind, const unsigned short* lut, int entries) {
+    if (!q4k_init() || !lut || entries != 65536) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [gDev newBufferWithBytes:lut length:(NSUInteger)entries * sizeof(unsigned short) options:MTLResourceStorageModeShared];
+        if (!buf) return 0;
+        if (act_kind == 1) {
+            gMlpGeluLutErf = buf;
+            return 1;
+        }
+        if (act_kind == 2) {
+            gMlpGeluLutTanh = buf;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static id<MTLBuffer> q4k_gelu_lut_buffer(int act_kind) {
+    if (act_kind == 1) return gMlpGeluLutErf;
+    if (act_kind == 2) return gMlpGeluLutTanh;
+    return nil;
+}
+
+int mg_q4k_mlp_act(int gate_wid, int up_wid, int down_wid, const float* x, float* y, int act_kind, mg_execution_event* event) {
+    if (act_kind == 0) {
+        mg_q4k_mlp(gate_wid, up_wid, down_wid, x, y, event);
+        return 1;
+    }
+    mg_execution_event_reset(event);
+    if (gate_wid < 0 || up_wid < 0 || down_wid < 0 ||
+        gate_wid >= gNQ4 || up_wid >= gNQ4 || down_wid >= gNQ4) return 0;
+    id<MTLBuffer> lutBuf = q4k_gelu_lut_buffer(act_kind);
+    if (!psoQ4KGeluLUTGated || !lutBuf) return 0;
+    @autoreleasepool {
+        Q4KW G = gQ4[gate_wid], U = gQ4[up_wid], D = gQ4[down_wid];
+        int H = G.in;
+        int I = G.out;
+        q4k_grow_scratch((long)H, (long)D.out);
+        q4k_grow_mlp((long)I);
+        id<MTLBuffer> xb = gQXBuf, yb = gQYBuf;
+        memcpy(xb.contents, x, (size_t)H * 4);
+
+        id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+        mg_execution_event_command_buffer(event, cb);
+
+        id<MTLComputeCommandEncoder> e1 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e1);
+        int p1ex = 0;
+        [e1 setComputePipelineState:q4k_gemv_pso(MG_GEMV_MODE_DEFAULT, &p1ex)];
+        [e1 setBuffer:xb offset:0 atIndex:1];
+        [e1 setBuffer:(__bridge id<MTLBuffer>)G.buf offset:G.offset atIndex:0];
+        [e1 setBuffer:gMlpGate offset:0 atIndex:2];
+        [e1 setBytes:&G.nblk length:sizeof(int) atIndex:3];
+        [e1 setBytes:&G.out  length:sizeof(int) atIndex:4];
+        q4k_p1_dispatch(e1, p1ex, G.out);
+        [e1 setBuffer:(__bridge id<MTLBuffer>)U.buf offset:U.offset atIndex:0];
+        [e1 setBuffer:gMlpUp offset:0 atIndex:2];
+        [e1 setBytes:&U.nblk length:sizeof(int) atIndex:3];
+        [e1 setBytes:&U.out  length:sizeof(int) atIndex:4];
+        q4k_p1_dispatch(e1, p1ex, U.out);
+        [e1 endEncoding];
+
+        id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e2);
+        [e2 setComputePipelineState:psoQ4KGeluLUTGated];
+        [e2 setBuffer:gMlpGate offset:0 atIndex:0];
+        [e2 setBuffer:gMlpUp offset:0 atIndex:1];
+        [e2 setBuffer:gMlpInter offset:0 atIndex:2];
+        [e2 setBuffer:lutBuf offset:0 atIndex:3];
+        [e2 setBytes:&I length:sizeof(int) atIndex:4];
+        [e2 dispatchThreads:MTLSizeMake((NSUInteger)I,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [e2 endEncoding];
+
+        id<MTLComputeCommandEncoder> e3 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e3);
+        [e3 setComputePipelineState:q4k_gemv_pso(MG_GEMV_MODE_DEFAULT, &p1ex)];
+        [e3 setBuffer:gMlpInter offset:0 atIndex:1];
+        [e3 setBuffer:(__bridge id<MTLBuffer>)D.buf offset:D.offset atIndex:0];
+        [e3 setBuffer:yb offset:0 atIndex:2];
+        [e3 setBytes:&D.nblk length:sizeof(int) atIndex:3];
+        [e3 setBytes:&D.out  length:sizeof(int) atIndex:4];
+        q4k_p1_dispatch(e3, p1ex, D.out);
+        [e3 endEncoding];
+
+        int completed = mg_q4k_commit_bounded(cb, event);
+        if (completed) {
+            memcpy(y, yb.contents, (size_t)D.out * 4);
+            mg_execution_event_readback(event);
+        }
+    }
+    return 1;
 }
 
 // ---- Q6_K weight table (210-B super-blocks, separate stride from the 144-B Q4_K table) ----
@@ -2375,6 +2500,78 @@ void mg_q4k_mlp_q6down(int gate_wid, int up_wid, int down_wid, const float* x, f
             mg_execution_event_readback(event);
         }
     }
+}
+
+int mg_q4k_mlp_q6down_act(int gate_wid, int up_wid, int down_wid, const float* x, float* y, int act_kind, mg_execution_event* event) {
+    if (act_kind == 0) {
+        mg_q4k_mlp_q6down(gate_wid, up_wid, down_wid, x, y, event);
+        return 1;
+    }
+    mg_execution_event_reset(event);
+    if (gate_wid < 0 || up_wid < 0 || gate_wid >= gNQ4 || up_wid >= gNQ4) return 0;
+    if (!q6k_valid(down_wid)) return 0;
+    id<MTLBuffer> lutBuf = q4k_gelu_lut_buffer(act_kind);
+    if (!psoQ4KGeluLUTGated || !lutBuf) return 0;
+    @autoreleasepool {
+        Q4KW G = gQ4[gate_wid], U = gQ4[up_wid];
+        Q6KW D = gQ6[down_wid - MG_Q6_BASE];
+        int H = G.in;
+        int I = G.out;
+        q4k_grow_scratch((long)H, (long)D.out);
+        q4k_grow_mlp((long)I);
+        id<MTLBuffer> xb = gQXBuf, yb = gQYBuf;
+        memcpy(xb.contents, x, (size_t)H * 4);
+
+        id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+        mg_execution_event_command_buffer(event, cb);
+
+        id<MTLComputeCommandEncoder> e1 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e1);
+        int p1ex = 0;
+        [e1 setComputePipelineState:q4k_gemv_pso(MG_GEMV_MODE_DEFAULT, &p1ex)];
+        [e1 setBuffer:xb offset:0 atIndex:1];
+        [e1 setBuffer:(__bridge id<MTLBuffer>)G.buf offset:G.offset atIndex:0];
+        [e1 setBuffer:gMlpGate offset:0 atIndex:2];
+        [e1 setBytes:&G.nblk length:sizeof(int) atIndex:3];
+        [e1 setBytes:&G.out  length:sizeof(int) atIndex:4];
+        q4k_p1_dispatch(e1, p1ex, G.out);
+        [e1 setBuffer:(__bridge id<MTLBuffer>)U.buf offset:U.offset atIndex:0];
+        [e1 setBuffer:gMlpUp offset:0 atIndex:2];
+        [e1 setBytes:&U.nblk length:sizeof(int) atIndex:3];
+        [e1 setBytes:&U.out  length:sizeof(int) atIndex:4];
+        q4k_p1_dispatch(e1, p1ex, U.out);
+        [e1 endEncoding];
+
+        id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e2);
+        [e2 setComputePipelineState:psoQ4KGeluLUTGated];
+        [e2 setBuffer:gMlpGate offset:0 atIndex:0];
+        [e2 setBuffer:gMlpUp offset:0 atIndex:1];
+        [e2 setBuffer:gMlpInter offset:0 atIndex:2];
+        [e2 setBuffer:lutBuf offset:0 atIndex:3];
+        [e2 setBytes:&I length:sizeof(int) atIndex:4];
+        [e2 dispatchThreads:MTLSizeMake((NSUInteger)I,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [e2 endEncoding];
+
+        id<MTLComputeCommandEncoder> e3 = [cb computeCommandEncoder];
+        mg_execution_event_encoder(event, e3);
+        int q6ex = 0;
+        [e3 setComputePipelineState:q6k_gemv_pso(MG_GEMV_MODE_DEFAULT, &q6ex)];
+        [e3 setBuffer:gMlpInter offset:0 atIndex:1];
+        [e3 setBuffer:(__bridge id<MTLBuffer>)D.buf offset:0 atIndex:0];
+        [e3 setBuffer:yb offset:0 atIndex:2];
+        [e3 setBytes:&D.nblk length:sizeof(int) atIndex:3];
+        [e3 setBytes:&D.out  length:sizeof(int) atIndex:4];
+        q6k_p1_dispatch(e3, q6ex, D.out);
+        [e3 endEncoding];
+
+        int completed = mg_q4k_commit_bounded(cb, event);
+        if (completed) {
+            memcpy(y, yb.contents, (size_t)D.out * 4);
+            mg_execution_event_readback(event);
+        }
+    }
+    return 1;
 }
 
 static int q4k_upload_preflight(int out, int in, int* nblk, long* bytes) {

@@ -92,7 +92,7 @@ is real and its catch is proven directly:
 
 ```
 $ go test ./internal/preflight -run 'Rung1|Rung0'
-ok  	github.com/anthony-chaudhary/trantor/internal/preflight
+ok  	firstfoundation.si/trantor/internal/preflight
 
   TestRung1SchemaTypeCheck          {"origin":123}, required origin:string => DENY/MALFORMED at rung 1
   TestRung1MissingRequiredFieldDenied  {"dest":"JFK"} missing required origin => DENY/MALFORMED at rung 1

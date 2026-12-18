@@ -20,6 +20,8 @@ func hostiqFormatOf(kind kQuantKind) (hostiq.Format, bool) {
 		return hostiq.IQ2XS, true
 	case kindIQ1M:
 		return hostiq.IQ1M, true
+	case kindQ2K:
+		return hostiq.Q2K, true
 	}
 	return 0, false
 }

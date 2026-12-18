@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"firstfoundation.si/trantor/internal/compute"
@@ -31,6 +32,7 @@ type qwen4QSAIndexerGPUState struct {
 	dIdxQKBatch  compute.Tensor
 	capPos       int
 	capBatchP    int
+	indexedPos   int
 }
 
 type qwen4FastPrefillState struct {
@@ -105,6 +107,23 @@ func qwen4GetPrefillPool(m *Model, be compute.Backend) *qwen4PrefillPoolEntry {
 	return actual.(*qwen4PrefillPoolEntry)
 }
 
+func (a *qwen4PrefillArena) replaceOwnedTensor(be compute.Backend, oldT, newT compute.Tensor) {
+	if a == nil {
+		return
+	}
+	if oldT.Buf() != nil && be != nil {
+		for i, t := range a.owned {
+			if t.Buf() == oldT.Buf() {
+				be.Free(t)
+				a.owned[i] = newT
+				return
+			}
+		}
+		be.Free(oldT)
+	}
+	a.owned = append(a.owned, newT)
+}
+
 func (a *qwen4PrefillArena) freeAll(be compute.Backend) {
 	if a == nil || be == nil {
 		return
@@ -145,6 +164,30 @@ func (g *qwen4MoeGPUSession) acquirePrefillArena() *qwen4PrefillArena {
 	return a
 }
 
+func ReclaimIdleQwen4PrefillArenas(m *Model, be compute.Backend) int {
+	pool := qwen4GetPrefillPool(m, be)
+	if pool == nil {
+		return 0
+	}
+	pool.mu.Lock()
+	idle := pool.free
+	pool.free = nil
+	pool.mu.Unlock()
+	for _, a := range idle {
+		a.freeAll(be)
+	}
+	return len(idle)
+}
+
+func (g *qwen4MoeGPUSession) releasePrefillArenaIfConstrained() {
+	if g == nil || g.prefillArena == nil {
+		return
+	}
+	if total, _, ok := compute.DeviceMemoryInfo(g.be); ok && total > 0 && total < qwen4AllVRAMThresholdBytes {
+		g.releasePrefillArena()
+	}
+}
+
 func (g *qwen4MoeGPUSession) releasePrefillArena() {
 	a := g.prefillArena
 	if a == nil {
@@ -152,9 +195,22 @@ func (g *qwen4MoeGPUSession) releasePrefillArena() {
 	}
 	g.prefillArena = nil
 	g.prefillBufs = nil
+	forceReclaim := false
+	forceRetain := false
+	if lp := LiveQwen4Policy(); lp.PrefillArenaReclaimIdle != nil {
+		if *lp.PrefillArenaReclaimIdle {
+			forceReclaim = true
+		} else {
+			forceRetain = true
+		}
+	}
 	constrainedVRAM := false
-	if total, _, ok := compute.DeviceMemoryInfo(g.be); ok && total > 0 && total < qwen4AllVRAMThresholdBytes {
-		constrainedVRAM = true
+	if !forceRetain {
+		if forceReclaim {
+			constrainedVRAM = true
+		} else if total, _, ok := compute.DeviceMemoryInfo(g.be); ok && total > 0 && total < qwen4AllVRAMThresholdBytes {
+			constrainedVRAM = true
+		}
 	}
 	if !constrainedVRAM && g.s != nil && g.s.M != nil {
 		if pool := qwen4GetPrefillPool(g.s.M, g.be); pool != nil {
@@ -168,6 +224,63 @@ func (g *qwen4MoeGPUSession) releasePrefillArena() {
 		}
 	}
 	a.freeAll(g.be)
+	if fastOps, ok := g.be.(compute.Qwen4MoePrefillFastOps); ok && fastOps != nil {
+		fastOps.Qwen4MoeLayerPrefillPrefetchClose()
+		if st := qwen4GetFastPrefillState(g); st != nil {
+			st.layerPrefetchTried = false
+			st.layerPrefetchReady = false
+		}
+	}
+	if forceReclaim && g.s != nil && g.s.M != nil {
+		ReclaimIdleQwen4PrefillArenas(g.s.M, g.be)
+	}
+}
+
+var qwen4SparseQSAPrefillMode atomic.Int32
+
+func SetQwen4SparseQSAPrefillMode(enabled *bool) {
+	if enabled == nil {
+		qwen4SparseQSAPrefillMode.Store(0)
+	} else if *enabled {
+		qwen4SparseQSAPrefillMode.Store(1)
+	} else {
+		qwen4SparseQSAPrefillMode.Store(-1)
+	}
+}
+
+func resolveQwen4SparseQSAPrefill(totalSeqLen int) bool {
+	if raw := strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_QSA_SPARSE")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "0", "false", "off":
+			return false
+		case "1", "true", "on":
+			return true
+		}
+	}
+	switch qwen4SparseQSAPrefillMode.Load() {
+	case 1:
+		return true
+	case -1:
+		return false
+	}
+	return totalSeqLen > 32768
+}
+
+func shouldUseQwen4WeightStationaryPrefill(totalTokens, panelCap int, isAllVRAM ...bool) bool {
+	if totalTokens <= panelCap || panelCap <= 0 {
+		return false
+	}
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("TRANTOR_QWEN4_WEIGHT_STATIONARY")))
+	if raw == "1" || raw == "true" || raw == "on" {
+		return true
+	}
+	if raw == "0" || raw == "false" || raw == "off" {
+		return false
+	}
+	if len(isAllVRAM) > 0 && isAllVRAM[0] {
+		return false
+	}
+	return true
 }
 
 func (g *qwen4MoeGPUSession) allocArenaZeroChecked(a *qwen4PrefillArena, shape []int, label string) (compute.Tensor, error) {
@@ -191,14 +304,45 @@ func qwen4CanReusePrefillAct(prev, cur compute.Dtype) bool {
 	return (prev == compute.F16 && cur == compute.F16) || (prev == compute.Q8_0 && cur == compute.Q8_0)
 }
 
+func qwen4SafePrefillPanelCap(be compute.Backend) int {
+	safeCap := qwen4GPUPrefillMaxPanelCap
+	if be != nil {
+		if total, free, ok := compute.DeviceMemoryInfo(be); ok {
+			if total > 0 && total < qwen4AllVRAMThresholdBytes {
+				if free >= (3072 << 20) {
+					safeCap = qwen4GPUPrefillMaxPanelCap
+				} else if free >= (2200 << 20) {
+					safeCap = qwen4GPUPrefillFastPanelCap
+				} else {
+					safeCap = qwen4GPUPrefillPanelCap
+				}
+			} else if free < (2048 << 20) {
+				safeCap = qwen4GPUPrefillFastPanelCap
+			}
+		}
+	}
+	return safeCap
+}
+
 func resolveQwen4FastPanelCap(be compute.Backend, totalTokens int) int {
+	safeCap := qwen4SafePrefillPanelCap(be)
+	if lp := LiveQwen4Policy(); lp.PrefillPanelCap > 0 {
+		n := lp.PrefillPanelCap
+		if n < 64 {
+			n = 64
+		}
+		if n > safeCap {
+			n = safeCap
+		}
+		return n
+	}
 	if raw := strings.TrimSpace(os.Getenv("TRANTOR_QWEN4_PREFILL_PANEL_CAP")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			if n < 64 {
 				n = 64
 			}
-			if n > 4096 {
-				n = 4096
+			if n > safeCap {
+				n = safeCap
 			}
 			return n
 		}
@@ -207,13 +351,7 @@ func resolveQwen4FastPanelCap(be compute.Backend, totalTokens int) int {
 	if be != nil {
 		if total, free, ok := compute.DeviceMemoryInfo(be); ok {
 			if total > 0 && total < qwen4AllVRAMThresholdBytes {
-				if free >= (1024 << 20) {
-					panelCap = qwen4GPUPrefillMaxPanelCap
-				} else if free >= (512 << 20) {
-					panelCap = qwen4GPUPrefillFastPanelCap
-				} else {
-					panelCap = qwen4GPUPrefillPanelCap
-				}
+				panelCap = safeCap
 				if totalTokens > 0 && totalTokens < panelCap {
 					bucket := 64
 					for bucket < totalTokens && bucket < panelCap {
@@ -259,20 +397,18 @@ func (g *qwen4MoeGPUSession) ensureQSACapacity(needPos int) error {
 	if limit > 0 && needPos > limit {
 		return fmt.Errorf("qwen4moe gpu: QSA needPos %d exceeds maxPos limit %d", needPos, limit)
 	}
-	var newMax int
-	if total, _, ok := compute.DeviceMemoryInfo(g.be); ok && total > 0 && total < qwen4AllVRAMThresholdBytes {
-		newMax = ((needPos + 512 + 1023) / 1024) * 1024
-	} else {
-		newMax = g.maxPos * 2
-		if newMax < needPos+256 {
-			newMax = needPos + 256
+	newMax := qwen4NextQSAMaxPos(g.maxPos, needPos, limit, g.be)
+	var growBytes int64
+	for l := range g.layers {
+		if g.layers[l].kind != "full_attention" {
+			continue
 		}
+		lp := &g.params.Layers[l]
+		kvDim := lp.QSA.NumKVHeads * lp.QSA.HeadDim
+		growBytes += int64(newMax) * int64(kvDim) * 2 * 4
 	}
-	if limit > 0 && newMax > limit {
-		newMax = limit
-	}
-	if newMax < needPos {
-		newMax = needPos
+	if g.s != nil {
+		qwen4EnsureHeadroomOrShrinkLRU(g.s.M, g.be, g.ops, g.hybrid, growBytes)
 	}
 	st := qwen4GetFastPrefillState(g)
 	for l := range g.layers {
@@ -424,12 +560,55 @@ func (g *qwen4MoeGPUSession) growIndexerLayer(st *qwen4FastPrefillState, l, newM
 	return nil
 }
 
+func (g *qwen4MoeGPUSession) estimatePrefillArenaBytes(capP int) int64 {
+	if g == nil || capP <= 0 {
+		return 0
+	}
+	elems := int64(capP) * int64(
+		3*g.hcDim+(g.hcRank+g.hcCount)+g.hcRank+5*g.hidden+g.maxNumExperts+3*g.maxMoEInter+2,
+	)
+	if g.maxConvDim > 0 {
+		elems += int64(capP) * int64((g.maxConvDim+g.maxVDim)+2*g.maxNVHeads+g.maxVDim)
+	}
+	if g.maxQDim > 0 {
+		elems += int64(capP) * int64(g.maxQProj+2*g.maxKVDim+3*g.maxQDim)
+	}
+	if g.maxShInter > 0 {
+		elems += int64(capP) * int64(3*g.maxShInter+g.hidden)
+	}
+	if g.hasPLE {
+		elems += int64(capP) * int64(2*g.hidden+5*g.hcDim)
+	}
+	maxActIn := g.hcDim
+	if g.maxVDim > maxActIn {
+		maxActIn = g.maxVDim
+	}
+	if g.maxQDim > maxActIn {
+		maxActIn = g.maxQDim
+	}
+	if g.hidden > maxActIn {
+		maxActIn = g.hidden
+	}
+	if g.maxShInter > maxActIn {
+		maxActIn = g.maxShInter
+	}
+	elems += int64((capP*maxActIn + 1) / 2)
+	return elems * 4
+}
+
 func (g *qwen4MoeGPUSession) ensurePrefillBufsFast(capP int) (*qwen4GPUPrefillBufs, *qwen4FastPrefillState, error) {
 	if capP < 1 {
 		capP = 1
 	}
 	st := qwen4GetFastPrefillState(g)
 	a := g.acquirePrefillArena()
+	if (a.bufs == nil || a.bufs.capP < capP || a.fastCapP < capP) && g.hybrid != nil {
+		var m *Model
+		if g.s != nil {
+			m = g.s.M
+		}
+		qwen4EnsureHeadroomOrShrinkLRU(m, g.be, g.ops, g.hybrid, g.estimatePrefillArenaBytes(capP))
+	}
 	var allocErr error
 	alloc := func(shape []int, label string) compute.Tensor {
 		if allocErr != nil {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -84,6 +85,38 @@ func leadingSystemPrefixEnd(messages []Message) int {
 	return pfxEnd
 }
 
+func firstUserMessageIndex(messages []Message, start int) int {
+	for i := start; i < len(messages); i++ {
+		msg := messages[i]
+		if msg.Role != RoleUser {
+			continue
+		}
+		if len(msg.ToolCalls) > 0 || msg.FunctionCall != nil || isMessageToolResult(msg) {
+			continue
+		}
+		if strings.HasPrefix(msg.Content, RolloverCheckpointPrefix) {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func findLastRolloverCheckpoint(messages []Message) (int, *ctxmmu.RolloverCheckpointReceipt) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(messages[i].Content, RolloverCheckpointPrefix) {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(messages[i].Content, RolloverCheckpointPrefix))
+		var rec ctxmmu.RolloverCheckpointReceipt
+		if err := json.Unmarshal([]byte(raw), &rec); err == nil {
+			return i, &rec
+		}
+		return i, nil
+	}
+	return -1, nil
+}
+
 func groupAtomicUnits(messages []Message, start int) []messageUnit {
 	var units []messageUnit
 	for i := start; i < len(messages); {
@@ -104,7 +137,7 @@ func groupAtomicUnits(messages []Message, start int) []messageUnit {
 
 func ClearToolOutputsTier1(messages []Message, policy ctxmmu.TwoTierConfig) ([]Message, TwoTierCompactResult) {
 	policy = policy.Normalize()
-	tokensBefore := EstimateMessagesTokens(messages)
+	tokensBefore := EstimateMessagesTokensForTailCut(messages)
 	if len(messages) == 0 || tokensBefore < policy.SoftThresholdTokens {
 		return messages, TwoTierCompactResult{
 			Tier:         ctxmmu.RolloverTierNone,
@@ -164,7 +197,7 @@ func ClearToolOutputsTier1(messages []Message, policy ctxmmu.TwoTierConfig) ([]M
 
 func RunTwoTierRollover(messages []Message, policy ctxmmu.TwoTierConfig, sessionID, goal string) ([]Message, TwoTierCompactResult, error) {
 	policy = policy.Normalize()
-	tokensBefore := EstimateMessagesTokens(messages)
+	tokensBefore := EstimateMessagesTokensForTailCut(messages)
 	tier := ctxmmu.EvaluateTwoTier(tokensBefore, policy)
 	if tier == ctxmmu.RolloverTierNone {
 		return messages, TwoTierCompactResult{
@@ -193,40 +226,70 @@ func RunTwoTierRollover(messages []Message, policy ctxmmu.TwoTierConfig, session
 
 	dropUnitLimit := len(units) - policy.ProtectRecentTurns
 	protectStart := units[dropUnitLimit].start
+	firstUserIdx := firstUserMessageIndex(afterT1, compactStart)
 	goalIdx := lastMessageGoalInRange(afterT1, compactStart, protectStart)
+	priorCPIdx, priorReceipt := findLastRolloverCheckpoint(afterT1)
+
+	turnsSinceLastRollover := 0
+	rapidAdvice := ""
+	if priorCPIdx >= 0 {
+		for i := priorCPIdx + 1; i < len(afterT1); i++ {
+			if afterT1[i].Role == RoleAssistant {
+				turnsSinceLastRollover++
+			}
+		}
+		if turnsSinceLastRollover < ctxmmu.RapidRolloverTurnThreshold {
+			rapidAdvice = ctxmmu.RapidRolloverAdviceText
+		}
+	}
+
+	rootMission := ""
+	if priorReceipt != nil && strings.TrimSpace(priorReceipt.RootMission) != "" {
+		rootMission = ctxmmu.ClampRootMission(priorReceipt.RootMission)
+	} else if firstUserIdx >= 0 {
+		rootMission = ctxmmu.ClampRootMission(afterT1[firstUserIdx].Content)
+	} else if strings.TrimSpace(goal) != "" {
+		rootMission = ctxmmu.ClampRootMission(goal)
+	} else if goalIdx >= 0 {
+		rootMission = ctxmmu.ClampRootMission(afterT1[goalIdx].Content)
+	}
 
 	activeFiles, recentOutcomes := extractRolloverMetadata(messages, compactStart, protectStart)
 	if strings.TrimSpace(goal) == "" {
 		if goalIdx >= 0 {
 			goal = strings.TrimSpace(afterT1[goalIdx].Content)
+		} else if firstUserIdx >= 0 {
+			goal = strings.TrimSpace(afterT1[firstUserIdx].Content)
+		} else if rootMission != "" {
+			goal = rootMission
 		} else if compactStart < protectStart {
 			goal = strings.TrimSpace(afterT1[compactStart].Content)
 		}
 	}
-	if len(goal) > 256 {
-		goal = goal[:256]
-	}
 
 	droppedTurns := 0
 	for i := compactStart; i < protectStart; i++ {
-		if i == goalIdx {
+		if i == firstUserIdx || i == goalIdx {
 			continue
 		}
 		droppedTurns++
 	}
 
 	receipt := ctxmmu.RolloverCheckpointReceipt{
-		SchemaVersion:        1,
-		SessionID:            sessionID,
-		Goal:                 goal,
-		TokensBefore:         tokensBefore,
-		ClearedToolOutputs:   res.ClearedToolOutputs,
-		ClearedBatches:       res.ClearedBatches,
-		DroppedTurns:         droppedTurns,
-		ProtectedRecentTurns: policy.ProtectRecentTurns,
-		ActiveFiles:          activeFiles,
-		RecentToolOutcomes:   recentOutcomes,
-		InvariantsPreserved:  []string{"BatchAtomicity", "ToolCallMatching"},
+		SchemaVersion:          1,
+		SessionID:              sessionID,
+		Goal:                   goal,
+		RootMission:            rootMission,
+		TokensBefore:           tokensBefore,
+		ClearedToolOutputs:     res.ClearedToolOutputs,
+		ClearedBatches:         res.ClearedBatches,
+		DroppedTurns:           droppedTurns,
+		ProtectedRecentTurns:   policy.ProtectRecentTurns,
+		TurnsSinceLastRollover: turnsSinceLastRollover,
+		RapidRolloverAdvice:    rapidAdvice,
+		ActiveFiles:            activeFiles,
+		RecentToolOutcomes:     recentOutcomes,
+		InvariantsPreserved:    []string{"BatchAtomicity", "ToolCallMatching"},
 	}
 
 	receiptJSON, err := ctxmmu.MarshalRolloverReceipt(&receipt, policy.MaxReceiptBytes)
@@ -234,20 +297,28 @@ func RunTwoTierRollover(messages []Message, policy ctxmmu.TwoTierConfig, session
 		return nil, TwoTierCompactResult{}, err
 	}
 
+	notesSection := buildRolloverNotesSection(messages, protectStart)
 	buildOut := func(raw []byte) []Message {
+		cpContent := RolloverCheckpointPrefix + string(raw)
+		if notesSection != "" {
+			cpContent += "\n\n" + notesSection
+		}
 		cpMsg := Message{
 			Role:    RoleUser,
-			Content: RolloverCheckpointPrefix + string(raw),
+			Content: cpContent,
 		}
-		out := make([]Message, 0, compactStart+2+len(afterT1)-protectStart)
+		out := make([]Message, 0, compactStart+3+len(afterT1)-protectStart)
 		if compactStart > 0 {
 			out = append(out, afterT1[:compactStart]...)
 		}
-		if goalIdx >= 0 {
+		if firstUserIdx >= compactStart && firstUserIdx < protectStart {
+			out = append(out, afterT1[firstUserIdx])
+		}
+		if goalIdx >= compactStart && goalIdx < protectStart && goalIdx != firstUserIdx {
 			out = append(out, afterT1[goalIdx])
 		}
-		out = append(out, cpMsg)
 		out = append(out, afterT1[protectStart:]...)
+		out = append(out, cpMsg)
 		return out
 	}
 

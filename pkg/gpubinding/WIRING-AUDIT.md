@@ -3,13 +3,13 @@
 ## 2026-11-06 update: the seam is now the implementation home
 
 The GPU binding doctor moved OUT of `internal/compute` INTO this package. The
-seam is self-contained: stdlib plus `github.com/anthony-chaudhary/trantor/pkg/sysproc`
+seam is self-contained: stdlib plus `github.com/firstfoundation-labs/trantor/pkg/sysproc`
 only, no `internal/*` imports, so a companion repository can import
-`github.com/anthony-chaudhary/trantor/pkg/gpubinding` without pulling private code.
+`github.com/firstfoundation-labs/trantor/pkg/gpubinding` without pulling private code.
 
 | Check | Result |
 |---|---|
-| Imports | stdlib + `pkg/sysproc` only (`rg -n "anthony-chaudhary/trantor/internal" pkg/gpubinding/*.go` → no matches) |
+| Imports | stdlib + `pkg/sysproc` only (`rg -n "firstfoundation-labs/trantor/internal" pkg/gpubinding/*.go` → no matches) |
 | Consumer inside this repo | `internal/compute` keeps the historical `compute.*` names as thin aliases/wrappers into this package (`cuda_gpu_binding.go`, `cuda_gpu_binding_topology.go`, `cuda_gpu_binding_package.go`); the live call chain is still `cmd/trantor-dev` -> `internal/devcmd` -> `internal/compute` -> **this package** |
 | Tests | The doctor's full suite lives here (`binding_test.go`, `topology_test.go`); `internal/compute/cuda_gpu_binding_delegation_test.go` pins the alias identity and legacy entry points |
 | Defect cured | The transitive `internal/compute` dependency made the "public seam" unimportable by companion repos; that dependency no longer exists |
@@ -29,7 +29,7 @@ establish whether a production call path actually invokes this package
 | Check | Command | Result |
 |---|---|---|
 | All Go references | `rg -n "gpubinding" --glob '*.go'` | Only the package itself and its two `*_test.go` files |
-| Non-test importers | `rg -n "pkg/gpubinding" --glob '*.go' -g '!*_test.go'` | **No matches** (also none under the full module path `github.com/anthony-chaudhary/trantor/pkg/gpubinding`) |
+| Non-test importers | `rg -n "pkg/gpubinding" --glob '*.go' -g '!*_test.go'` | **No matches** (also none under the full module path `github.com/firstfoundation-labs/trantor/pkg/gpubinding`) |
 | Verb/registry surface | `rg -n "gpubinding\|DiagnoseGPUBinding\|BlackwellFloor\|VerdictReady" cmd/ --glob '*.go'` | No match in `cmd/trantor` (production binary), `main.go`, or `verbs_gen.go` |
 | Upstream logic home | `rg -n "DiagnoseGPUBinding\|NewCUDAPCIeTopologyDiscovery" --glob '*.go' -g '!*_test.go' internal/` | Owned by `internal/compute` (`cuda_gpu_binding.go`, `cuda_gpudirect_topology.go`); sole caller chain is `cmd/trantor-dev` -> `internal/devcmd` (`cuda_gpudirect_binding.go`) -> `internal/compute` **directly**, bypassing this seam |
 | Lane declaration | `rg -n "gpubinding" dos.toml` | `dos.toml:772: gpubinding = ["pkg/gpubinding/**"]` |

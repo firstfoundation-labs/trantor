@@ -34,7 +34,7 @@ func ScanStagedPublicLeak(root string) ([]Finding, error) {
 }
 
 func ScanRangePublicLeak(root, revRange string) ([]Finding, error) {
-	out, code, err := realRunner(context.Background(), root, "diff", "--unified=0", "--no-color", "--diff-filter=ACMR", revRange)
+	out, code, err := realCleanRunner(context.Background(), root, "diff", "--unified=0", "--no-color", "--diff-filter=ACMR", revRange)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func ScanRangePublicLeak(root, revRange string) ([]Finding, error) {
 	}
 	d := &StagedDiff{
 		Root:        root,
-		run:         realRunner,
+		run:         realCleanRunner,
 		ctx:         context.Background(),
 		Treeish:     tip + ":",
 		AddedByFile: parseUnifiedAddedLines(out),

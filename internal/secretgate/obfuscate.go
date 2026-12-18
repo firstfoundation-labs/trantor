@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base32"
 	"errors"
 	"io"
 	"os"
@@ -153,12 +152,26 @@ func (o *Obfuscator) substituteMatch(secret, label string) string {
 func (o *Obfuscator) placeholder(secret, label string) string {
 	mac := hmac.New(sha256.New, o.key)
 	_, _ = mac.Write([]byte(secret))
-	base := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(mac.Sum(nil))[:12]
+	base := encodeBase32Prefix12(mac.Sum(nil))
 	clean := sanitizeLabel(label)
 	if clean != "" {
 		clean += "_"
 	}
 	return "$$" + clean + base + ":" + caseHint(secret) + "$$"
+}
+
+func encodeBase32Prefix12(src []byte) string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	var out [12]byte
+	var buf uint64
+	for i := 0; i < 8 && i < len(src); i++ {
+		buf = (buf << 8) | uint64(src[i])
+	}
+	for i := 0; i < 12; i++ {
+		shift := uint(64 - 5*(i+1))
+		out[i] = alphabet[(buf>>shift)&0x1f]
+	}
+	return string(out[:])
 }
 
 func sanitizeLabel(s string) string {

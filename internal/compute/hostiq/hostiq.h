@@ -34,6 +34,7 @@ enum {
 	HOSTIQ_IQ2XXS = 0,
 	HOSTIQ_IQ2XS = 1,
 	HOSTIQ_IQ1M = 2,
+	HOSTIQ_Q2K = 3,
 };
 
 /* Instruction levels for the q8_K path. VNNI requires AVX2 and AVX-512 BW/VL and VNNI. */

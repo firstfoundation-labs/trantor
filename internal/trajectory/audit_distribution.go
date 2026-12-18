@@ -100,7 +100,7 @@ var (
 		"reasoning": {}, "text": {}, "thinking": {}, "tool_result": {}, "tool_use": {},
 	}
 	auditCodexRowSubtypes = map[string]struct{}{
-		"event_msg": {}, "response_item": {}, "session_meta": {}, "turn_context": {},
+		"event_msg": {}, "response_item": {}, "session_meta": {}, "thread_settings_applied": {}, "token_usage_record": {}, "turn_context": {},
 	}
 	auditCodexResponseItemSubtypes = map[string]struct{}{
 		"custom_tool_call": {}, "custom_tool_call_output": {}, "function_call": {},
@@ -111,7 +111,7 @@ var (
 	}
 	auditCodexEventMessageSubtypes = map[string]struct{}{
 		"agent_message": {}, "item_completed": {}, "item_started": {},
-		"task_started": {}, "token_count": {}, "user_message": {},
+		"task_started": {}, "thread_settings_applied": {}, "token_count": {}, "user_message": {},
 	}
 )
 
@@ -711,6 +711,12 @@ func classifyDistributionEvents(source, typ string, payload json.RawMessage, roo
 			}
 			pt := rawString(p["type"])
 			sub := "response_item/" + pt
+			switch pt {
+			case "agent_message":
+				return []auditClassifiedEvent{auditVisibleEvent("user_message", "", rawString(p["id"]), joinRaw(p["content"]), sub, "inferred_model_visible", "known_response_item_content")}
+			case "additional_tools", "configuration_update":
+				return []auditClassifiedEvent{auditStorageEvent(sub, "explicit_storage_only", "known_response_item_envelope")}
+			}
 			if _, supported := auditCodexResponseItemSubtypes[pt]; !supported {
 				return []auditClassifiedEvent{auditVisibleEvent("visible_unknown", "", "", joinRaw(payload), sub, "unresolved", "unknown_response_item_subtype")}
 			}
@@ -769,6 +775,9 @@ func classifyDistributionEvents(source, typ string, payload json.RawMessage, roo
 				return []auditClassifiedEvent{auditStorageEvent(subtype, "explicit_storage_only", "known_event_mirror")}
 			}
 			return []auditClassifiedEvent{auditStorageEvent("event_msg/"+pt, "explicit_storage_only", "known_event_envelope")}
+		}
+		if typ == "compacted" || typ == "world_state" || typ == "inter_agent_communication_metadata" {
+			return []auditClassifiedEvent{auditStorageEvent(typ, "explicit_storage_only", "known_row_envelope")}
 		}
 		if _, supported := auditCodexRowSubtypes[typ]; !supported {
 			return []auditClassifiedEvent{auditStorageEvent(firstNonempty(typ, "unknown"), "unresolved", "unknown_row_subtype")}

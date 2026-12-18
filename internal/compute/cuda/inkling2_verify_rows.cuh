@@ -41,6 +41,22 @@ static __device__ __forceinline__ void ink2v_k4_scale_min(const uint4 &h, int g,
   }
 }
 
+static __device__ __forceinline__ void ink2v_stage_x(float *xs, const float *X, int n) {
+  if ((((uintptr_t)X | (uintptr_t)xs) & 15u) == 0u && (n & 3) == 0) {
+    float4 *xs4 = (float4 *)xs;
+    const float4 *X4 = (const float4 *)X;
+    const int n4 = n >> 2;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) xs4[i] = X4[i];
+  } else {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xs[i] = X[i];
+  }
+}
+
+static __device__ __forceinline__ unsigned short ink2v_load_u16_safe(const unsigned char *p, bool aligned2) {
+  if (aligned2) return *(const unsigned short *)p;
+  return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
+}
+
 // Y[t][o] = W[o] . X[t] for a Q5_K W and up to INK2V_MAX_ROWS rows of X, which are
 // staged once in shared memory; each weight is decoded once per block and applied to
 // every row. Every row keeps k_q5k_gemm<1>'s expression, K order and shuffle-down
@@ -51,7 +67,7 @@ template <int R, bool HDR16>
 __global__ void k_ink2v_q5k_rows(const unsigned char *W, const float *X, float *Y, int out, int in, int blockRows) {
   ink2_pdl_enter();
   extern __shared__ float xs[];
-  for (int i = threadIdx.x; i < R * in; i += blockDim.x) xs[i] = X[i];
+  ink2v_stage_x(xs, X, R * in);
   __syncthreads();
   const int lane = threadIdx.x & 31;
   const int nsb = in / 256;
@@ -515,46 +531,80 @@ extern "C" int fcuda_ink2v_mix(const float *const *states, int ns, const float *
   return (int)e;
 }
 
-// k_ink2v_q5k_rows for a Q6_K W: every row keeps k_q6k_gemm<1>'s expression and order.
+// k_ink2v_q5k_rows for a Q6_K W: 2 output rows per warp, staged X, hoisted dequant.
+// Every row keeps k_q6k_gemm<1>'s exact expression, K order and shuffle-down reduction.
 template <int R>
 __global__ void k_ink2v_q6k_rows(const unsigned char *W, const float *X, float *Y, int out, int in, int blockRows) {
   ink2_pdl_enter();
   extern __shared__ float xs[];
-  for (int i = threadIdx.x; i < R * in; i += blockDim.x) xs[i] = X[i];
+  ink2v_stage_x(xs, X, R * in);
   __syncthreads();
   const int lane = threadIdx.x & 31;
+  const int is = lane >> 4;
   const int nsb = in / 256;
-  for (int o = blockIdx.x * blockRows + (threadIdx.x >> 5); o < min(out, (blockIdx.x + 1) * blockRows);
-       o += blockDim.x >> 5) {
-    float sums[R] = {};
-    const unsigned char *wr = W + (size_t)o * nsb * 210;
+  const int end = min(out, (blockIdx.x + 1) * blockRows);
+  const bool aligned2 = (((uintptr_t)W & 1u) == 0u);
+  for (int o = blockIdx.x * blockRows + 2 * (threadIdx.x >> 5); o < end; o += 2 * (blockDim.x >> 5)) {
+    const bool two = o + 1 < end;
+    float s0[R] = {}, s1[R] = {};
+    const unsigned char *w0 = W + (size_t)o * nsb * 210;
+    const unsigned char *w1 = two ? w0 + (size_t)nsb * 210 : w0;
     for (int sb = 0; sb < nsb; ++sb) {
-      const unsigned char *b = wr + (size_t)sb * 210;
-      const unsigned char *ql = b, *qh = b + 128;
-      const signed char *sc = (const signed char *)(b + 192);
-      const float d = __half2float(*(const __half *)(b + 208));
+      const unsigned char *b0 = w0 + (size_t)sb * 210;
+      const unsigned char *b1 = w1 + (size_t)sb * 210;
+      const unsigned char *ql0 = b0, *qh0 = b0 + 128;
+      const unsigned char *ql1 = b1, *qh1 = b1 + 128;
+      const signed char *sc0 = (const signed char *)(b0 + 192);
+      const signed char *sc1 = (const signed char *)(b1 + 192);
+      const float d0 = __half2float(__ushort_as_half(ink2v_load_u16_safe(b0 + 208, aligned2)));
+      const float d1 = __half2float(__ushort_as_half(ink2v_load_u16_safe(b1 + 208, aligned2)));
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
-        const int qo = h * 64, ho = h * 32, so = h * 8, base = h * 128, is = lane >> 4;
-        const int q1 = (ql[qo + lane] & 15) | (((qh[ho + lane] >> 0) & 3) << 4);
-        const int q2 = (ql[qo + lane + 32] & 15) | (((qh[ho + lane] >> 2) & 3) << 4);
-        const int q3 = (ql[qo + lane] >> 4) | (((qh[ho + lane] >> 4) & 3) << 4);
-        const int q4 = (ql[qo + lane + 32] >> 4) | (((qh[ho + lane] >> 6) & 3) << 4);
+        const int qo = h * 64, ho = h * 32, so = h * 8, base = h * 128;
+        const unsigned char ql0a = ql0[qo + lane], ql0b = ql0[qo + lane + 32], qh0v = qh0[ho + lane];
+        const unsigned char ql1a = ql1[qo + lane], ql1b = ql1[qo + lane + 32], qh1v = qh1[ho + lane];
+        const int q0_1 = (int)(ql0a & 15u) | (((int)(qh0v & 3u)) << 4);
+        const int q0_2 = (int)(ql0b & 15u) | (((int)((qh0v >> 2) & 3u)) << 4);
+        const int q0_3 = (int)(ql0a >> 4) | (((int)((qh0v >> 4) & 3u)) << 4);
+        const int q0_4 = (int)(ql0b >> 4) | (((int)((qh0v >> 6) & 3u)) << 4);
+        const int q1_1 = (int)(ql1a & 15u) | (((int)(qh1v & 3u)) << 4);
+        const int q1_2 = (int)(ql1b & 15u) | (((int)((qh1v >> 2) & 3u)) << 4);
+        const int q1_3 = (int)(ql1a >> 4) | (((int)((qh1v >> 4) & 3u)) << 4);
+        const int q1_4 = (int)(ql1b >> 4) | (((int)((qh1v >> 6) & 3u)) << 4);
+        const float w0_1 = (d0 * (float)sc0[so + is]) * (float)(q0_1 - 32);
+        const float w0_2 = (d0 * (float)sc0[so + is + 2]) * (float)(q0_2 - 32);
+        const float w0_3 = (d0 * (float)sc0[so + is + 4]) * (float)(q0_3 - 32);
+        const float w0_4 = (d0 * (float)sc0[so + is + 6]) * (float)(q0_4 - 32);
+        const float w1_1 = (d1 * (float)sc1[so + is]) * (float)(q1_1 - 32);
+        const float w1_2 = (d1 * (float)sc1[so + is + 2]) * (float)(q1_2 - 32);
+        const float w1_3 = (d1 * (float)sc1[so + is + 4]) * (float)(q1_3 - 32);
+        const float w1_4 = (d1 * (float)sc1[so + is + 6]) * (float)(q1_4 - 32);
 #pragma unroll
         for (int t = 0; t < R; ++t) {
-          const float *xb = xs + (size_t)t * in + (size_t)sb * 256;
-          sums[t] += d * (float)sc[so + is] * (q1 - 32) * xb[base + lane];
-          sums[t] += d * (float)sc[so + is + 2] * (q2 - 32) * xb[base + lane + 32];
-          sums[t] += d * (float)sc[so + is + 4] * (q3 - 32) * xb[base + lane + 64];
-          sums[t] += d * (float)sc[so + is + 6] * (q4 - 32) * xb[base + lane + 96];
+          const float *xb = xs + (size_t)t * in + (size_t)sb * 256 + base + lane;
+          const float x0 = xb[0], x1 = xb[32], x2 = xb[64], x3 = xb[96];
+          s0[t] = fmaf(w0_1, x0, s0[t]);
+          s1[t] = fmaf(w1_1, x0, s1[t]);
+          s0[t] = fmaf(w0_2, x1, s0[t]);
+          s1[t] = fmaf(w1_2, x1, s1[t]);
+          s0[t] = fmaf(w0_3, x2, s0[t]);
+          s1[t] = fmaf(w1_3, x2, s1[t]);
+          s0[t] = fmaf(w0_4, x3, s0[t]);
+          s1[t] = fmaf(w1_4, x3, s1[t]);
         }
       }
     }
 #pragma unroll
     for (int t = 0; t < R; ++t) {
 #pragma unroll
-      for (int z = 16; z; z >>= 1) sums[t] += __shfl_down_sync(0xffffffff, sums[t], z);
-      if (lane == 0) Y[(size_t)t * out + o] = sums[t];
+      for (int z = 16; z; z >>= 1) {
+        s0[t] += __shfl_down_sync(0xffffffff, s0[t], z);
+        s1[t] += __shfl_down_sync(0xffffffff, s1[t], z);
+      }
+      if (lane == 0) {
+        Y[(size_t)t * out + o] = s0[t];
+        if (two) Y[(size_t)t * out + o + 1] = s1[t];
+      }
     }
   }
 }
@@ -604,4 +654,166 @@ extern "C" int fcuda_ink2v_q6k_rows(const unsigned char *W, const float *X, floa
     }
   }
   return ink2v_q6k_rows_dispatch(W, X, Y, out, in, rows);
+}
+
+// Y[t][o] = W[o] . X[t] for a Q4_K W and up to INK2V_MAX_ROWS rows of X: 2 rows/warp,
+// staged X, HDR16 super-block header load, single qs byte load per nibble pair.
+// Every row keeps k_q4k_gemm_panel's exact expression, K order and warp shuffle reduction.
+template <int R, bool HDR16>
+__global__ void k_ink2v_q4k_rows(const unsigned char *W, const float *X, float *Y, int out, int in, int blockRows) {
+  ink2_pdl_enter();
+  extern __shared__ float xs[];
+  ink2v_stage_x(xs, X, R * in);
+  __syncthreads();
+  const int lane = threadIdx.x & 31;
+  const int nsb = in / 256;
+  const int end = min(out, (blockIdx.x + 1) * blockRows);
+  for (int o = blockIdx.x * blockRows + 2 * (threadIdx.x >> 5); o < end; o += 2 * (blockDim.x >> 5)) {
+    const bool two = o + 1 < end;
+    float s0[R] = {}, s1[R] = {};
+    const unsigned char *w0 = W + (size_t)o * nsb * 144;
+    const unsigned char *w1 = two ? w0 + (size_t)nsb * 144 : w0;
+    for (int sb = 0; sb < nsb; ++sb) {
+      const unsigned char *b0 = w0 + (size_t)sb * 144, *b1 = w1 + (size_t)sb * 144;
+      uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = h0;
+      float d0, dm0, d1, dm1;
+      if (HDR16) {
+        h0 = *(const uint4 *)b0;
+        h1 = *(const uint4 *)b1;
+        d0 = __half2float(__ushort_as_half((unsigned short)(h0.x & 0xffffu)));
+        dm0 = __half2float(__ushort_as_half((unsigned short)(h0.x >> 16)));
+        d1 = __half2float(__ushort_as_half((unsigned short)(h1.x & 0xffffu)));
+        dm1 = __half2float(__ushort_as_half((unsigned short)(h1.x >> 16)));
+      } else {
+        d0 = __half2float(*(const __half *)b0), dm0 = __half2float(*(const __half *)(b0 + 2));
+        d1 = __half2float(*(const __half *)b1), dm1 = __half2float(*(const __half *)(b1 + 2));
+      }
+#pragma unroll
+      for (int pair = 0; pair < 4; ++pair) {
+        const unsigned char p0 = b0[16 + pair * 32 + lane];
+        const unsigned char p1 = b1[16 + pair * 32 + lane];
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+          const int g = (pair << 1) | hi;
+          unsigned char sc0, mn0, sc1, mn1;
+          if (HDR16) {
+            ink2v_k4_scale_min(h0, g, &sc0, &mn0);
+            ink2v_k4_scale_min(h1, g, &sc1, &mn1);
+          } else {
+            getScaleMinK4_dev(g, b0 + 4, &sc0, &mn0);
+            getScaleMinK4_dev(g, b1 + 4, &sc1, &mn1);
+          }
+          const int q0 = hi ? (p0 >> 4) : (p0 & 15);
+          const int q1 = hi ? (p1 >> 4) : (p1 & 15);
+          const float wv0 = d0 * (float)sc0 * (float)q0 - dm0 * (float)mn0;
+          const float wv1 = d1 * (float)sc1 * (float)q1 - dm1 * (float)mn1;
+          const int k = sb * 256 + g * 32 + lane;
+#pragma unroll
+          for (int t = 0; t < R; ++t) {
+            const float x = xs[(size_t)t * in + k];
+            s0[t] = fmaf(wv0, x, s0[t]);
+            s1[t] = fmaf(wv1, x, s1[t]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+#pragma unroll
+      for (int z = 16; z; z >>= 1) {
+        s0[t] += __shfl_down_sync(0xffffffff, s0[t], z);
+        s1[t] += __shfl_down_sync(0xffffffff, s1[t], z);
+      }
+      if (lane == 0) {
+        Y[(size_t)t * out + o] = s0[t];
+        if (two) Y[(size_t)t * out + o + 1] = s1[t];
+      }
+    }
+  }
+}
+
+template <int R>
+static int ink2v_q4k_rows_launch(const unsigned char *W, const float *X, float *Y, int out, int in) {
+  const size_t smem = (size_t)R * in * sizeof(float);
+  const bool hdr16 = R >= 3 && ((uintptr_t)W & 15) == 0;
+  const int oe = hdr16 ? ink2p_smem_optin((const void *)k_ink2v_q4k_rows<R, true>, smem)
+                       : ink2p_smem_optin((const void *)k_ink2v_q4k_rows<R, false>, smem);
+  if (oe) return oe;
+  int blockRows = INK2V_BLOCK_ROWS;
+  if (out < INK2V_BLOCK_ROWS * 256) blockRows = max(8, ((out / 256) + 7) & ~7);
+  const int blocks = (out + blockRows - 1) / blockRows;
+  const int threads = ink2v_rows_threads(R);
+  if (hdr16) {
+    FCUDA_TS("k_ink2v_q4k_rows", blocks, k_ink2v_q4k_rows<R, true><<<blocks, threads, smem, g_stream>>>(W, X, Y, out, in, blockRows));
+  } else {
+    FCUDA_TS("k_ink2v_q4k_rows", blocks, k_ink2v_q4k_rows<R, false><<<blocks, threads, smem, g_stream>>>(W, X, Y, out, in, blockRows));
+  }
+  return ink2_last_error();
+}
+
+static int ink2v_q4k_rows_dispatch(const unsigned char *W, const float *X, float *Y, int out, int in, int rows) {
+  switch (rows) {
+  case 1: return ink2v_q4k_rows_launch<1>(W, X, Y, out, in);
+  case 2: return ink2v_q4k_rows_launch<2>(W, X, Y, out, in);
+  case 3: return ink2v_q4k_rows_launch<3>(W, X, Y, out, in);
+  case 4: return ink2v_q4k_rows_launch<4>(W, X, Y, out, in);
+  case 5: return ink2v_q4k_rows_launch<5>(W, X, Y, out, in);
+  case 6: return ink2v_q4k_rows_launch<6>(W, X, Y, out, in);
+  case 7: return ink2v_q4k_rows_launch<7>(W, X, Y, out, in);
+  case 8: return ink2v_q4k_rows_launch<8>(W, X, Y, out, in);
+  case 9: return ink2v_q4k_rows_launch<9>(W, X, Y, out, in);
+  }
+  return (int)cudaErrorInvalidValue;
+}
+
+extern "C" int fcuda_ink2v_q4k_rows(const unsigned char *W, const float *X, float *Y, int out, int in, int rows) {
+  if (in % 256 != 0 || rows < 1 || rows > INK2V_MAX_ROWS) return (int)cudaErrorInvalidValue;
+  const size_t rowBytes = (size_t)in * sizeof(float);
+  if ((size_t)rows * rowBytes + INK2_SMEM_STATIC_ALLOWANCE > 48 * 1024) {
+    const size_t maxSmem = ink2v_max_dyn_smem((const void *)k_ink2v_q4k_rows<1, false>);
+    if (maxSmem > 0 && (size_t)rows * rowBytes > maxSmem) {
+      const int chunk = (int)(maxSmem / rowBytes);
+      if (chunk < 1) return -1;
+      for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int nt = rows - r0 < chunk ? rows - r0 : chunk;
+        const int rc = ink2v_q4k_rows_dispatch(W, X + (size_t)r0 * in, Y + (size_t)r0 * out, out, in, nt);
+        if (rc) return rc;
+      }
+      return 0;
+    }
+  }
+  return ink2v_q4k_rows_dispatch(W, X, Y, out, in, rows);
+}
+
+struct Ink2VPtrs {
+  float *p[INK2_MAX_QUERIES];
+};
+
+// Row-batched in-place RMS norm across J controllers and T rows: block (t, j) runs
+// k_ink2_rms_row_body on out.p[j][t*n .. (t+1)*n), matching decode k_ink2_rms_multi bit-for-bit.
+__global__ void __launch_bounds__(1024)
+    k_ink2v_rms_multi(Ink2VPtrs out, Ink2Norms w, int n, float eps) {
+  ink2_pdl_enter();
+  float *row = out.p[blockIdx.y] + (size_t)blockIdx.x * n;
+  k_ink2_rms_row_body(row, w.w[blockIdx.y], row, n, eps);
+}
+
+// Row-batched fcuda_ink2_control: runs J <= 4 controllers over T rows and optionally
+// folds per-controller in-place RMS norms in one batched launch (matching decode).
+extern "C" int fcuda_ink2v_ctrl_multi_norm(const float *const *cur, const float *const *msg, const float *const *W,
+                                           const float *const *gainW, const float *const *forgetW, float *const *g,
+                                           float *const *out, const float *const *norms, int J, int n, int rank, int T,
+                                           float eps) {
+  if (J < 1 || J > INK2_MAX_QUERIES || T < 1) return (int)cudaErrorInvalidValue;
+  const int rc = fcuda_ink2p_ctrl_multi(cur, msg, W, gainW, forgetW, g, out, J, n, rank, T);
+  if (rc != 0 || !norms) return rc;
+  Ink2VPtrs vp = {};
+  Ink2Norms nw = {};
+  for (int j = 0; j < J; ++j) {
+    vp.p[j] = out[j];
+    nw.w[j] = norms[j];
+  }
+  const dim3 grid(T, J);
+  FCUDA_TS("k_ink2v_rms_multi", grid, k_ink2v_rms_multi<<<grid, 1024, 0, g_stream>>>(vp, nw, n, eps));
+  return ink2_last_error();
 }

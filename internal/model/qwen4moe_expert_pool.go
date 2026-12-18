@@ -135,9 +135,12 @@ func qwen4ResolveExpertLRUBudget(be compute.Backend, numLayers, numExperts int, 
 	if avail <= 0 {
 		avail = total
 	}
-	headroom := int64(3584) << 20
-	if capH := total * 25 / 100; capH > 0 && headroom > capH {
+	headroom := int64(qwen4PolicyDefaultReserveMB) << 20
+	if capH := total * 30 / 100; capH > 0 && headroom > capH {
 		headroom = capH
+	}
+	if lp := LiveQwen4Policy(); lp.LRUReserveMiB >= qwen4PolicyLRUReserveMinMiB {
+		headroom = int64(lp.LRUReserveMiB) << 20
 	}
 	reserve := denseBytes + headroom
 	budget := avail - reserve

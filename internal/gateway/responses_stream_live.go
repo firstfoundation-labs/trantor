@@ -257,6 +257,74 @@ func (rw *responsesLiveWriter) emitFunctionCallItem(idx int, tc agent.ToolCall) 
 	if rw.writeFailure != nil {
 		return responsesOutputItem{}, false
 	}
+	if tc.Type == "custom" {
+		callItem := responsesOutputItem{
+			Type:      "custom_tool_call",
+			ID:        tc.ID,
+			Status:    "completed",
+			CallID:    tc.ID,
+			Name:      tc.Function.Name,
+			Namespace: tc.Function.Namespace,
+			Input:     tc.Function.Arguments,
+		}
+		rw.send("response.output_item.added", responsesLiveItemEvent{
+			Type:           "response.output_item.added",
+			SequenceNumber: rw.nextSeq,
+			OutputIndex:    idx,
+			Item:           callItem,
+		})
+		if rw.writeFailure != nil {
+			return callItem, false
+		}
+		rw.nextSeq++
+		if tc.Function.Arguments != "" {
+			rw.send("response.custom_tool_call_input.delta", struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				OutputIndex    int    `json:"output_index"`
+				ItemID         string `json:"item_id"`
+				Delta          string `json:"delta"`
+			}{
+				Type:           "response.custom_tool_call_input.delta",
+				SequenceNumber: rw.nextSeq,
+				OutputIndex:    idx,
+				ItemID:         tc.ID,
+				Delta:          tc.Function.Arguments,
+			})
+			if rw.writeFailure != nil {
+				return callItem, false
+			}
+			rw.nextSeq++
+			rw.send("response.custom_tool_call_input.done", struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				OutputIndex    int    `json:"output_index"`
+				ItemID         string `json:"item_id"`
+				Input          string `json:"input"`
+			}{
+				Type:           "response.custom_tool_call_input.done",
+				SequenceNumber: rw.nextSeq,
+				OutputIndex:    idx,
+				ItemID:         tc.ID,
+				Input:          tc.Function.Arguments,
+			})
+			if rw.writeFailure != nil {
+				return callItem, false
+			}
+			rw.nextSeq++
+		}
+		rw.send("response.output_item.done", responsesLiveItemEvent{
+			Type:           "response.output_item.done",
+			SequenceNumber: rw.nextSeq,
+			OutputIndex:    idx,
+			Item:           callItem,
+		})
+		if rw.writeFailure != nil {
+			return callItem, false
+		}
+		rw.nextSeq++
+		return callItem, true
+	}
 	args := tc.Function.Arguments
 	if args == "" {
 		args = "{}"

@@ -4,7 +4,7 @@
 // consuming authority written in any language attaches by reading what
 // the sink writes, not by linking against this one.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/billing/sink)
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/billing/sink)
 // on purpose. Placement follows two design sources, cited by reference
 // only:
 //

@@ -254,6 +254,8 @@ func AuditKernels(kernels []KernelDisasm, cfg AuditConfig) *AuditReport {
 			}
 		}
 
+		auditBlackwellScoreboardHazards(k, loops, addFinding)
+
 		base, hasBase := cfg.Baselines[k.Name]
 		maxLocal := 0
 		if hasBase && base.MaxLocalBytes > 0 {

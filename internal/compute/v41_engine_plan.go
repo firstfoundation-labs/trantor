@@ -17,6 +17,7 @@ const (
 	CUDAV41DtypeIQ1M    = 7
 	CUDAV41DtypeQ4K     = 8
 	CUDAV41DtypeF16     = 9
+	CUDAV41DtypeQ2K     = 10
 )
 
 var ErrCUDAV41EngineUnavailable = errors.New("compute: cuda v41 engine unavailable in non-cuda build")

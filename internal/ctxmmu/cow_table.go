@@ -51,6 +51,18 @@ type COWPageTable struct {
 	candidates    sync.Map  // map[string]*ForkedCandidate
 	candidatePool sync.Pool // pool of *ForkedCandidate
 	blockPool     sync.Pool // lock-free pool of *PageBlock
+
+	// Indexed zero-copy CoW pool for GDN/linear recurrent states.
+	gdnPoolOnce sync.Once
+	gdnPool     *GDNStatePool
+}
+
+// GDNStatePool returns the indexed zero-copy GDN state pool associated with this COWPageTable.
+func (t *COWPageTable) GDNStatePool() *GDNStatePool {
+	t.gdnPoolOnce.Do(func() {
+		t.gdnPool = NewGDNStatePool()
+	})
+	return t.gdnPool
 }
 
 // NewCOWPageTable constructs a new copy-on-write page table manager.

@@ -492,3 +492,65 @@ func (c *cudaBackend) Qwen4MoePLEDilatedConvAddBatchPtrs(streams, gv, convIn, co
 	}
 	return nil
 }
+
+func (c *cudaBackend) Qwen4MoeBatchGraphReset() {
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	C.fcuda_qwen4moe_batch_graph_reset()
+}
+
+func (c *cudaBackend) Qwen4MoeBatchGraphBeginCapture(B int, curPos, posT, posH, posW []int32) error {
+	if B < 2 || len(curPos) < B || len(posT) < B || len(posH) < B || len(posW) < B {
+		return fmt.Errorf("cuda qwen4moe batch_graph_begin_capture: invalid batch B=%d", B)
+	}
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	rc := int(C.fcuda_qwen4moe_batch_graph_begin_capture(
+		C.int(B),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(curPos))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posT))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posH))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posW))),
+	))
+	runtime.KeepAlive(curPos)
+	runtime.KeepAlive(posT)
+	runtime.KeepAlive(posH)
+	runtime.KeepAlive(posW)
+	if rc != 0 {
+		return fmt.Errorf("cuda qwen4moe batch_graph_begin_capture: status %d", rc)
+	}
+	return nil
+}
+
+func (c *cudaBackend) Qwen4MoeBatchGraphEndCapture() error {
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	rc := int(C.fcuda_qwen4moe_batch_graph_end_capture())
+	if rc != 0 {
+		return fmt.Errorf("cuda qwen4moe batch_graph_end_capture: status %d", rc)
+	}
+	return nil
+}
+
+func (c *cudaBackend) Qwen4MoeBatchGraphLaunch(B int, curPos, posT, posH, posW []int32) error {
+	if B < 2 || len(curPos) < B || len(posT) < B || len(posH) < B || len(posW) < B {
+		return fmt.Errorf("cuda qwen4moe batch_graph_launch: invalid batch B=%d", B)
+	}
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+	rc := int(C.fcuda_qwen4moe_batch_graph_launch(
+		C.int(B),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(curPos))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posT))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posH))),
+		(*C.int)(unsafe.Pointer(unsafe.SliceData(posW))),
+	))
+	runtime.KeepAlive(curPos)
+	runtime.KeepAlive(posT)
+	runtime.KeepAlive(posH)
+	runtime.KeepAlive(posW)
+	if rc != 0 {
+		return fmt.Errorf("cuda qwen4moe batch_graph_launch: status %d", rc)
+	}
+	return nil
+}

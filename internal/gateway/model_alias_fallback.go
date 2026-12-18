@@ -68,6 +68,9 @@ func (s *Server) canonicalServedAlias(id string) string {
 	if served := strings.TrimSpace(s.model); served != "" && strings.EqualFold(id, served) {
 		return served
 	}
+	if physical, _, matched := s.ResolveModelAlias(id); matched {
+		return physical
+	}
 	if s.roster != nil {
 		for _, b := range s.roster.Bindings {
 			if served := strings.TrimSpace(b.Model); served != "" && strings.EqualFold(id, served) {
@@ -176,6 +179,18 @@ func (s *Server) normalizeAnthropicRequestModel(w http.ResponseWriter, req *agen
 		return true
 	}
 	requested := strings.TrimSpace(req.Model)
+	if s != nil && requested != "" {
+		if physical, alias, matched := s.ResolveModelAlias(requested); matched {
+			req.Model = physical
+			w.Header().Set(HeaderModelAlias, alias+" -> "+physical)
+			if len(req.Raw) > 0 {
+				if out, spliced := spliceAnthropicModel(req.Raw, physical); spliced {
+					req.Raw = out
+				}
+			}
+			requested = physical
+		}
+	}
 	if s != nil && (len(s.anthropicModelTiers) > 0 || s.strictAnthropicModelMap) {
 		target, tier, ok := ResolveAnthropicModelTier(requested, s.anthropicModelTiers)
 		if !ok {

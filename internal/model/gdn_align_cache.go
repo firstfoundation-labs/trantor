@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"firstfoundation.si/trantor/internal/cachelayout"
 )
 
 type RecurrentStateSlab struct {
@@ -13,6 +15,9 @@ type RecurrentStateSlab struct {
 	Layers     []GDNLayerState `json:"layers,omitempty"`
 	SizeBytes  int64           `json:"size_bytes"`
 	IsFrozen   bool            `json:"is_frozen"`
+
+	pool   *cachelayout.GDNStatePool
+	handle cachelayout.GDNStateHandle
 }
 
 // computeSlabSizeBytes calculates total memory footprint in bytes for token IDs and layer states.
@@ -23,6 +28,30 @@ func computeSlabSizeBytes(tokenIDs []int, layers []GDNLayerState) int64 {
 		size += int64((len(l.Conv) + len(l.Recurrent)) * 4)
 	}
 	return size
+}
+
+func newPooledRecurrentStateSlab(blockIndex int, tokenCount int, tokenIDs []int, pool *cachelayout.GDNStatePool, handle cachelayout.GDNStateHandle) *RecurrentStateSlab {
+	var layers []GDNLayerState
+	if pool != nil && handle.IsValid() {
+		if views, err := pool.ReadView(handle); err == nil {
+			layers = gdnViewsToLayers(views)
+		}
+	}
+	var sizeBytes int64
+	sizeBytes += int64(len(tokenIDs) * 8)
+	if pool != nil && handle.IsValid() {
+		sizeBytes += pool.ByteSize(handle)
+	}
+	return &RecurrentStateSlab{
+		BlockIndex: blockIndex,
+		TokenCount: tokenCount,
+		TokenIDs:   tokenIDs,
+		Layers:     layers,
+		SizeBytes:  sizeBytes,
+		IsFrozen:   false,
+		pool:       pool,
+		handle:     handle,
+	}
 }
 
 // NewRecurrentStateSlab constructs a new RecurrentStateSlab with cloned layers and token IDs.
@@ -42,6 +71,124 @@ func NewRecurrentStateSlab(blockIndex int, tokenCount int, tokenIDs []int, layer
 	}
 }
 
+// Handle returns the underlying pooled GDNStateHandle, or InvalidGDNStateHandle if unpooled.
+func (s *RecurrentStateSlab) Handle() cachelayout.GDNStateHandle {
+	if s == nil {
+		return cachelayout.InvalidGDNStateHandle
+	}
+	return s.handle
+}
+
+// Pool returns the backing GDNStatePool, or nil if unpooled.
+func (s *RecurrentStateSlab) Pool() *cachelayout.GDNStatePool {
+	if s == nil {
+		return nil
+	}
+	return s.pool
+}
+
+// RefCount returns the active reference count of the underlying pooled state slot (1 if unpooled).
+func (s *RecurrentStateSlab) RefCount() int32 {
+	if s == nil {
+		return 0
+	}
+	if s.pool != nil && s.handle.IsValid() {
+		return s.pool.RefCount(s.handle)
+	}
+	return 1
+}
+
+// Fork performs an O(1) zero-copy CoW fork of the slab when backed by a GDNStatePool.
+// Zero tensor bytes are copied; both slabs share the same physical slot until mutated via MutateLayer/EnsureWritable.
+func (s *RecurrentStateSlab) Fork() *RecurrentStateSlab {
+	if s == nil {
+		return nil
+	}
+	if s.pool != nil && s.handle.IsValid() {
+		forkedHandle, err := s.pool.Fork(s.handle)
+		if err == nil {
+			return &RecurrentStateSlab{
+				BlockIndex: s.BlockIndex,
+				TokenCount: s.TokenCount,
+				TokenIDs:   s.TokenIDs,
+				Layers:     s.Layers,
+				SizeBytes:  s.SizeBytes,
+				IsFrozen:   s.IsFrozen,
+				pool:       s.pool,
+				handle:     forkedHandle,
+			}
+		}
+	}
+	return s.Clone()
+}
+
+// EnsureWritable ensures this slab owns a unique (refcount == 1) pooled slot, triggering CoW materialization if shared.
+func (s *RecurrentStateSlab) EnsureWritable() (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	if s.pool != nil && s.handle.IsValid() {
+		newHandle, copied, err := s.pool.EnsureWritable(s.handle)
+		if err != nil {
+			return false, err
+		}
+		if copied {
+			s.handle = newHandle
+			if views, rerr := s.pool.ReadView(newHandle); rerr == nil {
+				s.Layers = gdnViewsToLayers(views)
+			}
+		}
+		s.IsFrozen = false
+		return copied, nil
+	}
+	s.IsFrozen = false
+	return false, nil
+}
+
+// MutateLayer mutates the specified layer's conv and recurrent tensors, materializing a private CoW
+// copy first if the slab's pooled slot is shared (refcount > 1).
+func (s *RecurrentStateSlab) MutateLayer(layer int, fn func(conv, recurrent []float32)) (bool, error) {
+	if s == nil {
+		return false, cachelayout.ErrInvalidGDNHandle
+	}
+	if s.pool != nil && s.handle.IsValid() {
+		newHandle, copied, err := s.pool.MutateLayer(s.handle, layer, fn)
+		if copied && newHandle.IsValid() {
+			s.handle = newHandle
+			if views, rerr := s.pool.ReadView(newHandle); rerr == nil {
+				s.Layers = gdnViewsToLayers(views)
+			}
+		}
+		if err != nil {
+			return copied, err
+		}
+		s.IsFrozen = false
+		return copied, nil
+	}
+	for i := range s.Layers {
+		if s.Layers[i].Layer == layer {
+			if fn != nil {
+				fn(s.Layers[i].Conv, s.Layers[i].Recurrent)
+			}
+			s.IsFrozen = false
+			return false, nil
+		}
+	}
+	return false, cachelayout.ErrGDNLayerNotFound
+}
+
+// Release decrements the refcount on the slab's pooled state slot if pooled.
+func (s *RecurrentStateSlab) Release() error {
+	if s == nil || s.pool == nil || !s.handle.IsValid() {
+		return nil
+	}
+	h := s.handle
+	s.handle = cachelayout.InvalidGDNStateHandle
+	s.Layers = nil
+	_, err := s.pool.Release(h)
+	return err
+}
+
 // Clone creates an independent deep copy of the recurrent state slab.
 func (s *RecurrentStateSlab) Clone() *RecurrentStateSlab {
 	if s == nil {
@@ -51,11 +198,19 @@ func (s *RecurrentStateSlab) Clone() *RecurrentStateSlab {
 	if len(s.TokenIDs) > 0 {
 		tokCopy = append([]int(nil), s.TokenIDs...)
 	}
+	var layers []GDNLayerState
+	if s.pool != nil && s.handle.IsValid() {
+		if clonedViews, err := s.pool.CloneLayers(s.handle); err == nil {
+			layers = gdnViewsToLayers(clonedViews)
+		}
+	} else {
+		layers = cloneSidecar(s.Layers)
+	}
 	return &RecurrentStateSlab{
 		BlockIndex: s.BlockIndex,
 		TokenCount: s.TokenCount,
 		TokenIDs:   tokCopy,
-		Layers:     cloneSidecar(s.Layers),
+		Layers:     layers,
 		SizeBytes:  s.SizeBytes,
 		IsFrozen:   s.IsFrozen,
 	}
@@ -73,6 +228,11 @@ func (s *RecurrentStateSlab) ToSidecar() []GDNLayerState {
 	if s == nil {
 		return nil
 	}
+	if s.pool != nil && s.handle.IsValid() {
+		if clonedViews, err := s.pool.CloneLayers(s.handle); err == nil {
+			return gdnViewsToLayers(clonedViews)
+		}
+	}
 	return cloneSidecar(s.Layers)
 }
 
@@ -88,10 +248,11 @@ type AlignStateStats struct {
 type AlignStateManager struct {
 	mu           sync.RWMutex
 	blockSize    int
+	pool         *cachelayout.GDNStatePool
 	slabs        map[int]*RecurrentStateSlab
 	tokenCount   int
 	tokenIDs     []int
-	activeLayers []GDNLayerState
+	activeHandle cachelayout.GDNStateHandle
 }
 
 // NewAlignStateManager creates a manager with the specified block size (default 16 if <= 0).
@@ -101,8 +262,23 @@ func NewAlignStateManager(blockSize int) *AlignStateManager {
 	}
 	return &AlignStateManager{
 		blockSize: blockSize,
+		pool:      cachelayout.NewGDNStatePool(),
 		slabs:     make(map[int]*RecurrentStateSlab),
 	}
+}
+
+func (m *AlignStateManager) ensurePoolLocked() *cachelayout.GDNStatePool {
+	if m.pool == nil {
+		m.pool = cachelayout.NewGDNStatePool()
+	}
+	return m.pool
+}
+
+// Pool returns the indexed zero-copy GDNStatePool backing this manager.
+func (m *AlignStateManager) Pool() *cachelayout.GDNStatePool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ensurePoolLocked()
 }
 
 // BlockSize returns the configured block size in tokens.
@@ -123,7 +299,14 @@ func (m *AlignStateManager) TokenCount() int {
 func (m *AlignStateManager) ActiveLayers() []GDNLayerState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return cloneSidecar(m.activeLayers)
+	if m.pool == nil || !m.activeHandle.IsValid() {
+		return nil
+	}
+	views, err := m.pool.CloneLayers(m.activeHandle)
+	if err != nil {
+		return nil
+	}
+	return gdnViewsToLayers(views)
 }
 
 func (m *AlignStateManager) Step(tokensDelta int, currentLayers []GDNLayerState, tokenIDs []int) (checkpointed bool, blockIdx int, err error) {
@@ -147,6 +330,9 @@ func (m *AlignStateManager) Step(tokensDelta int, currentLayers []GDNLayerState,
 		m.tokenIDs = append([]int(nil), tokenIDs...)
 	}
 
+	pool := m.ensurePoolLocked()
+	views := layersToGDNViews(currentLayers)
+
 	if T > 0 && T%m.blockSize == 0 {
 		B := (T / m.blockSize) - 1
 		var slabToks []int
@@ -156,20 +342,43 @@ func (m *AlignStateManager) Step(tokensDelta int, currentLayers []GDNLayerState,
 			slabToks = append([]int(nil), tokenIDs...)
 		}
 
-		slab := NewRecurrentStateSlab(B, T, slabToks, currentLayers)
+		slabHandle := pool.Alloc(views)
+		slab := newPooledRecurrentStateSlab(B, T, slabToks, pool, slabHandle)
 		slab.Freeze()
+		if old, exists := m.slabs[B]; exists && old != nil {
+			_ = old.Release()
+		}
 		m.slabs[B] = slab
 
-		// Copy-forward: active state gets an independent mutable deep copy ready for block B+1.
-		m.activeLayers = slab.ToSidecar()
+		// Zero-copy CoW handoff: active state forks the frozen checkpoint handle (0 bytes copied).
+		// On the next non-boundary write, WriteLayers triggers CoW materialization automatically.
+		if m.activeHandle.IsValid() {
+			_, _ = pool.Release(m.activeHandle)
+		}
+		if forkedActive, ferr := pool.Fork(slabHandle); ferr == nil {
+			m.activeHandle = forkedActive
+		} else {
+			m.activeHandle = pool.Alloc(views)
+		}
 		return true, B, nil
 	}
 
-	m.activeLayers = cloneSidecar(currentLayers)
+	if m.activeHandle.IsValid() {
+		updated, _, werr := pool.WriteLayers(m.activeHandle, views)
+		if werr == nil {
+			m.activeHandle = updated
+		} else {
+			m.activeHandle = pool.Alloc(views)
+		}
+	} else {
+		m.activeHandle = pool.Alloc(views)
+	}
 	return false, -1, nil
 }
 
 // CheckpointBlock explicitly checkpoints a block with specified index, tokens, token IDs, and layers.
+// The returned slab is owned by the manager; callers must not call Release or mutate it directly
+// (use GetSlab to obtain an independent CoW-forked slab).
 func (m *AlignStateManager) CheckpointBlock(blockIndex int, tokenCount int, tokenIDs []int, layers []GDNLayerState) (*RecurrentStateSlab, error) {
 	if blockIndex < 0 {
 		return nil, fmt.Errorf("model: invalid block index %d", blockIndex)
@@ -184,8 +393,14 @@ func (m *AlignStateManager) CheckpointBlock(blockIndex int, tokenCount int, toke
 	if len(tokenIDs) > 0 {
 		tokCopy = append([]int(nil), tokenIDs...)
 	}
-	slab := NewRecurrentStateSlab(blockIndex, tokenCount, tokCopy, layers)
+	pool := m.ensurePoolLocked()
+	views := layersToGDNViews(layers)
+	slabHandle := pool.Alloc(views)
+	slab := newPooledRecurrentStateSlab(blockIndex, tokenCount, tokCopy, pool, slabHandle)
 	slab.Freeze()
+	if old, exists := m.slabs[blockIndex]; exists && old != nil {
+		_ = old.Release()
+	}
 	m.slabs[blockIndex] = slab
 
 	if tokenCount > m.tokenCount {
@@ -194,7 +409,14 @@ func (m *AlignStateManager) CheckpointBlock(blockIndex int, tokenCount int, toke
 			m.tokenIDs = append([]int(nil), tokCopy...)
 		}
 	}
-	m.activeLayers = slab.ToSidecar()
+	if m.activeHandle.IsValid() {
+		_, _ = pool.Release(m.activeHandle)
+	}
+	if forkedActive, ferr := pool.Fork(slabHandle); ferr == nil {
+		m.activeHandle = forkedActive
+	} else {
+		m.activeHandle = pool.Alloc(views)
+	}
 	return slab, nil
 }
 
@@ -206,7 +428,7 @@ func (m *AlignStateManager) HasCheckpoint(blockIndex int) bool {
 	return ok
 }
 
-// GetSlab returns an independent deep copy of the checkpoint slab for the block index in O(1) time.
+// GetSlab returns an O(1) zero-copy CoW-forked view of the checkpoint slab for the block index.
 func (m *AlignStateManager) GetSlab(blockIndex int) (*RecurrentStateSlab, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -214,7 +436,23 @@ func (m *AlignStateManager) GetSlab(blockIndex int) (*RecurrentStateSlab, bool) 
 	if !ok {
 		return nil, false
 	}
-	return slab.Clone(), true
+	return slab.Fork(), true
+}
+
+// Release frees all pooled checkpoint handles and active state held by this manager.
+func (m *AlignStateManager) Release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for idx, slab := range m.slabs {
+		if slab != nil {
+			_ = slab.Release()
+		}
+		delete(m.slabs, idx)
+	}
+	if m.pool != nil && m.activeHandle.IsValid() {
+		_, _ = m.pool.Release(m.activeHandle)
+		m.activeHandle = cachelayout.InvalidGDNStateHandle
+	}
 }
 
 // RestoreAtTokens returns a deep copy of the recurrent layers checkpointed at tokenCount.
@@ -267,6 +505,7 @@ func (m *AlignStateManager) Stats() AlignStateStats {
 type AlignRadixTree struct {
 	mu        sync.RWMutex
 	blockSize int
+	pool      *cachelayout.GDNStatePool
 	root      *alignRadixNode
 }
 
@@ -283,10 +522,25 @@ func NewAlignRadixTree(blockSize int) *AlignRadixTree {
 	}
 	return &AlignRadixTree{
 		blockSize: blockSize,
+		pool:      cachelayout.NewGDNStatePool(),
 		root: &alignRadixNode{
 			children: make(map[string]*alignRadixNode),
 		},
 	}
+}
+
+func (r *AlignRadixTree) ensurePoolLocked() *cachelayout.GDNStatePool {
+	if r.pool == nil {
+		r.pool = cachelayout.NewGDNStatePool()
+	}
+	return r.pool
+}
+
+// Pool returns the indexed zero-copy GDNStatePool backing this radix tree.
+func (r *AlignRadixTree) Pool() *cachelayout.GDNStatePool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ensurePoolLocked()
 }
 
 // BlockSize returns the configured block size in tokens.
@@ -310,6 +564,24 @@ func encodeBlockKey(tokens []int) string {
 		b[i*8+7] = byte(u >> 56)
 	}
 	return string(b)
+}
+
+func (r *AlignRadixTree) retainSlabLocked(slab *RecurrentStateSlab) *RecurrentStateSlab {
+	if slab == nil {
+		return nil
+	}
+	if slab.pool != nil && slab.handle.IsValid() {
+		return slab.Fork()
+	}
+	pool := r.ensurePoolLocked()
+	h := pool.Alloc(layersToGDNViews(slab.Layers))
+	var tokCopy []int
+	if len(slab.TokenIDs) > 0 {
+		tokCopy = append([]int(nil), slab.TokenIDs...)
+	}
+	pooled := newPooledRecurrentStateSlab(slab.BlockIndex, slab.TokenCount, tokCopy, pool, h)
+	pooled.IsFrozen = slab.IsFrozen
+	return pooled
 }
 
 // InsertSequence inserts a block-aligned token sequence and its corresponding recurrent slabs into the radix tree.
@@ -341,18 +613,22 @@ func (r *AlignRadixTree) InsertSequence(tokenIDs []int, slabs []*RecurrentStateS
 		if !ok {
 			child = &alignRadixNode{
 				tokens:   append([]int(nil), toks...),
-				slab:     slab.Clone(),
+				slab:     r.retainSlabLocked(slab),
 				children: make(map[string]*alignRadixNode),
 			}
 			curr.children[key] = child
 		} else {
-			child.slab = slab.Clone()
+			if child.slab != nil {
+				_ = child.slab.Release()
+			}
+			child.slab = r.retainSlabLocked(slab)
 		}
 		curr = child
 	}
 	return nil
 }
 
+// MatchLongestPrefix finds the deepest matching prefix block and returns an O(1) zero-copy CoW-forked slab.
 func (r *AlignRadixTree) MatchLongestPrefix(tokenIDs []int) (matchedBlocks int, matchedTokens int, slab *RecurrentStateSlab) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -379,5 +655,26 @@ func (r *AlignRadixTree) MatchLongestPrefix(tokenIDs []int) (matchedBlocks int, 
 		curr = child
 	}
 
-	return matched, matched * r.blockSize, lastSlab.Clone()
+	return matched, matched * r.blockSize, lastSlab.Fork()
+}
+
+// Release frees all pooled slab handles stored in the radix tree.
+func (r *AlignRadixTree) Release() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.root == nil {
+		return
+	}
+	var releaseNode func(n *alignRadixNode)
+	releaseNode = func(n *alignRadixNode) {
+		if n.slab != nil {
+			_ = n.slab.Release()
+			n.slab = nil
+		}
+		for k, child := range n.children {
+			releaseNode(child)
+			delete(n.children, k)
+		}
+	}
+	releaseNode(r.root)
 }

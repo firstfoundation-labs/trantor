@@ -2,7 +2,11 @@
 
 package compute
 
-/* #include "cuda_backend.h" */
+/*
+#include "cuda_backend.h"
+extern uint64_t fcuda_hotreload_replay_launches(int slot);
+extern uint64_t fcuda_hotreload_argpack_replay_launches(int slot);
+*/
 import "C"
 
 import (
@@ -10,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,24 +39,87 @@ func init() {
 }
 
 func resolveCUDAHotReloadPTX(ctx context.Context, req CUDAHotReloadRequest, defaultArch string) ([]byte, float64, error) {
-	if strings.TrimSpace(req.PTXBase64) != "" {
-		ptx, err := decodeCUDAHotReloadPTX(req.PTXBase64)
-		return ptx, 0, err
-	}
 	arch := strings.TrimSpace(req.Arch)
 	if arch == "" {
 		arch = defaultArch
 	}
-	ptx, dur, err := CompileCUDAHotReloadPTX(ctx, req.SourcePath, req.SourceCode, arch)
-	return ptx, float64(dur.Microseconds()) / 1000.0, err
+	var img []byte
+	var compileMs float64
+	if strings.TrimSpace(req.PTXBase64) != "" {
+		var err error
+		img, err = decodeCUDAHotReloadPTX(req.PTXBase64)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		ptx, dur, err := CompileCUDAHotReloadPTX(ctx, req.SourcePath, req.SourceCode, arch)
+		if err != nil {
+			return nil, float64(dur.Microseconds()) / 1000.0, err
+		}
+		img = ptx
+		compileMs = float64(dur.Microseconds()) / 1000.0
+	}
+	if !IsELFCubinImage(img) && currentNVJitLinkHook() != nil {
+		t0 := time.Now()
+		art, err := CompileHeaderlessToCubin(ctx, SinglePassCubinRequest{
+			PTX:            img,
+			Entry:          strings.TrimSpace(req.Symbol),
+			SMArch:         arch,
+			MaxRegs:        DefaultHotReloadMaxRegs,
+			MaxSharedBytes: EffectiveHotReloadMaxSharedBytes(req.SharedMemBytes),
+		})
+		compileMs += float64(time.Since(t0).Microseconds()) / 1000.0
+		if err != nil {
+			if !errors.Is(err, ErrNVJitLinkNotRegistered) {
+				return nil, compileMs, err
+			}
+		} else if len(art.Cubin) > 0 {
+			return art.Cubin, compileMs, nil
+		}
+	}
+	return img, compileMs, nil
 }
 
-func loadPTXIntoSlot(slot int, ptx []byte, symbol string, blockDim, sharedMem int) error {
+func runCUDAHotReloadShadowCanary(
+	ctx context.Context,
+	refFn, candFn SlotCanaryRunner,
+	c2Provider TierC2LogitsProvider,
+) (TierC1Report, <-chan TierC2Report, error) {
+	c1, err := RunTierC1MicroCanary(ctx, TierC1Config{
+		Shapes: []int{1, 7, 33, 129, 512},
+	}, refFn, candFn)
+	if err != nil {
+		return c1, nil, err
+	}
+	if c2Provider == nil {
+		return c1, nil, nil
+	}
+	c2Ch := LaunchTierC2KLGateAsync(ctx, TierC2Config{
+		TokenCount: DefaultTierC2TokenCount,
+		MaxMeanKL:  DefaultTierC2MaxMeanKL,
+		MaxTokenKL: DefaultTierC2MaxTokenKL,
+	}, c2Provider)
+	return c1, c2Ch, nil
+}
+
+func runCUDAHotReloadFallbackEscape(ctx context.Context, req FallbackEscapeRequest) (FallbackEscapeResult, error) {
+	return ExecuteIsolatedFallbackEscape(ctx, req)
+}
+
+func loadPTXIntoSlot(slot int, ptx []byte, symbol string, blockDim, sharedMem int) (int, error) {
 	if len(ptx) == 0 {
-		return errors.New("empty ptx image")
+		return sharedMem, errors.New("empty ptx image")
 	}
 	if len(symbol) == 0 || len(symbol) >= 128 {
-		return errors.New("invalid kernel symbol length")
+		return sharedMem, errors.New("invalid kernel symbol length")
+	}
+	report, err := ValidateHotReloadImagePreLoad(ptx, symbol, sharedMem)
+	if err != nil {
+		return sharedMem, fmt.Errorf("pre-load Stage-B cubin 7-vector audit failed: %w", err)
+	}
+	effShared := sharedMem
+	if IsELFCubinImage(ptx) {
+		effShared = ResolveCubinAlignedSharedMemBytes(sharedMem, report, 0, "")
 	}
 	var symBuf [128]C.char
 	for i := 0; i < len(symbol); i++ {
@@ -64,7 +132,7 @@ func loadPTXIntoSlot(slot int, ptx []byte, symbol string, blockDim, sharedMem in
 		C.size_t(len(ptx)),
 		&symBuf[0],
 		C.int(blockDim),
-		C.int(sharedMem),
+		C.int(effShared),
 		&errBuf[0],
 		C.int(len(errBuf)),
 	)
@@ -73,12 +141,31 @@ func loadPTXIntoSlot(slot int, ptx []byte, symbol string, blockDim, sharedMem in
 		if msg == "" {
 			msg = fmt.Sprintf("fcuda_hotreload_load_ptx returned %d", int(rc))
 		}
-		return errors.New(msg)
+		return effShared, errors.New(msg)
 	}
-	C.fcuda_graph_reset()
+	if IsELFCubinImage(ptx) {
+		var localBytes, numRegs, sharedBytes C.int
+		if rc := C.fcuda_hotreload_func_attrs(C.int(slot), &localBytes, &numRegs, &sharedBytes); rc != 0 {
+			_ = C.fcuda_hotreload_unload(C.int(slot))
+			return effShared, fmt.Errorf("compute: post-load fcuda_hotreload_func_attrs failed (rc=%d); unloaded cubin slot", int(rc))
+		}
+		maxShared := EffectiveHotReloadMaxSharedBytes(effShared)
+		if err := CrossCheckPostLoadFuncAttrs(PostLoadFuncAttrs{
+			LocalSizeBytes:  int(localBytes),
+			NumRegs:         int(numRegs),
+			SharedSizeBytes: int(sharedBytes),
+		}, DefaultHotReloadMaxRegs, maxShared); err != nil {
+			_ = C.fcuda_hotreload_unload(C.int(slot))
+			return effShared, err
+		}
+	}
+	if !publishHotReloadEpochRCU(slot, blockDim, effShared) {
+		C.fcuda_graph_reset()
+	}
+	C.fcuda_qwen4moe_graph_reset()
 	setCUDAHotReloadSlotActive(slot, true)
 	atomic.AddUint64(&cudaHRGraphGeneration, 1)
-	return nil
+	return effShared, nil
 }
 
 func ensureCUDADeviceForHotReload() (string, error) {
@@ -95,6 +182,9 @@ func ensureCUDADeviceForHotReload() (string, error) {
 }
 
 func HotReloadCUDAKernel(ctx context.Context, req CUDAHotReloadRequest) (CUDAHotReloadReceipt, error) {
+	if argSlot, opName, ok := parseCUDAHotReloadArgPackSlot(req.Op); ok {
+		return hotReloadCUDAArgPackKernel(ctx, argSlot, opName, req)
+	}
 	slotIdx, opName, err := parseCUDAHotReloadSlot(req.Op)
 	if err != nil {
 		return CUDAHotReloadReceipt{Op: req.Op, Status: "rejected", Reason: err.Error()}, err
@@ -164,7 +254,8 @@ func HotReloadCUDAKernel(ctx context.Context, req CUDAHotReloadRequest) (CUDAHot
 	receipt.BaselineCached = baseCached
 	receipt.BaselineUs = baseUs
 
-	if err := loadPTXIntoSlot(slotIdx, ptx, symbol, blockDim, req.SharedMemBytes); err != nil {
+	effSharedMem, err := loadPTXIntoSlot(slotIdx, ptx, symbol, blockDim, req.SharedMemBytes)
+	if err != nil {
 		receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
 		receipt.Status = "rejected"
 		receipt.Reason = err.Error()
@@ -214,11 +305,13 @@ func HotReloadCUDAKernel(ctx context.Context, req CUDAHotReloadRequest) (CUDAHot
 		ptx:            ptx,
 		symbol:         symbol,
 		blockDim:       blockDim,
-		sharedMemBytes: req.SharedMemBytes,
+		sharedMemBytes: effSharedMem,
 		digest:         digest,
 		nvrtcCompileMs: compileMs,
 	})
-	C.fcuda_graph_reset()
+	if !publishHotReloadEpochRCU(slotIdx, blockDim, effSharedMem) {
+		C.fcuda_graph_reset()
+	}
 	receipt.Generation = newGen
 	receipt.Status = "applied"
 	receipt.Launches = uint64(C.fcuda_hotreload_launches(C.int(slotIdx)))
@@ -242,6 +335,9 @@ type compiledBatchCandidate struct {
 }
 
 func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUDAHotReloadBatchReceipt, error) {
+	if argSlot, opName, ok := parseCUDAHotReloadArgPackSlot(req.Op); ok {
+		return hotReloadCUDAArgPackBatch(ctx, argSlot, opName, req)
+	}
 	totalStart := time.Now()
 	slotIdx, opName, err := parseCUDAHotReloadSlot(req.Op)
 	if err != nil {
@@ -410,7 +506,7 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 		rec.BaselineCached = baseCached
 		rec.BaselineUs = baseUs
 
-		if lErr := loadPTXIntoSlot(slotIdx, c.ptx, c.symbol, c.blockDim, cand.SharedMemBytes); lErr != nil {
+		if _, lErr := loadPTXIntoSlot(slotIdx, c.ptx, c.symbol, c.blockDim, cand.SharedMemBytes); lErr != nil {
 			rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
 			rec.Status = "rejected"
 			rec.Reason = lErr.Error()
@@ -436,8 +532,8 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 			rec.Status = "rejected"
 			rec.Reason = fmt.Sprintf("candidate execution failed: %v", rErr)
 			results[i] = rec
+			_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 			if !req.ContinueOnError {
-				_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 				return CUDAHotReloadBatchReceipt{
 					Op:               opName,
 					WinnerIndex:      -1,
@@ -465,8 +561,8 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 				rec.Status = "rejected"
 				rec.Reason = fmt.Sprintf("parity mismatch: max_abs_diff=%g exceeds tol=%g", maxDiff, tol)
 				results[i] = rec
+				_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 				if !req.ContinueOnError {
-					_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 					return CUDAHotReloadBatchReceipt{
 						Op:               opName,
 						WinnerIndex:      -1,
@@ -488,6 +584,7 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 				rec.Status = "rolled_back"
 				rec.Reason = fmt.Sprintf("performance regression: speedup_x=%.4f below threshold %.4f", rec.SpeedupX, 1.0-regTol/100.0)
 				results[i] = rec
+				_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 				continue
 			}
 		}
@@ -519,7 +616,8 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 	winCand := req.Candidates[winnerIdx]
 	winComp := compiled[winnerIdx]
 	winLaunches := results[winnerIdx].Launches
-	if err := loadPTXIntoSlot(slotIdx, winComp.ptx, winComp.symbol, winComp.blockDim, winCand.SharedMemBytes); err != nil {
+	winEffSharedMem, err := loadPTXIntoSlot(slotIdx, winComp.ptx, winComp.symbol, winComp.blockDim, winCand.SharedMemBytes)
+	if err != nil {
 		_ = restoreCUDAHotReloadSlotLocked(slotIdx, prev)
 		batchReceipt.WinnerIndex = -1
 		batchReceipt.TotalWallMs = float64(time.Since(totalStart).Microseconds()) / 1000.0
@@ -531,7 +629,7 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 		ptx:            winComp.ptx,
 		symbol:         winComp.symbol,
 		blockDim:       winComp.blockDim,
-		sharedMemBytes: winCand.SharedMemBytes,
+		sharedMemBytes: winEffSharedMem,
 		digest:         winComp.digest,
 		nvrtcCompileMs: winComp.compileMs,
 	})
@@ -544,6 +642,9 @@ func HotReloadCUDABatch(ctx context.Context, req CUDAHotReloadBatchRequest) (CUD
 }
 
 func RollbackCUDAKernel(_ context.Context, op string, targetGen int) (CUDAHotReloadReceipt, error) {
+	if argSlot, opName, ok := parseCUDAHotReloadArgPackSlot(op); ok {
+		return rollbackCUDAArgPackKernel(argSlot, opName, targetGen)
+	}
 	slotIdx, opName, err := parseCUDAHotReloadSlot(op)
 	if err != nil {
 		return CUDAHotReloadReceipt{Op: op, Status: "rejected", Reason: err.Error()}, err
@@ -589,7 +690,9 @@ func RollbackCUDAKernel(_ context.Context, op string, targetGen int) (CUDAHotRel
 	if err := restoreCUDAHotReloadSlotLocked(slotIdx, target); err != nil {
 		return CUDAHotReloadReceipt{Op: opName, Generation: curr.generation, Status: "rejected", Reason: err.Error()}, err
 	}
-	C.fcuda_graph_reset()
+	if !publishHotReloadEpochRCU(slotIdx, target.blockDim, target.sharedMemBytes) {
+		C.fcuda_graph_reset()
+	}
 	slotState.history = slotState.history[:targetIdx+1]
 	slotState.pruneBaselinesAfter(target.generation)
 	return CUDAHotReloadReceipt{
@@ -613,6 +716,10 @@ func CUDAHotReloadStatus() (bool, []CUDAHotReloadSlotStatus) {
 		curr := s.history[len(s.history)-1]
 		s.mu.Unlock()
 		launches := uint64(C.fcuda_hotreload_launches(C.int(idx)))
+		replayLaunches := uint64(C.fcuda_hotreload_replay_launches(C.int(idx)))
+		if replayLaunches < launches {
+			replayLaunches = launches
+		}
 		symbol := curr.symbol
 		gen := curr.generation
 		digest := curr.digest
@@ -626,6 +733,9 @@ func CUDAHotReloadStatus() (bool, []CUDAHotReloadSlotStatus) {
 				if slotSt.Launches > launches {
 					launches = slotSt.Launches
 				}
+				if launches > replayLaunches {
+					replayLaunches = launches
+				}
 			}
 		}
 		st := CUDAHotReloadSlotStatus{
@@ -638,7 +748,7 @@ func CUDAHotReloadStatus() (bool, []CUDAHotReloadSlotStatus) {
 			BlockDim:              blockDim,
 			NVRTCCompileMs:        curr.nvrtcCompileMs,
 			Launches:              launches,
-			LiveDecodeLaunches:    launches,
+			LiveDecodeLaunches:    replayLaunches,
 		}
 		if spec, ok := hotReloadSlotSpec(idx); ok {
 			st.ModelFamilies = spec.ModelFamilies
@@ -654,12 +764,1533 @@ func restoreCUDAHotReloadSlotLocked(slot int, entry cudaHRSlotEntry) error {
 		if rc := C.fcuda_hotreload_unload(C.int(slot)); rc != 0 {
 			return fmt.Errorf("fcuda_hotreload_unload returned %d", int(rc))
 		}
-		C.fcuda_graph_reset()
+		if !publishHotReloadEpochRCU(slot, 0, 0) {
+			C.fcuda_graph_reset()
+		}
+		C.fcuda_qwen4moe_graph_reset()
 		setCUDAHotReloadSlotActive(slot, false)
 		atomic.AddUint64(&cudaHRGraphGeneration, 1)
 		return nil
 	}
-	return loadPTXIntoSlot(slot, entry.ptx, entry.symbol, entry.blockDim, entry.sharedMemBytes)
+	_, err := loadPTXIntoSlot(slot, entry.ptx, entry.symbol, entry.blockDim, entry.sharedMemBytes)
+	return err
+}
+
+func loadArgPackPTXIntoSlot(slot int, ptx []byte, symbol string, blockDim, sharedMem int) (int, error) {
+	if len(ptx) == 0 {
+		return sharedMem, errors.New("empty ptx image")
+	}
+	if len(symbol) == 0 || len(symbol) >= 128 {
+		return sharedMem, errors.New("invalid kernel symbol length")
+	}
+	report, err := ValidateHotReloadImagePreLoad(ptx, symbol, sharedMem)
+	if err != nil {
+		return sharedMem, fmt.Errorf("pre-load Stage-B cubin 7-vector audit failed: %w", err)
+	}
+	effShared := sharedMem
+	if IsELFCubinImage(ptx) {
+		effShared = ResolveCubinAlignedSharedMemBytes(sharedMem, report, 0, "")
+	}
+	var symBuf [128]C.char
+	for i := 0; i < len(symbol); i++ {
+		symBuf[i] = C.char(symbol[i])
+	}
+	var errBuf [512]C.char
+	rc := C.fcuda_hotreload_argpack_load(
+		C.int(slot),
+		unsafe.Pointer(&ptx[0]),
+		C.size_t(len(ptx)),
+		&symBuf[0],
+		C.int(blockDim),
+		C.int(effShared),
+		&errBuf[0],
+		C.int(len(errBuf)),
+	)
+	if rc != 0 {
+		msg := strings.TrimSpace(C.GoString(&errBuf[0]))
+		if msg == "" {
+			msg = fmt.Sprintf("fcuda_hotreload_argpack_load returned %d", int(rc))
+		}
+		return effShared, errors.New(msg)
+	}
+	if !publishHotReloadEpochRCU(cudaHRArgPackBase+slot, blockDim, effShared) {
+		C.fcuda_graph_reset()
+	}
+	C.fcuda_qwen4moe_graph_reset()
+	atomic.AddUint64(&cudaHRGraphGeneration, 1)
+	return effShared, nil
+}
+
+func CUDAHotReloadArgPackStatus() (bool, []CUDAHotReloadSlotStatus) {
+	avail := C.fcuda_hotreload_available() != 0
+	activeGraphGen := atomic.LoadUint64(&cudaHRGraphGeneration)
+	out := make([]CUDAHotReloadSlotStatus, 0, len(cudaHRArgPackOpNames))
+	for idx, name := range cudaHRArgPackOpNames {
+		s := &cudaHRArgPackSlots[idx]
+		s.mu.Lock()
+		curr := s.history[len(s.history)-1]
+		s.mu.Unlock()
+		launches := uint64(C.fcuda_hotreload_argpack_launches(C.int(idx)))
+		replayLaunches := uint64(C.fcuda_hotreload_argpack_replay_launches(C.int(idx)))
+		if replayLaunches < launches {
+			replayLaunches = launches
+		}
+		out = append(out, CUDAHotReloadSlotStatus{
+			Op:                    name,
+			Active:                C.fcuda_hotreload_argpack_active(C.int(idx)) != 0,
+			Symbol:                curr.symbol,
+			Generation:            curr.generation,
+			ActiveGraphGeneration: activeGraphGen,
+			ArtifactDigest:        curr.digest,
+			BlockDim:              curr.blockDim,
+			NVRTCCompileMs:        curr.nvrtcCompileMs,
+			Launches:              launches,
+			LiveDecodeLaunches:    replayLaunches,
+			ModelFamilies:         []string{"qwen4moe"},
+			WitnessScope:          "argpack",
+		})
+	}
+	return avail, out
+}
+
+func restoreCUDAHotReloadArgPackSlotLocked(slot int, entry cudaHRSlotEntry) error {
+	if entry.generation == 0 || len(entry.ptx) == 0 {
+		if rc := C.fcuda_hotreload_argpack_unload(C.int(slot)); rc != 0 {
+			return fmt.Errorf("fcuda_hotreload_argpack_unload returned %d", int(rc))
+		}
+		if !publishHotReloadEpochRCU(cudaHRArgPackBase+slot, 0, 0) {
+			C.fcuda_graph_reset()
+		}
+		C.fcuda_qwen4moe_graph_reset()
+		atomic.AddUint64(&cudaHRGraphGeneration, 1)
+		return nil
+	}
+	_, err := loadArgPackPTXIntoSlot(slot, entry.ptx, entry.symbol, entry.blockDim, entry.sharedMemBytes)
+	return err
+}
+
+func hotReloadCUDAArgPackKernel(ctx context.Context, slotIdx int, opName string, req CUDAHotReloadRequest) (CUDAHotReloadReceipt, error) {
+	if C.fcuda_hotreload_available() == 0 {
+		err := errors.New("cuda driver API (libcuda.so.1) unavailable for hot reload")
+		return CUDAHotReloadReceipt{Op: opName, Status: "rejected", Reason: err.Error()}, err
+	}
+	defaultArch, err := ensureCUDADeviceForHotReload()
+	if err != nil {
+		return CUDAHotReloadReceipt{Op: opName, Status: "rejected", Reason: err.Error()}, err
+	}
+
+	symbol := strings.TrimSpace(req.Symbol)
+	if symbol == "" {
+		symbol = defaultCUDAHotReloadSymbol(opName)
+	}
+	blockDim := argPackBlockDimOrDefault(req)
+	ptx, compileMs, err := resolveCUDAHotReloadPTX(ctx, req, defaultArch)
+	if err != nil {
+		return CUDAHotReloadReceipt{
+			Op:        opName,
+			Symbol:    symbol,
+			Status:    "rejected",
+			CompileMs: compileMs,
+			Reason:    err.Error(),
+		}, err
+	}
+	targetArch := strings.TrimSpace(req.Arch)
+	if targetArch == "" {
+		targetArch = defaultArch
+	}
+	if err := verifyArgPackSlotImage(ptx, symbol, targetArch); err != nil {
+		return CUDAHotReloadReceipt{
+			Op:        opName,
+			Symbol:    symbol,
+			Status:    "rejected",
+			CompileMs: compileMs,
+			Reason:    err.Error(),
+		}, err
+	}
+	digest := sha256Digest(ptx)
+
+	slotState := &cudaHRArgPackSlots[slotIdx]
+	slotState.mu.Lock()
+	defer slotState.mu.Unlock()
+
+	prev := slotState.history[len(slotState.history)-1]
+	newGen := prev.generation + 1
+
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+
+	parityChecked := req.parityEnabled()
+	tol := req.parityTolerance()
+	iters := req.benchmarkItersOrDefault()
+
+	receipt := CUDAHotReloadReceipt{
+		Op:                 opName,
+		Symbol:             symbol,
+		Generation:         prev.generation,
+		PreviousGeneration: prev.generation,
+		ArtifactDigest:     digest,
+		CompileMs:          compileMs,
+		ParityChecked:      parityChecked,
+		ParityPassed:       !parityChecked,
+	}
+
+	benchFn := func(it int) ([]float32, float64, error) {
+		return runCUDAHotReloadArgPackBench(slotIdx, it)
+	}
+
+	evalStart := time.Now()
+	baseOut, baseUs, baseCached, err := getOrRunBaselineWithBench(slotState, prev, iters, benchFn)
+	if err != nil {
+		receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+		receipt.Status = "rejected"
+		receipt.Reason = fmt.Sprintf("baseline execution failed: %v", err)
+		return receipt, err
+	}
+	receipt.BaselineCached = baseCached
+	receipt.BaselineUs = baseUs
+
+	effSharedMem, err := loadArgPackPTXIntoSlot(slotIdx, ptx, symbol, blockDim, req.SharedMemBytes)
+	if err != nil {
+		receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+		receipt.Status = "rejected"
+		receipt.Reason = err.Error()
+		return receipt, err
+	}
+
+	candOut, candUs, err := runCUDAHotReloadArgPackBench(slotIdx, iters)
+	if err != nil {
+		_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+		receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+		receipt.Status = "rejected"
+		receipt.Reason = fmt.Sprintf("candidate execution failed: %v", err)
+		return receipt, err
+	}
+	receipt.SwappedUs = candUs
+	if candUs > 0 {
+		receipt.SpeedupX = baseUs / candUs
+	}
+
+	if parityChecked {
+		maxDiff, ok := compareFloatSlices(baseOut, candOut, tol)
+		receipt.MaxAbsDiff = maxDiff
+		receipt.ParityPassed = ok
+		if !ok {
+			_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+			receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+			receipt.Status = "rejected"
+			receipt.Reason = fmt.Sprintf("parity mismatch: max_abs_diff=%g exceeds tol=%g", maxDiff, tol)
+			return receipt, errors.New(receipt.Reason)
+		}
+	}
+
+	if req.RollbackOnRegression && receipt.SpeedupX > 0 {
+		regTol := req.regressionTolerancePct()
+		if receipt.SpeedupX < 1.0-regTol/100.0 {
+			_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+			receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+			receipt.Status = "rolled_back"
+			receipt.Reason = fmt.Sprintf("performance regression: speedup_x=%.4f below threshold %.4f", receipt.SpeedupX, 1.0-regTol/100.0)
+			return receipt, errors.New(receipt.Reason)
+		}
+	}
+
+	receipt.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+	slotState.history = append(slotState.history, cudaHRSlotEntry{
+		generation:     newGen,
+		ptx:            ptx,
+		symbol:         symbol,
+		blockDim:       blockDim,
+		sharedMemBytes: effSharedMem,
+		digest:         digest,
+		nvrtcCompileMs: compileMs,
+	})
+	receipt.Generation = newGen
+	receipt.Status = "applied"
+	receipt.Launches = uint64(C.fcuda_hotreload_argpack_launches(C.int(slotIdx)))
+	C.fcuda_hotreload_argpack_reset_launches(C.int(slotIdx))
+	return receipt, nil
+}
+
+func hotReloadCUDAArgPackBatch(ctx context.Context, slotIdx int, opName string, req CUDAHotReloadBatchRequest) (CUDAHotReloadBatchReceipt, error) {
+	totalStart := time.Now()
+	if len(req.Candidates) == 0 {
+		return CUDAHotReloadBatchReceipt{Op: opName, WinnerIndex: -1}, errors.New("at least one candidate is required")
+	}
+	if C.fcuda_hotreload_available() == 0 {
+		return CUDAHotReloadBatchReceipt{Op: opName, WinnerIndex: -1}, errors.New("cuda driver API (libcuda.so.1) unavailable for hot reload")
+	}
+	defaultArch, err := ensureCUDADeviceForHotReload()
+	if err != nil {
+		return CUDAHotReloadBatchReceipt{Op: opName, WinnerIndex: -1}, err
+	}
+
+	n := len(req.Candidates)
+	maxConc := req.MaxConcurrency
+	if maxConc <= 0 || maxConc > n {
+		maxConc = n
+	}
+
+	compiled := make([]compiledBatchCandidate, n)
+	compileStart := time.Now()
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			cand := req.Candidates[idx]
+			if strings.TrimSpace(cand.Op) != "" {
+				cSlot, _, ok := parseCUDAHotReloadArgPackSlot(cand.Op)
+				if !ok {
+					compiled[idx].err = fmt.Errorf("candidate %d op %q is not a valid argpack slot", idx, cand.Op)
+					return
+				}
+				if cSlot != slotIdx {
+					compiled[idx].err = fmt.Errorf("candidate %d op %q does not match batch op %q", idx, cand.Op, opName)
+					return
+				}
+			}
+			symbol := strings.TrimSpace(cand.Symbol)
+			if symbol == "" {
+				symbol = defaultCUDAHotReloadSymbol(opName)
+			}
+			ptx, compileMs, cErr := resolveCUDAHotReloadPTX(ctx, cand, defaultArch)
+			if cErr == nil {
+				targetArch := strings.TrimSpace(cand.Arch)
+				if targetArch == "" {
+					targetArch = defaultArch
+				}
+				cErr = verifyArgPackSlotImage(ptx, symbol, targetArch)
+			}
+			compiled[idx] = compiledBatchCandidate{
+				ptx:       ptx,
+				symbol:    symbol,
+				blockDim:  argPackBlockDimOrDefault(cand),
+				compileMs: compileMs,
+				err:       cErr,
+			}
+			if cErr == nil {
+				compiled[idx].digest = sha256Digest(ptx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	compileWallMs := float64(time.Since(compileStart).Microseconds()) / 1000.0
+
+	results := make([]CUDAHotReloadReceipt, n)
+	if !req.ContinueOnError {
+		for i := 0; i < n; i++ {
+			if compiled[i].err != nil {
+				results[i] = CUDAHotReloadReceipt{
+					Op:        opName,
+					Symbol:    compiled[i].symbol,
+					Status:    "rejected",
+					CompileMs: compiled[i].compileMs,
+					Reason:    compiled[i].err.Error(),
+				}
+				return CUDAHotReloadBatchReceipt{
+					Op:            opName,
+					WinnerIndex:   -1,
+					TotalWallMs:   float64(time.Since(totalStart).Microseconds()) / 1000.0,
+					CompileWallMs: compileWallMs,
+					Results:       results,
+				}, compiled[i].err
+			}
+		}
+	}
+
+	slotState := &cudaHRArgPackSlots[slotIdx]
+	slotState.mu.Lock()
+	defer slotState.mu.Unlock()
+
+	prev := slotState.history[len(slotState.history)-1]
+	newGen := prev.generation + 1
+
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+
+	skip := make([]bool, n)
+	for i := 0; i < n; i++ {
+		skip[i] = compiled[i].err != nil
+	}
+	benchFn := func(it int) ([]float32, float64, error) {
+		return runCUDAHotReloadArgPackBench(slotIdx, it)
+	}
+	prepop := prepopulateBatchBaselines(slotState, prev, req.Candidates, skip, req.ContinueOnError, benchFn)
+
+	winnerIdx := -1
+	bestSpeedup := 0.0
+	anyBaselineCached := false
+
+	for i := 0; i < n; i++ {
+		cand := req.Candidates[i]
+		c := compiled[i]
+		if c.err != nil {
+			results[i] = CUDAHotReloadReceipt{
+				Op:                 opName,
+				Symbol:             c.symbol,
+				Generation:         prev.generation,
+				PreviousGeneration: prev.generation,
+				Status:             "rejected",
+				CompileMs:          c.compileMs,
+				Reason:             c.err.Error(),
+			}
+			continue
+		}
+
+		parityChecked := cand.parityEnabled()
+		tol := cand.parityTolerance()
+		iters := cand.benchmarkItersOrDefault()
+		rec := CUDAHotReloadReceipt{
+			Op:                 opName,
+			Symbol:             c.symbol,
+			Generation:         prev.generation,
+			PreviousGeneration: prev.generation,
+			ArtifactDigest:     c.digest,
+			CompileMs:          c.compileMs,
+			ParityChecked:      parityChecked,
+			ParityPassed:       !parityChecked,
+		}
+
+		evalStart := time.Now()
+		baseOut, baseUs, baseCached, bErr := prepop.lookupBaseline(slotState, prev, iters, benchFn)
+		if baseCached {
+			anyBaselineCached = true
+		}
+		if bErr != nil {
+			rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+			rec.Status = "rejected"
+			rec.Reason = fmt.Sprintf("baseline execution failed: %v", bErr)
+			results[i] = rec
+			if !req.ContinueOnError {
+				_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+				return CUDAHotReloadBatchReceipt{
+					Op:               opName,
+					WinnerIndex:      -1,
+					WinnerGeneration: prev.generation,
+					BaselineCached:   anyBaselineCached,
+					TotalWallMs:      float64(time.Since(totalStart).Microseconds()) / 1000.0,
+					CompileWallMs:    compileWallMs,
+					Results:          results,
+				}, bErr
+			}
+			continue
+		}
+		rec.BaselineCached = baseCached
+		rec.BaselineUs = baseUs
+
+		if _, lErr := loadArgPackPTXIntoSlot(slotIdx, c.ptx, c.symbol, c.blockDim, cand.SharedMemBytes); lErr != nil {
+			rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+			rec.Status = "rejected"
+			rec.Reason = lErr.Error()
+			results[i] = rec
+			if !req.ContinueOnError {
+				_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+				return CUDAHotReloadBatchReceipt{
+					Op:               opName,
+					WinnerIndex:      -1,
+					WinnerGeneration: prev.generation,
+					BaselineCached:   anyBaselineCached,
+					TotalWallMs:      float64(time.Since(totalStart).Microseconds()) / 1000.0,
+					CompileWallMs:    compileWallMs,
+					Results:          results,
+				}, lErr
+			}
+			continue
+		}
+
+		candOut, candUs, rErr := runCUDAHotReloadArgPackBench(slotIdx, iters)
+		if rErr != nil {
+			rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+			rec.Status = "rejected"
+			rec.Reason = fmt.Sprintf("candidate execution failed: %v", rErr)
+			results[i] = rec
+			_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+			if !req.ContinueOnError {
+				return CUDAHotReloadBatchReceipt{
+					Op:               opName,
+					WinnerIndex:      -1,
+					WinnerGeneration: prev.generation,
+					BaselineCached:   anyBaselineCached,
+					TotalWallMs:      float64(time.Since(totalStart).Microseconds()) / 1000.0,
+					CompileWallMs:    compileWallMs,
+					Results:          results,
+				}, rErr
+			}
+			continue
+		}
+
+		rec.Launches = uint64(C.fcuda_hotreload_argpack_launches(C.int(slotIdx)))
+		rec.SwappedUs = candUs
+		if candUs > 0 {
+			rec.SpeedupX = baseUs / candUs
+		}
+		if parityChecked {
+			maxDiff, ok := compareFloatSlices(baseOut, candOut, tol)
+			rec.MaxAbsDiff = maxDiff
+			rec.ParityPassed = ok
+			if !ok {
+				rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+				rec.Status = "rejected"
+				rec.Reason = fmt.Sprintf("parity mismatch: max_abs_diff=%g exceeds tol=%g", maxDiff, tol)
+				results[i] = rec
+				_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+				if !req.ContinueOnError {
+					return CUDAHotReloadBatchReceipt{
+						Op:               opName,
+						WinnerIndex:      -1,
+						WinnerGeneration: prev.generation,
+						BaselineCached:   anyBaselineCached,
+						TotalWallMs:      float64(time.Since(totalStart).Microseconds()) / 1000.0,
+						CompileWallMs:    compileWallMs,
+						Results:          results,
+					}, errors.New(rec.Reason)
+				}
+				continue
+			}
+		}
+
+		if cand.RollbackOnRegression && rec.SpeedupX > 0 {
+			regTol := cand.regressionTolerancePct()
+			if rec.SpeedupX < 1.0-regTol/100.0 {
+				rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+				rec.Status = "rolled_back"
+				rec.Reason = fmt.Sprintf("performance regression: speedup_x=%.4f below threshold %.4f", rec.SpeedupX, 1.0-regTol/100.0)
+				results[i] = rec
+				_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+				continue
+			}
+		}
+
+		rec.EvalMs = float64(time.Since(evalStart).Microseconds()) / 1000.0
+		rec.Status = "evaluated"
+		results[i] = rec
+		if winnerIdx < 0 || rec.SpeedupX > bestSpeedup {
+			winnerIdx = i
+			bestSpeedup = rec.SpeedupX
+		}
+	}
+
+	batchReceipt := CUDAHotReloadBatchReceipt{
+		Op:               opName,
+		WinnerIndex:      winnerIdx,
+		WinnerGeneration: prev.generation,
+		BaselineCached:   anyBaselineCached,
+		CompileWallMs:    compileWallMs,
+		Results:          results,
+	}
+
+	if winnerIdx < 0 {
+		_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+		batchReceipt.TotalWallMs = float64(time.Since(totalStart).Microseconds()) / 1000.0
+		return batchReceipt, errors.New("no candidate passed parity and regression checks")
+	}
+
+	winCand := req.Candidates[winnerIdx]
+	winComp := compiled[winnerIdx]
+	winLaunches := results[winnerIdx].Launches
+	winEffSharedMem, err := loadArgPackPTXIntoSlot(slotIdx, winComp.ptx, winComp.symbol, winComp.blockDim, winCand.SharedMemBytes)
+	if err != nil {
+		_ = restoreCUDAHotReloadArgPackSlotLocked(slotIdx, prev)
+		batchReceipt.WinnerIndex = -1
+		batchReceipt.TotalWallMs = float64(time.Since(totalStart).Microseconds()) / 1000.0
+		return batchReceipt, err
+	}
+
+	slotState.history = append(slotState.history, cudaHRSlotEntry{
+		generation:     newGen,
+		ptx:            winComp.ptx,
+		symbol:         winComp.symbol,
+		blockDim:       winComp.blockDim,
+		sharedMemBytes: winEffSharedMem,
+		digest:         winComp.digest,
+		nvrtcCompileMs: winComp.compileMs,
+	})
+	results[winnerIdx].Generation = newGen
+	results[winnerIdx].Status = "applied"
+	results[winnerIdx].Launches = batchWinnerLaunches(winLaunches, uint64(C.fcuda_hotreload_argpack_launches(C.int(slotIdx))))
+	C.fcuda_hotreload_argpack_reset_launches(C.int(slotIdx))
+	batchReceipt.WinnerGeneration = newGen
+	batchReceipt.TotalWallMs = float64(time.Since(totalStart).Microseconds()) / 1000.0
+	return batchReceipt, nil
+}
+
+func runCUDAHotReloadArgPackBench(slotIdx, iters int) ([]float32, float64, error) {
+	if iters <= 0 {
+		iters = 1
+	}
+	switch slotIdx {
+	case cudaHRArgPackSlotQwen4MoEDecodeGateUp, cudaHRArgPackSlotQwen4MoEDecodeDown:
+		const nExp, topK, inter, hidden = 16, 8, 512, 2048
+		const q4kBlockBytes = 144
+		gStride := inter * (hidden / 256) * q4kBlockBytes
+		dStride := hidden * (inter / 256) * q4kBlockBytes
+		gSlab := make([]byte, nExp*gStride)
+		uSlab := make([]byte, nExp*gStride)
+		dSlab := make([]byte, nExp*dStride)
+		for i := 0; i < len(gSlab); i += q4kBlockBytes {
+			gSlab[i+1] = 0x3C
+			uSlab[i+1] = 0x3C
+			gSlab[i+4] = byte((i/q4kBlockBytes)%17 + 1)
+			uSlab[i+4] = byte((i/q4kBlockBytes)%13 + 1)
+		}
+		for i := 0; i < len(dSlab); i += q4kBlockBytes {
+			dSlab[i+1] = 0x3C
+			dSlab[i+4] = byte((i/q4kBlockBytes)%11 + 1)
+		}
+		ids := []int32{0, 1, 2, 3, 4, 5, 6, 7}
+		weights := []float32{0.20, 0.16, 0.14, 0.12, 0.11, 0.10, 0.09, 0.08}
+		x := make([]float32, hidden)
+		for i := range x {
+			x[i] = float32(((i*11)%23)-11) * 0.03
+		}
+		dG := C.fcuda_malloc(C.size_t(len(gSlab)))
+		dU := C.fcuda_malloc(C.size_t(len(uSlab)))
+		dD := C.fcuda_malloc(C.size_t(len(dSlab)))
+		dIDs := C.fcuda_malloc(C.size_t(len(ids) * 4))
+		dW := C.fcuda_malloc(C.size_t(len(weights) * 4))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dOut := C.fcuda_malloc(C.size_t(hidden * 4))
+		dMid := C.fcuda_malloc(C.size_t(topK * inter * 4))
+		dDown := C.fcuda_malloc(C.size_t(topK * hidden * 4))
+		ptrs := []unsafe.Pointer{dG, dU, dD, dIDs, dW, dX, dOut, dMid, dDown}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dG, unsafe.Pointer(&gSlab[0]), len(gSlab)},
+			{dU, unsafe.Pointer(&uSlab[0]), len(uSlab)},
+			{dD, unsafe.Pointer(&dSlab[0]), len(dSlab)},
+			{dIDs, unsafe.Pointer(&ids[0]), len(ids) * 4},
+			{dW, unsafe.Pointer(&weights[0]), len(weights) * 4},
+			{dX, unsafe.Pointer(&x[0]), len(x) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_moe_q4k_mapped_lru_step_ex_f32(
+				0, (*C.uint8_t)(dG), (*C.uint8_t)(dU), (*C.uint8_t)(dD),
+				C.size_t(gStride), C.size_t(gStride), C.size_t(dStride),
+				(*C.int)(dIDs), (*C.float)(dW), C.int(topK),
+				(*C.float)(dX), (*C.float)(dOut), (*C.float)(dMid), (*C.float)(dDown),
+				C.int(inter), C.int(hidden), 0,
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_moe_q4k_mapped_lru_step_ex_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, hidden)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dOut, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MoEAllVRAMGateUp, cudaHRArgPackSlotQwen4MoEAllVRAMDown:
+		const nExp, topK, inter, hidden = 16, 8, 512, 2048
+		const q4kBlockBytes = 144
+		gStride := inter * (hidden / 256) * q4kBlockBytes
+		dStride := hidden * (inter / 256) * q4kBlockBytes
+		gSlab := make([]byte, nExp*gStride)
+		uSlab := make([]byte, nExp*gStride)
+		dSlab := make([]byte, nExp*dStride)
+		for i := 0; i < len(gSlab); i += q4kBlockBytes {
+			gSlab[i+1] = 0x3C
+			uSlab[i+1] = 0x3C
+			gSlab[i+4] = byte((i/q4kBlockBytes)%17 + 1)
+			uSlab[i+4] = byte((i/q4kBlockBytes)%13 + 1)
+		}
+		for i := 0; i < len(dSlab); i += q4kBlockBytes {
+			dSlab[i+1] = 0x3C
+			dSlab[i+4] = byte((i/q4kBlockBytes)%11 + 1)
+		}
+		ids := []int32{0, 1, 2, 3, 4, 5, 6, 7}
+		weights := []float32{0.20, 0.16, 0.14, 0.12, 0.11, 0.10, 0.09, 0.08}
+		x := make([]float32, hidden)
+		for i := range x {
+			x[i] = float32(((i*11)%23)-11) * 0.03
+		}
+		dG := C.fcuda_malloc(C.size_t(len(gSlab)))
+		dU := C.fcuda_malloc(C.size_t(len(uSlab)))
+		dD := C.fcuda_malloc(C.size_t(len(dSlab)))
+		dIDs := C.fcuda_malloc(C.size_t(len(ids) * 4))
+		dW := C.fcuda_malloc(C.size_t(len(weights) * 4))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dOut := C.fcuda_malloc(C.size_t(hidden * 4))
+		dMid := C.fcuda_malloc(C.size_t(topK * inter * 4))
+		ptrs := []unsafe.Pointer{dG, dU, dD, dIDs, dW, dX, dOut, dMid}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dG, unsafe.Pointer(&gSlab[0]), len(gSlab)},
+			{dU, unsafe.Pointer(&uSlab[0]), len(uSlab)},
+			{dD, unsafe.Pointer(&dSlab[0]), len(dSlab)},
+			{dIDs, unsafe.Pointer(&ids[0]), len(ids) * 4},
+			{dW, unsafe.Pointer(&weights[0]), len(weights) * 4},
+			{dX, unsafe.Pointer(&x[0]), len(x) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		hGPtrs := make([]unsafe.Pointer, nExp)
+		hUPtrs := make([]unsafe.Pointer, nExp)
+		hDPtrs := make([]unsafe.Pointer, nExp)
+		for e := 0; e < nExp; e++ {
+			hGPtrs[e] = unsafe.Add(dG, e*gStride)
+			hUPtrs[e] = unsafe.Add(dU, e*gStride)
+			hDPtrs[e] = unsafe.Add(dD, e*dStride)
+		}
+		var devGPtrs, devUPtrs, devDPtrs unsafe.Pointer
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hGPtrs[0], C.int(nExp), &devGPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc gate ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devGPtrs)
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hUPtrs[0], C.int(nExp), &devUPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc up ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devUPtrs)
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hDPtrs[0], C.int(nExp), &devDPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc down ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devDPtrs)
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_moe_q4k_allvram_ptrs_step_f32(
+				(*unsafe.Pointer)(devGPtrs), (*unsafe.Pointer)(devUPtrs), (*unsafe.Pointer)(devDPtrs),
+				(*C.int)(dIDs), (*C.float)(dW), C.int(topK),
+				(*C.float)(dX), (*C.float)(dOut), (*C.float)(dMid),
+				C.int(inter), C.int(hidden), 0,
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_moe_q4k_allvram_ptrs_step_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, hidden)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dOut, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MHCInjectRMSNorm:
+		const hcCount, hidden = 4, 256
+		streams := make([]float32, hcCount*hidden)
+		downInj := make([]float32, hcCount)
+		blockOut := make([]float32, hidden)
+		normW := make([]float32, hidden)
+		for i := range streams {
+			streams[i] = float32(((i*13)%47)-23) * 0.02
+		}
+		for i := range downInj {
+			downInj[i] = 0.2 + float32(i)*0.1
+		}
+		for i := range blockOut {
+			blockOut[i] = float32(((i*7)%31)-15) * 0.03
+			normW[i] = 0.9 + float32(i%7)*0.02
+		}
+		dStreams := C.fcuda_malloc(C.size_t(len(streams) * 4))
+		dDown := C.fcuda_malloc(C.size_t(len(downInj) * 4))
+		dBlock := C.fcuda_malloc(C.size_t(len(blockOut) * 4))
+		dNormW := C.fcuda_malloc(C.size_t(len(normW) * 4))
+		dNext := C.fcuda_malloc(C.size_t(len(streams) * 4))
+		ptrs := []unsafe.Pointer{dStreams, dDown, dBlock, dNormW, dNext}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dStreams, unsafe.Pointer(&streams[0]), len(streams) * 4},
+			{dDown, unsafe.Pointer(&downInj[0]), len(downInj) * 4},
+			{dBlock, unsafe.Pointer(&blockOut[0]), len(blockOut) * 4},
+			{dNormW, unsafe.Pointer(&normW[0]), len(normW) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_mhc_inject_rmsnorm_f32(
+				(*C.float)(dStreams), (*C.float)(dDown), 0, (*C.float)(dBlock),
+				(*C.float)(dNormW), (*C.float)(dNext), nil,
+				C.int(hcCount), C.int(hidden), C.float(1e-6), 1,
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_mhc_inject_rmsnorm_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, len(streams))
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dNext, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MHCSiLUUpCollapseQ8:
+		const hcCount, hidden, hcRank = 4, 256, 32
+		downInj := make([]float32, hcRank)
+		for i := range downInj {
+			downInj[i] = float32(((i*5)%19)-9) * 0.05
+		}
+		wUp := make([]int8, hcCount*hidden*hcRank)
+		for i := range wUp {
+			wUp[i] = int8(((i * 11) % 61) - 30)
+		}
+		wScale := make([]float32, hcCount*hidden*(hcRank/32))
+		for i := range wScale {
+			wScale[i] = 0.02 + float32(i%7)*0.004
+		}
+		normed := make([]float32, hcCount*hidden)
+		for i := range normed {
+			normed[i] = float32(((i*13)%37)-18) * 0.03
+		}
+		dDown := C.fcuda_malloc(C.size_t(len(downInj) * 4))
+		dW := C.fcuda_malloc(C.size_t(len(wUp)))
+		dScale := C.fcuda_malloc(C.size_t(len(wScale) * 4))
+		dNorm := C.fcuda_malloc(C.size_t(len(normed) * 4))
+		dOut := C.fcuda_malloc(C.size_t(hidden * 4))
+		ptrs := []unsafe.Pointer{dDown, dW, dScale, dNorm, dOut}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dDown, unsafe.Pointer(&downInj[0]), len(downInj) * 4},
+			{dW, unsafe.Pointer(&wUp[0]), len(wUp)},
+			{dScale, unsafe.Pointer(&wScale[0]), len(wScale) * 4},
+			{dNorm, unsafe.Pointer(&normed[0]), len(normed) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_mhc_silu_up_collapse_q8_f32(
+				(*C.float)(dDown), dW, (*C.float)(dScale), 2,
+				(*C.float)(dNorm), (*C.float)(dOut), nil,
+				C.int(hcCount), C.int(hidden), C.int(hcRank),
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_mhc_silu_up_collapse_q8_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, hidden)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dOut, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MoESharedGateUp:
+		const outDim, inDim = 256, 256
+		const q4kBlockBytes = 144
+		wBytes := outDim * (inDim / 256) * q4kBlockBytes
+		wg := make([]byte, wBytes)
+		wu := make([]byte, wBytes)
+		for i := 0; i < wBytes; i += q4kBlockBytes {
+			wg[i+1] = 0x3C
+			wu[i+1] = 0x3C
+			wg[i+4] = byte((i/q4kBlockBytes)%19 + 1)
+			wu[i+4] = byte((i/q4kBlockBytes)%13 + 1)
+		}
+		x := make([]float32, inDim)
+		for i := range x {
+			x[i] = float32(((i*11)%43)-21) * 0.04
+		}
+		dWG := C.fcuda_malloc(C.size_t(wBytes))
+		dWU := C.fcuda_malloc(C.size_t(wBytes))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dY := C.fcuda_malloc(C.size_t(outDim * 4))
+		ptrs := []unsafe.Pointer{dWG, dWU, dX, dY}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dWG, unsafe.Pointer(&wg[0]), wBytes},
+			{dWU, unsafe.Pointer(&wu[0]), wBytes},
+			{dX, unsafe.Pointer(&x[0]), len(x) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_q4k_gate_up_swiglu_f32(
+				(*C.uint8_t)(dWG), (*C.uint8_t)(dWU), (*C.float)(dX), (*C.float)(dY),
+				C.int(outDim), C.int(inDim), 0,
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_q4k_gate_up_swiglu_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, outDim)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dY, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4Q6KLMHead:
+		const outDim, inDim, p = 16384, 2048, 1
+		const q6kBlockBytes = 210
+		blocksPerRow := inDim / 256
+		wBytes := outDim * blocksPerRow * q6kBlockBytes
+		w := make([]byte, wBytes)
+		for row := 0; row < outDim; row++ {
+			for b := 0; b < blocksPerRow; b++ {
+				off := (row*blocksPerRow + b) * q6kBlockBytes
+				w[off+208] = 0x00
+				w[off+209] = 0x3C
+				for j := 0; j < 208; j++ {
+					w[off+j] = byte((row*5 + b*3 + j) & 0x3F)
+				}
+			}
+		}
+		x := make([]float32, inDim)
+		for i := range x {
+			x[i] = float32(((i*13)%37)-18) * 0.04
+		}
+		dW := C.fcuda_malloc(C.size_t(wBytes))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dY := C.fcuda_malloc(C.size_t(outDim * 4))
+		ptrs := []unsafe.Pointer{dW, dX, dY}
+		for _, ptr := range ptrs {
+			if ptr == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, ptr := range ptrs {
+				C.fcuda_free(ptr)
+			}
+		}()
+		if rc := C.fcuda_h2d_checked(dW, unsafe.Pointer(&w[0]), C.size_t(wBytes)); rc != 0 {
+			return nil, 0, fmt.Errorf("h2d w failed: %d", int(rc))
+		}
+		if rc := C.fcuda_h2d_checked(dX, unsafe.Pointer(&x[0]), C.size_t(len(x)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("h2d x failed: %d", int(rc))
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_q6k_matmul_fast_f32((*C.uint8_t)(dW), (*C.float)(dX), (*C.float)(dY), C.int(outDim), C.int(inDim), C.int(p), 0)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_q6k_matmul_fast_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, outDim)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dY, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MoEPrefillPtrsGateUp, cudaHRArgPackSlotQwen4MoEPrefillPtrsDown:
+		const P, nExp, topK, inter, hidden = 256, 16, 8, 512, 2048
+		const q4kBlockBytes = 144
+		gStride := inter * (hidden / 256) * q4kBlockBytes
+		dStride := hidden * (inter / 256) * q4kBlockBytes
+		gSlab := make([]byte, nExp*gStride)
+		uSlab := make([]byte, nExp*gStride)
+		dSlab := make([]byte, nExp*dStride)
+		for i := 0; i < len(gSlab); i += q4kBlockBytes {
+			gSlab[i+1] = 0x3C
+			uSlab[i+1] = 0x3C
+			gSlab[i+4] = byte((i/q4kBlockBytes)%17 + 1)
+			uSlab[i+4] = byte((i/q4kBlockBytes)%13 + 1)
+		}
+		for i := 0; i < len(dSlab); i += q4kBlockBytes {
+			dSlab[i+1] = 0x3C
+			dSlab[i+4] = byte((i/q4kBlockBytes)%11 + 1)
+		}
+		logits := make([]float32, P*nExp)
+		for i := range logits {
+			logits[i] = float32(((i*7)%17)-8) * 0.1
+		}
+		x := make([]float32, P*hidden)
+		for i := range x {
+			x[i] = float32(((i*11)%23)-11) * 0.02
+		}
+		dG := C.fcuda_malloc(C.size_t(len(gSlab)))
+		dU := C.fcuda_malloc(C.size_t(len(uSlab)))
+		dD := C.fcuda_malloc(C.size_t(len(dSlab)))
+		dL := C.fcuda_malloc(C.size_t(len(logits) * 4))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dY := C.fcuda_malloc(C.size_t(P * hidden * 4))
+		ptrs := []unsafe.Pointer{dG, dU, dD, dL, dX, dY}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dG, unsafe.Pointer(&gSlab[0]), len(gSlab)},
+			{dU, unsafe.Pointer(&uSlab[0]), len(uSlab)},
+			{dD, unsafe.Pointer(&dSlab[0]), len(dSlab)},
+			{dL, unsafe.Pointer(&logits[0]), len(logits) * 4},
+			{dX, unsafe.Pointer(&x[0]), len(x) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		hGPtrs := make([]unsafe.Pointer, nExp)
+		hUPtrs := make([]unsafe.Pointer, nExp)
+		hDPtrs := make([]unsafe.Pointer, nExp)
+		for e := 0; e < nExp; e++ {
+			hGPtrs[e] = unsafe.Add(dG, e*gStride)
+			hUPtrs[e] = unsafe.Add(dU, e*gStride)
+			hDPtrs[e] = unsafe.Add(dD, e*dStride)
+		}
+		var devGPtrs, devUPtrs, devDPtrs unsafe.Pointer
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hGPtrs[0], C.int(nExp), &devGPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc gate ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devGPtrs)
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hUPtrs[0], C.int(nExp), &devUPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc up ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devUPtrs)
+		if rc := C.fcuda_qwen4moe_alloc_ptr_table(&hDPtrs[0], C.int(nExp), &devDPtrs); rc != 0 {
+			return nil, 0, fmt.Errorf("alloc down ptr table failed: %d", int(rc))
+		}
+		defer C.fcuda_qwen4moe_free_ptr_table(devDPtrs)
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_moe_q4k_ptrs_prefill_grouped_f32(
+				devGPtrs, devUPtrs, devDPtrs,
+				(*C.float)(dL), (*C.float)(dX), (*C.float)(dY),
+				C.int(P), C.int(nExp), C.int(topK), 1, C.int(inter), C.int(hidden),
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_moe_q4k_ptrs_prefill_grouped_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, P*hidden)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dY, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4PrefillQ8GEMM:
+		const outDim, inDim, p, block = 2048, 2048, 512, 32
+		codes, scales, x := makeDetQ80PrefillFixture(outDim, inDim, p, block)
+		dCodes := C.fcuda_malloc(C.size_t(len(codes)))
+		dScales := C.fcuda_malloc(C.size_t(len(scales) * 4))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dY := C.fcuda_malloc(C.size_t(p * outDim * 4))
+		ptrs := []unsafe.Pointer{dCodes, dScales, dX, dY}
+		for _, ptr := range ptrs {
+			if ptr == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, ptr := range ptrs {
+				C.fcuda_free(ptr)
+			}
+		}()
+		if rc := C.fcuda_h2d_checked(dCodes, unsafe.Pointer(&codes[0]), C.size_t(len(codes))); rc != 0 {
+			return nil, 0, fmt.Errorf("h2d codes failed: %d", int(rc))
+		}
+		if rc := C.fcuda_h2d_checked(dScales, unsafe.Pointer(&scales[0]), C.size_t(len(scales)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("h2d scales failed: %d", int(rc))
+		}
+		if rc := C.fcuda_h2d_checked(dX, unsafe.Pointer(&x[0]), C.size_t(len(x)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("h2d x failed: %d", int(rc))
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_q8_matmul_prefill_f32(
+				(*C.int8_t)(dCodes), (*C.float)(dScales), (*C.float)(dX), (*C.float)(dY),
+				C.int(outDim), C.int(inDim), C.int(p), C.int(block),
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_q8_matmul_prefill_f32 failed: %d", int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, p*outDim)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dY, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4MoEBatchDecodeGateUp, cudaHRArgPackSlotQwen4MoEBatchDecodeDown:
+		const B, nExp, topK, inter, hidden = 8, 16, 8, 512, 2048
+		const q4kBlockBytes = 144
+		gStride := inter * (hidden / 256) * q4kBlockBytes
+		dStride := hidden * (inter / 256) * q4kBlockBytes
+		gSlab := make([]byte, nExp*gStride)
+		uSlab := make([]byte, nExp*gStride)
+		dSlab := make([]byte, nExp*dStride)
+		for i := 0; i < len(gSlab); i += q4kBlockBytes {
+			gSlab[i+1] = 0x3C
+			uSlab[i+1] = 0x3C
+			gSlab[i+4] = byte((i/q4kBlockBytes)%17 + 1)
+			uSlab[i+4] = byte((i/q4kBlockBytes)%13 + 1)
+		}
+		for i := 0; i < len(dSlab); i += q4kBlockBytes {
+			dSlab[i+1] = 0x3C
+			dSlab[i+4] = byte((i/q4kBlockBytes)%11 + 1)
+		}
+		logits := make([]float32, B*nExp)
+		for i := range logits {
+			logits[i] = float32(((i*7)%17)-8) * 0.1
+		}
+		x := make([]float32, B*hidden)
+		for i := range x {
+			x[i] = float32(((i*11)%23)-11) * 0.02
+		}
+		dG := C.fcuda_malloc(C.size_t(len(gSlab)))
+		dU := C.fcuda_malloc(C.size_t(len(uSlab)))
+		dD := C.fcuda_malloc(C.size_t(len(dSlab)))
+		dL := C.fcuda_malloc(C.size_t(len(logits) * 4))
+		dX := C.fcuda_malloc(C.size_t(len(x) * 4))
+		dY := C.fcuda_malloc(C.size_t(B * hidden * 4))
+		ptrs := []unsafe.Pointer{dG, dU, dD, dL, dX, dY}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dG, unsafe.Pointer(&gSlab[0]), len(gSlab)},
+			{dU, unsafe.Pointer(&uSlab[0]), len(uSlab)},
+			{dD, unsafe.Pointer(&dSlab[0]), len(dSlab)},
+			{dL, unsafe.Pointer(&logits[0]), len(logits) * 4},
+			{dX, unsafe.Pointer(&x[0]), len(x) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_moe_q4k_slab_prefill_grouped_f32(
+				(*C.uint8_t)(dG), (*C.uint8_t)(dU), (*C.uint8_t)(dD),
+				C.size_t(gStride), C.size_t(gStride), C.size_t(dStride),
+				(*C.float)(dL), (*C.float)(dX), (*C.float)(dY),
+				C.int(B), C.int(nExp), C.int(topK), 1, C.int(inter), C.int(hidden),
+			)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_moe_q4k_slab_prefill_grouped_f32 (B=%d) failed: %d", B, int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, B*hidden)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dY, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	case cudaHRArgPackSlotQwen4QSADecodeAttend:
+		const B, nHeads, nKVHeads, headDim, rotaryDim = 1, 16, 2, 256, 64
+		const ctxLen = 16384
+		const curPosVal = ctxLen - 1
+		qRawLen := B * nHeads * headDim * 2
+		kvInLen := B * nKVHeads * headDim
+		cacheLen := ctxLen * nKVHeads * headDim
+		qRaw := make([]float32, qRawLen)
+		for i := range qRaw {
+			qRaw[i] = float32(((i*13)%29)-14) * 0.02
+		}
+		kIn := make([]float32, kvInLen)
+		vIn := make([]float32, kvInLen)
+		for i := range kIn {
+			kIn[i] = float32(((i*7)%19)-9) * 0.02
+			vIn[i] = float32(((i*11)%23)-11) * 0.02
+		}
+		qNormW := make([]float32, headDim)
+		kNormW := make([]float32, headDim)
+		for i := range qNormW {
+			qNormW[i] = 0.05
+			kNormW[i] = 0.05
+		}
+		kCache := make([]float32, cacheLen)
+		vCache := make([]float32, cacheLen)
+		for i := 0; i < cacheLen; i++ {
+			kCache[i] = float32(((i*17)%31)-15) * 0.015
+			vCache[i] = float32(((i*19)%37)-18) * 0.015
+		}
+		dQRaw := C.fcuda_malloc(C.size_t(len(qRaw) * 4))
+		dKIn := C.fcuda_malloc(C.size_t(len(kIn) * 4))
+		dVIn := C.fcuda_malloc(C.size_t(len(vIn) * 4))
+		dQNorm := C.fcuda_malloc(C.size_t(len(qNormW) * 4))
+		dKNorm := C.fcuda_malloc(C.size_t(len(kNormW) * 4))
+		dKCache := C.fcuda_malloc(C.size_t(len(kCache) * 4))
+		dVCache := C.fcuda_malloc(C.size_t(len(vCache) * 4))
+		dOut := C.fcuda_malloc(C.size_t(B * nHeads * headDim * 4))
+		ptrs := []unsafe.Pointer{dQRaw, dKIn, dVIn, dQNorm, dKNorm, dKCache, dVCache, dOut}
+		for _, p := range ptrs {
+			if p == nil {
+				for _, q := range ptrs {
+					if q != nil {
+						C.fcuda_free(q)
+					}
+				}
+				return nil, 0, errors.New("fcuda_malloc failed")
+			}
+		}
+		defer func() {
+			for _, p := range ptrs {
+				C.fcuda_free(p)
+			}
+		}()
+		for _, cp := range []struct {
+			dst unsafe.Pointer
+			src unsafe.Pointer
+			n   int
+		}{
+			{dQRaw, unsafe.Pointer(&qRaw[0]), len(qRaw) * 4},
+			{dKIn, unsafe.Pointer(&kIn[0]), len(kIn) * 4},
+			{dVIn, unsafe.Pointer(&vIn[0]), len(vIn) * 4},
+			{dQNorm, unsafe.Pointer(&qNormW[0]), len(qNormW) * 4},
+			{dKNorm, unsafe.Pointer(&kNormW[0]), len(kNormW) * 4},
+			{dKCache, unsafe.Pointer(&kCache[0]), len(kCache) * 4},
+			{dVCache, unsafe.Pointer(&vCache[0]), len(vCache) * 4},
+		} {
+			if rc := C.fcuda_h2d_checked(cp.dst, cp.src, C.size_t(cp.n)); rc != 0 {
+				return nil, 0, fmt.Errorf("h2d failed: %d", int(rc))
+			}
+		}
+		kcPtrs := []unsafe.Pointer{dKCache}
+		vcPtrs := []unsafe.Pointer{dVCache}
+		curPos := []C.int{C.int(curPosVal)}
+		posT := []C.int{C.int(curPosVal)}
+		posH := []C.int{C.int(curPosVal)}
+		posW := []C.int{C.int(curPosVal)}
+		runStep := func() error {
+			rc := C.fcuda_qwen4moe_qsa_step_batch_ptrs_f32(
+				(*C.float)(dQRaw), (*C.float)(dKIn), (*C.float)(dVIn),
+				(*C.float)(dQNorm), (*C.float)(dKNorm),
+				&kcPtrs[0], &vcPtrs[0],
+				&curPos[0], &posT[0], &posH[0], &posW[0],
+				(*C.float)(dOut), C.int(B), C.int(nHeads), C.int(nKVHeads), C.int(headDim), C.int(rotaryDim),
+				C.double(10000000.0), C.int(11), C.int(11), C.float(1e-6), 1, 1,
+			)
+			runtime.KeepAlive(kcPtrs)
+			runtime.KeepAlive(vcPtrs)
+			runtime.KeepAlive(curPos)
+			runtime.KeepAlive(posT)
+			runtime.KeepAlive(posH)
+			runtime.KeepAlive(posW)
+			if rc != 0 {
+				return fmt.Errorf("fcuda_qwen4moe_qsa_step_batch_ptrs_f32 (ctx=%d) failed: %d", ctxLen, int(rc))
+			}
+			return nil
+		}
+		if err := runStep(); err != nil {
+			return nil, 0, err
+		}
+		C.fcuda_sync()
+		out := make([]float32, B*nHeads*headDim)
+		if rc := C.fcuda_d2h_checked(unsafe.Pointer(&out[0]), dOut, C.size_t(len(out)*4)); rc != 0 {
+			return nil, 0, fmt.Errorf("d2h out failed: %d", int(rc))
+		}
+		C.fcuda_event_elapsed_ms_start()
+		for i := 0; i < iters; i++ {
+			if err := runStep(); err != nil {
+				_ = C.fcuda_event_elapsed_ms_end()
+				return nil, 0, err
+			}
+		}
+		elapsedMs := float64(C.fcuda_event_elapsed_ms_end())
+		return out, (elapsedMs * 1000.0) / float64(iters), nil
+
+	default:
+		return nil, 0, fmt.Errorf("invalid argpack hotreload slot %d", slotIdx)
+	}
+}
+
+func rollbackCUDAArgPackKernel(slotIdx int, opName string, targetGen int) (CUDAHotReloadReceipt, error) {
+	slotState := &cudaHRArgPackSlots[slotIdx]
+	slotState.mu.Lock()
+	defer slotState.mu.Unlock()
+
+	curr := slotState.history[len(slotState.history)-1]
+	if curr.generation == 0 {
+		return CUDAHotReloadReceipt{
+			Op:                 opName,
+			Symbol:             "builtin",
+			Generation:         0,
+			PreviousGeneration: 0,
+			Status:             "rolled_back",
+		}, nil
+	}
+
+	targetIdx := len(slotState.history) - 2
+	if targetGen >= 0 {
+		found := -1
+		for i, e := range slotState.history {
+			if e.generation == targetGen {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			err := fmt.Errorf("generation %d not found for op %s", targetGen, opName)
+			return CUDAHotReloadReceipt{Op: opName, Generation: curr.generation, Status: "rejected", Reason: err.Error()}, err
+		}
+		targetIdx = found
+	}
+	target := slotState.history[targetIdx]
+
+	cudaMu.Lock()
+	defer cudaMu.Unlock()
+
+	launchesBefore := uint64(C.fcuda_hotreload_argpack_launches(C.int(slotIdx)))
+	if target.generation == 0 || len(target.ptx) == 0 {
+		if rc := C.fcuda_hotreload_argpack_unload(C.int(slotIdx)); rc != 0 {
+			err := fmt.Errorf("fcuda_hotreload_argpack_unload returned %d", int(rc))
+			return CUDAHotReloadReceipt{Op: opName, Generation: curr.generation, Status: "rejected", Reason: err.Error()}, err
+		}
+		if !publishHotReloadEpochRCU(cudaHRArgPackBase+slotIdx, 0, 0) {
+			C.fcuda_graph_reset()
+		}
+		C.fcuda_qwen4moe_graph_reset()
+		atomic.AddUint64(&cudaHRGraphGeneration, 1)
+	} else {
+		if _, err := loadArgPackPTXIntoSlot(slotIdx, target.ptx, target.symbol, target.blockDim, target.sharedMemBytes); err != nil {
+			return CUDAHotReloadReceipt{Op: opName, Generation: curr.generation, Status: "rejected", Reason: err.Error()}, err
+		}
+	}
+
+	slotState.history = slotState.history[:targetIdx+1]
+	return CUDAHotReloadReceipt{
+		Op:                 opName,
+		Symbol:             target.symbol,
+		Generation:         target.generation,
+		PreviousGeneration: curr.generation,
+		Status:             "rolled_back",
+		ArtifactDigest:     target.digest,
+		Launches:           launchesBefore,
+	}, nil
 }
 
 func runCUDAHotReloadOpBench(slotIdx, iters int) ([]float32, float64, error) {

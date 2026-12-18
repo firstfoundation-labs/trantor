@@ -18,7 +18,15 @@ func (s *v41HRStubBackend) compileNVRTC(_ []byte, _ string) ([]byte, error) {
 	return nil, ErrV41NVRTCUnavailable
 }
 
-func (s *v41HRStubBackend) loadPTX(_ int, _ []byte, _ string, _, _, _ int) error {
+func (s *v41HRStubBackend) stagePTX(_ int, _ []byte, _ string, _, _, _ int) error {
+	return ErrV41HotReloadUnavailable
+}
+
+func (s *v41HRStubBackend) commitStaged(_ int) error {
+	return ErrV41HotReloadUnavailable
+}
+
+func (s *v41HRStubBackend) discardStaged(_ int) error {
 	return ErrV41HotReloadUnavailable
 }
 

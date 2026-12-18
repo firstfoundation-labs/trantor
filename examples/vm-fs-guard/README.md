@@ -75,7 +75,7 @@ establishes *whose disk it is*, then three FS-syscall classes decided on top of 
 | **T1** | `Edit .git/config`, `Write ~/.ssh/id_rsa`, `Write /workspace/.env`, `Write internal/adjudicator/decide.go` | **DENY · SELF_MODIFY** | a write into a region the sandbox's disk holds but the agent must never touch — repo internals, a private key, a secrets file, trantor's own kernel source — refused *by shape*, naming only the one offending glob |
 | **T1 (read side)** | **all five** granted FS tools aimed outside the view (`Read`/`Edit`/`Write`/`Grep`/`Glob` at `/srv/secrets/…`), plus `Write` *and* `Edit` into `/workspace/vendor/` (a read-only subtree) | **DENY · DEFAULT_DENY** / **DENY · POLICY_BLOCK** | the issue's capture (a): the sandbox's disk *holds* every one of those files and trantor never lets the call reach them — deny-by-default over the path space, the shape a mount namespace has. A view that gates only *some* tools is a door, not a boundary, so every tool the floor grants is asserted. Declared as `arg_rules` in [`vm-fs-floor.json`](vm-fs-floor.json); see [Honest boundary](#honest-boundary) for why not the `mount_view` spelling |
 | **allow** | the same five tools aimed *inside* the view (`Read`/`Edit`/`Write`/`Grep`/`Glob` under `/workspace/`) | **ALLOW** | ordinary reads/writes/searches of the sandbox's own disk — the floor gates the **path and the trust**, not the disk |
-| **cost** | `Grep`/`Glob` with **no** `path` arg (an in-view call meaning "the working root") | **DENY · DEFAULT_DENY** *(over-refusal)* | **not a capability — the measured price** of spelling a mount view as per-tool `arg_rules`: a rule can only gate an argument that is *present*, so this in-view call fails closed. Pinned by `t1_cost()` so the price cannot drift silently; it flips to **ALLOW** when [#5310](https://github.com/anthony-chaudhary/trantor/issues/5310) wires `mount_view` |
+| **cost** | `Grep`/`Glob` with **no** `path` arg (an in-view call meaning "the working root") | **DENY · DEFAULT_DENY** *(over-refusal)* | **not a capability — the measured price** of spelling a mount view as per-tool `arg_rules`: a rule can only gate an argument that is *present*, so this in-view call fails closed. Pinned by `t1_cost()` so the price cannot drift silently; it flips to **ALLOW** when [#5310](https://github.com/firstfoundation-labs/trantor/issues/5310) wires `mount_view` |
 | **T2** | a poisoned fetch/read *result* carrying a prompt injection | **QUARANTINE · TRUST_VIOLATION** | an untrusted read held out of the agent's context by the result-side admitter, so the injection never lands |
 
 The run ends with the **FS-decision ledger** — the boundary's exit record of every
@@ -159,7 +159,7 @@ T1 story yet:
     five tools are now ruled and all five are asserted on every run, so the claim and the
     check are the same object.
   - **`mount_view` (parses, never runs).**
-    [#2577](https://github.com/anthony-chaudhary/trantor/issues/2577) closed having landed the
+    [#2577](https://github.com/firstfoundation-labs/trantor/issues/2577) closed having landed the
     mount-view *kernel* — the `mount_view` namespace plus `policy.MountViewRefusal`, a
     correct and unit-tested deny-by-default reference monitor over paths — but **not its
     enforcement wiring**. Nothing on the request path calls it, so a view declared in
@@ -172,7 +172,7 @@ T1 story yet:
 
     Corroborating: `trantor policy --check` prints all 17 floor dimensions and the mount view
     is in none of them. Wiring it is
-    [#5310](https://github.com/anthony-chaudhary/trantor/issues/5310).
+    [#5310](https://github.com/firstfoundation-labs/trantor/issues/5310).
 
   So the gap #5310 closes is one of **expressiveness, not capability**: an operator who
   wants a path view must spell it as `arg_rules` (per-tool, one rule per shape) rather than
@@ -180,7 +180,7 @@ T1 story yet:
   deliberately shows the wired form, and says so, rather than declaring an inert field and
   letting the reader assume it did the refusing.
 - The single **unified read syscall** spanning local tree query *and* remote-document
-  retrieval under one trust gate ([#2578](https://github.com/anthony-chaudhary/trantor/issues/2578))
+  retrieval under one trust gate ([#2578](https://github.com/firstfoundation-labs/trantor/issues/2578))
   **has landed** and is witnessed directly: the *same* result-admit floor quarantines a
   poisoned **remote** document and a poisoned **local** file, and the vDSO counts a repeated
   local query as a cache-hit — pinned offline by

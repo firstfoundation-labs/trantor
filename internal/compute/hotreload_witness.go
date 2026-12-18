@@ -3,6 +3,7 @@ package compute
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -10,7 +11,14 @@ const (
 	WitnessEvidenceHWWitnessed = "HW-WITNESSED"
 	WitnessEvidenceSWVerified  = "SW-VERIFIED"
 	WitnessEvidenceIncomplete  = "INCOMPLETE"
+	vacuousEmptySHA256         = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
+
+func isVacuousHash(h string) bool {
+	s := strings.ToLower(strings.TrimSpace(h))
+	s = strings.TrimPrefix(s, "sha256:")
+	return s == "" || s == vacuousEmptySHA256
+}
 
 type HotReloadZeroOverheadPoint struct {
 	Passed       bool    `json:"passed"`
@@ -21,14 +29,16 @@ type HotReloadZeroOverheadPoint struct {
 }
 
 type HotReloadRealShapeParityPoint struct {
-	Passed               bool    `json:"passed"`
-	ValidReloadApplied   bool    `json:"valid_reload_applied"`
-	GenerationAfterApply int     `json:"generation_after_apply"`
-	CorruptedHTTPStatus  int     `json:"corrupted_http_status"`
-	CorruptedRejected    bool    `json:"corrupted_rejected"`
-	WeightReuploadBytes  uint64  `json:"weight_reupload_bytes"`
-	MaxAbsDiff           float64 `json:"max_abs_diff"`
-	Detail               string  `json:"detail,omitempty"`
+	Passed               bool     `json:"passed"`
+	ValidReloadApplied   bool     `json:"valid_reload_applied"`
+	GenerationAfterApply int      `json:"generation_after_apply"`
+	CorruptedHTTPStatus  int      `json:"corrupted_http_status"`
+	CorruptedRejected    bool     `json:"corrupted_rejected"`
+	WeightReuploadBytes  uint64   `json:"weight_reupload_bytes"`
+	MaxAbsDiff           float64  `json:"max_abs_diff"`
+	TokenCount           int      `json:"token_count,omitempty"`
+	MaxLogitKL           *float64 `json:"max_logit_kl,omitempty"`
+	Detail               string   `json:"detail,omitempty"`
 }
 
 type HotReloadLiveDecodeLaunchesPoint struct {
@@ -122,6 +132,9 @@ func validateHotReloadWitnessPoints(r HotReloadHWWitnessReceipt) error {
 	if strings.TrimSpace(r.ModelFamily) == "" {
 		return errors.New("witness: model_family is required")
 	}
+	if strings.TrimSpace(r.CommitRev) == "" {
+		return errors.New("witness: commit_rev is required")
+	}
 
 	p1 := r.ZeroOverheadInactive
 	if !p1.Passed {
@@ -133,8 +146,8 @@ func validateHotReloadWitnessPoints(r HotReloadHWWitnessReceipt) error {
 	if p1.BaselineTokS <= 0 {
 		return fmt.Errorf("witness point 1: baseline_tok_s=%.3f, want > 0", p1.BaselineTokS)
 	}
-	if strings.TrimSpace(p1.GreedyHash) == "" {
-		return errors.New("witness point 1: greedy_hash is required")
+	if isVacuousHash(p1.GreedyHash) {
+		return errors.New("witness point 1: greedy_hash is required and cannot be vacuous sha256(\"\")")
 	}
 
 	p2 := r.RealShapeParityAndFailClosed
@@ -149,6 +162,12 @@ func validateHotReloadWitnessPoints(r HotReloadHWWitnessReceipt) error {
 	}
 	if p2.WeightReuploadBytes != 0 {
 		return fmt.Errorf("witness point 2: weight_reupload_bytes=%d, want 0", p2.WeightReuploadBytes)
+	}
+	if p2.TokenCount < 0 || (p2.TokenCount > 0 && p2.TokenCount < 64) {
+		return fmt.Errorf("witness point 2: token_count=%d, want >= 64 when set", p2.TokenCount)
+	}
+	if p2.MaxLogitKL != nil && (math.IsNaN(*p2.MaxLogitKL) || math.IsInf(*p2.MaxLogitKL, 0) || *p2.MaxLogitKL < 0) {
+		return fmt.Errorf("witness point 2: invalid max_logit_kl=%v", *p2.MaxLogitKL)
 	}
 
 	p3 := r.LiveDecodeLaunches
@@ -189,7 +208,10 @@ func validateHotReloadWitnessPoints(r HotReloadHWWitnessReceipt) error {
 	if !p5.ByteIdenticalGreedy {
 		return errors.New("witness point 5: greedy output after rollback is not byte-identical")
 	}
-	if p5.GreedyHashAfter != "" && p5.GreedyHashAfter != p1.GreedyHash {
+	if isVacuousHash(p5.GreedyHashAfter) {
+		return errors.New("witness point 5: greedy_hash_after is required and cannot be vacuous sha256(\"\")")
+	}
+	if p5.GreedyHashAfter != p1.GreedyHash {
 		return fmt.Errorf("witness point 5: greedy_hash_after=%s != baseline %s", p5.GreedyHashAfter, p1.GreedyHash)
 	}
 

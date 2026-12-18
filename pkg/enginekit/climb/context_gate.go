@@ -21,6 +21,7 @@ const (
 	P08_SUPERSEDED_MODEL_OR_DRAFT_CLIMB   PatternID = "P08_SUPERSEDED_MODEL_OR_DRAFT_CLIMB"
 	P09_UNGROUNDED_PROXY_OR_NOISE_FLOOR   PatternID = "P09_UNGROUNDED_PROXY_OR_NOISE_FLOOR"
 	P10_UNCHECKED_PRIOR_ART_RETRY         PatternID = "P10_UNCHECKED_PRIOR_ART_RETRY"
+	P11_LOW_PRIOR_EXHAUSTION_SWEEP        PatternID = "P11_LOW_PRIOR_EXHAUSTION_SWEEP"
 )
 
 type PreflightVerdict string
@@ -68,6 +69,11 @@ type ContextSpec struct {
 	UnrequestedVariant      bool     `json:"unrequested_variant,omitempty"`
 	DemandSource            string   `json:"demand_source,omitempty"`
 	Exception               string   `json:"exception,omitempty"`
+	PriorWinProbPct         *float64 `json:"prior_win_prob_pct,omitempty"`
+	MinPriorWinProbPct      float64  `json:"min_prior_win_prob_pct,omitempty"`
+	CandidateCount          int      `json:"candidate_count,omitempty"`
+	MaxShortlist            int      `json:"max_shortlist,omitempty"`
+	PriorShortlisted        bool     `json:"prior_shortlisted,omitempty"`
 }
 
 type PatternFinding struct {
@@ -156,6 +162,13 @@ var allPatternInfos = []PatternInfo{
 		Title:   "Unchecked Prior Art or Blind Retry",
 		Rule:    "Kernel/perf climbs require prior-art check; retrying a killed lever requires a valid failure class.",
 		Action:  "Check SOTA prior art or classify the prior failure before retrying.",
+	},
+	{
+		ID:      P11_LOW_PRIOR_EXHAUSTION_SWEEP,
+		Verdict: VerdictBlock,
+		Title:   "Low-Prior Exhaustion Sweep",
+		Rule:    "Do not run exhaustion sweeps below the minimum prior win probability floor (default 1%) or evaluate >10 candidates without prior shortlisting.",
+		Action:  "Shortlist top-10 viable candidates by (prior_prob * expected_gain) / cost above the 1% prior floor, or stop when zero viable candidates exist.",
 	},
 }
 
@@ -438,6 +451,29 @@ func EvaluateContext(spec ContextSpec) PreflightReport {
 		})
 	}
 
+	minPriorPct := spec.MinPriorWinProbPct
+	if minPriorPct <= 0 {
+		minPriorPct = 1.0
+	}
+	maxShortlist := spec.MaxShortlist
+	if maxShortlist <= 0 {
+		maxShortlist = DefaultMaxShortlistCandidates
+	}
+	lowPrior := spec.PriorWinProbPct != nil && *spec.PriorWinProbPct < minPriorPct
+	unshortlistedSweep := spec.CandidateCount > maxShortlist && !spec.PriorShortlisted
+	if lowPrior || unshortlistedSweep {
+		msg := fmt.Sprintf("unshortlisted candidate sweep (%d candidates > max shortlist %d)", spec.CandidateCount, maxShortlist)
+		if lowPrior {
+			msg = fmt.Sprintf("prior win probability %.6f%% is below minimum floor %.2f%%", *spec.PriorWinProbPct, minPriorPct)
+		}
+		findings = append(findings, PatternFinding{
+			Pattern:           P11_LOW_PRIOR_EXHAUSTION_SWEEP,
+			Verdict:           VerdictBlock,
+			Message:           msg,
+			RecommendedAction: "Prune candidates below 1% prior floor and shortlist top-10 by EV/cost",
+		})
+	}
+
 	verdict := VerdictProceed
 	var activePatterns []string
 	for _, f := range findings {
@@ -545,7 +581,10 @@ func applyContextConfig(spec *ContextSpec, cfg map[string]string) {
 }
 
 func inferContextSpecFromRungs(rungs []Rung) ContextSpec {
-	var spec ContextSpec
+	spec := ContextSpec{
+		CandidateCount:   len(rungs),
+		PriorShortlisted: true,
+	}
 	for _, rung := range rungs {
 		setHardwareIfBetter(&spec.Hardware, rung.Arch)
 		applyContextConfig(&spec, rung.Config)
@@ -557,6 +596,11 @@ func inferContextSpecFromHotReload(r *enginekit.Runner, cfg HotReloadClimbConfig
 	spec := ContextSpec{
 		HotReloadAvailable: true,
 		UsingHotReload:     true,
+		CandidateCount:     len(cfg.Candidates),
+		PriorShortlisted:   !cfg.DisableShortlistCap,
+	}
+	if !cfg.DisableShortlistCap && cfg.MaxEvaluatedCandidates > 0 {
+		spec.MaxShortlist = cfg.MaxEvaluatedCandidates
 	}
 	if r != nil {
 		engSpec := r.Engine().Spec()

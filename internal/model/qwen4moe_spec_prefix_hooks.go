@@ -327,6 +327,7 @@ func (g *qwen4MoeGPUSession) verifyBatchGreedy(ids []int) ([]int, *qwen4GPUPrefi
 		}
 		return []int{tok}, nil, nil
 	}
+	g.greedyRetained = false
 	for _, id := range ids {
 		if id < 0 || id >= g.params.VocabSize {
 			return nil, nil, fmt.Errorf("qwen4moe spec: token %d out of vocab [0,%d)", id, g.params.VocabSize)
@@ -341,7 +342,7 @@ func (g *qwen4MoeGPUSession) verifyBatchGreedy(ids []int) ([]int, *qwen4GPUPrefi
 	pb := g.ensurePrefillBufs(P)
 	vocab := g.params.VocabSize
 	if pb.pBatchLogCap < P {
-		pb.pBatchLogits = g.allocZero([]int{P * vocab}, "qwen4-spec-batch-logits")
+		pb.pBatchLogits = g.allocArenaZero(g.prefillArena, []int{P * vocab}, "qwen4-spec-batch-logits")
 		pb.pBatchLogCap = P
 	}
 
@@ -363,6 +364,10 @@ func (g *qwen4MoeGPUSession) verifyBatchGreedy(ids []int) ([]int, *qwen4GPUPrefi
 	invHC := float32(1.0 / float64(g.hcCount))
 	diStride := g.hcRank + g.hcCount
 	var noQ8 compute.Tensor
+	livePolicy := LiveQwen4Policy()
+	pfOps, hasPF := g.be.(compute.Qwen4MoePrefillFastOps)
+	lruBatchOps, hasLRUBatch := g.be.(compute.Qwen4MoeMappedLRUBatchOps)
+	useBatchGPULRU := resolveQwen4BatchGPULRU(hasLRUBatch && lruBatchOps != nil, livePolicy)
 
 	for l := range g.layers {
 		gl := &g.layers[l]
@@ -471,34 +476,6 @@ func (g *qwen4MoeGPUSession) verifyBatchGreedy(ids []int) ([]int, *qwen4GPUPrefi
 		}
 		nExp := lp.MoE.NumExperts
 		topKRoute := lp.MoE.TopK
-		byExpert := make(map[int][]qwen4ExpertAssign, nExp)
-		if nExp <= 256 {
-			rtIDs := make([]int32, P*topKRoute)
-			rtW := make([]float32, P*topKRoute)
-			if err := g.ops.Qwen4MoeRouteTopKBatch(pb.pGateLogits, rtIDs, rtW, P, nExp, topKRoute, lp.MoE.NormTopKProb); err != nil {
-				return nil, nil, err
-			}
-			for t := 0; t < P; t++ {
-				base := t * topKRoute
-				for i := 0; i < topKRoute; i++ {
-					eid := int(rtIDs[base+i])
-					byExpert[eid] = append(byExpert[eid], qwen4ExpertAssign{tok: t, w: rtW[base+i]})
-				}
-			}
-		} else {
-			allLogits := g.be.Read(pb.pGateLogits)
-			for t := 0; t < P; t++ {
-				route := qwen4RouteFromLogits(allLogits[t*nExp:(t+1)*nExp], nExp, topKRoute, lp.MoE.NormTopKProb)
-				for i, eid := range route.ExpertIDs {
-					byExpert[eid] = append(byExpert[eid], qwen4ExpertAssign{tok: t, w: route.Weights[i]})
-				}
-			}
-		}
-		eids := make([]int, 0, len(byExpert))
-		for eid := range byExpert {
-			eids = append(eids, eid)
-		}
-		sort.Ints(eids)
 
 		runSharedBatch := func() error {
 			if !gl.hasShared {
@@ -518,64 +495,108 @@ func (g *qwen4MoeGPUSession) verifyBatchGreedy(ids []int) ([]int, *qwen4GPUPrefi
 
 		if g.hybrid != nil && g.hybrid.isVRAMLayer(l) {
 			sl := &g.hybrid.vramLayers[l]
-			staged := false
-			if sl.isMapped {
-				eid32 := make([]int32, len(eids))
-				for i, eid := range eids {
-					eid32[i] = int32(eid)
+			if hasPF && pfOps != nil && !sl.isMapped && sl.gatePtr != nil {
+				if err := runSharedBatch(); err != nil {
+					return nil, nil, err
 				}
-				staged = g.ops.Qwen4MoePrefillStageBegin(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride, eid32)
-			}
-			if err := runSharedBatch(); err != nil {
-				return nil, nil, err
-			}
-			if staged {
-				if err := g.ops.Qwen4MoePrefillStageWait(); err != nil {
+				if err := pfOps.Qwen4MoeMoEQ4KSlabPrefillGrouped(
+					sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					pb.pGateLogits, pb.pCollapsed, pb.pMoEOut,
+					P, nExp, topKRoute, lp.MoE.NormTopKProb, lp.MoE.MoEInter, g.hidden); err != nil {
+					return nil, nil, err
+				}
+			} else if useBatchGPULRU && sl.isMapped && sl.gatePtr != nil {
+				if err := runSharedBatch(); err != nil {
+					return nil, nil, err
+				}
+				if err := lruBatchOps.Qwen4MoeMoEQ4KMappedLRUBatch(
+					l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					pb.pGateLogits, pb.pCollapsed, pb.pMoEOut,
+					P, nExp, topKRoute, lp.MoE.NormTopKProb, lp.MoE.MoEInter, g.hidden); err != nil {
+					return nil, nil, err
+				}
+			} else {
+				sc := &pb.moeScratch
+				sc.ensure(P, nExp, topKRoute)
+				if nExp <= 256 {
+					if err := g.ops.Qwen4MoeRouteTopKBatch(pb.pGateLogits, sc.rtIDs, sc.rtW, P, nExp, topKRoute, lp.MoE.NormTopKProb); err != nil {
+						return nil, nil, err
+					}
+				} else {
+					allLogits := g.be.Read(pb.pGateLogits)
+					for t := 0; t < P; t++ {
+						route := qwen4RouteFromLogits(allLogits[t*nExp:(t+1)*nExp], nExp, topKRoute, lp.MoE.NormTopKProb)
+						for i, eid := range route.ExpertIDs {
+							sc.rtIDs[t*topKRoute+i] = int32(eid)
+							sc.rtW[t*topKRoute+i] = route.Weights[i]
+						}
+					}
+				}
+				sc.packFromRoute(P, nExp, topKRoute)
+				staged := false
+				if sl.isMapped {
+					staged = g.ops.Qwen4MoePrefillStageBegin(l, sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride, sc.hEIDs)
+				}
+				if err := runSharedBatch(); err != nil {
+					return nil, nil, err
+				}
+				if staged {
+					if err := g.ops.Qwen4MoePrefillStageWait(); err != nil {
+						return nil, nil, err
+					}
+				}
+				if err := g.ops.Qwen4MoeMoEQ4KPrefillLayer(
+					sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
+					sc.hEIDs, sc.hOffsets, sc.hRowIDs, sc.hTokM, sc.hTokW,
+					pb.pCollapsed, pb.pMoEOut, P, topKRoute, lp.MoE.MoEInter, g.hidden); err != nil {
 					return nil, nil, err
 				}
 			}
-			topK := lp.MoE.TopK
-			totalM := P * topK
-			hEIDs := make([]int32, len(eids))
-			hOffsets := make([]int32, len(eids)+1)
-			hRowIDs := make([]int32, 0, totalM)
-			hTokM := make([]int32, totalM)
-			hTokW := make([]float32, totalM)
-			tokSlot := make([]int, P)
-			for i, eid := range eids {
-				hEIDs[i] = int32(eid)
-				hOffsets[i] = int32(len(hRowIDs))
-				for _, a := range byExpert[eid] {
-					mIdx := len(hRowIDs)
-					hRowIDs = append(hRowIDs, int32(a.tok))
-					kIdx := tokSlot[a.tok]
-					tokSlot[a.tok] = kIdx + 1
-					hTokM[a.tok*topK+kIdx] = int32(mIdx)
-					hTokW[a.tok*topK+kIdx] = a.w
+		} else {
+			byExpert := make(map[int][]qwen4ExpertAssign, nExp)
+			if nExp <= 256 {
+				rtIDs := make([]int32, P*topKRoute)
+				rtW := make([]float32, P*topKRoute)
+				if err := g.ops.Qwen4MoeRouteTopKBatch(pb.pGateLogits, rtIDs, rtW, P, nExp, topKRoute, lp.MoE.NormTopKProb); err != nil {
+					return nil, nil, err
+				}
+				for t := 0; t < P; t++ {
+					base := t * topKRoute
+					for i := 0; i < topKRoute; i++ {
+						eid := int(rtIDs[base+i])
+						byExpert[eid] = append(byExpert[eid], qwen4ExpertAssign{tok: t, w: rtW[base+i]})
+					}
+				}
+			} else {
+				allLogits := g.be.Read(pb.pGateLogits)
+				for t := 0; t < P; t++ {
+					route := qwen4RouteFromLogits(allLogits[t*nExp:(t+1)*nExp], nExp, topKRoute, lp.MoE.NormTopKProb)
+					for i, eid := range route.ExpertIDs {
+						byExpert[eid] = append(byExpert[eid], qwen4ExpertAssign{tok: t, w: route.Weights[i]})
+					}
 				}
 			}
-			hOffsets[len(eids)] = int32(len(hRowIDs))
-			if err := g.ops.Qwen4MoeMoEQ4KPrefillLayer(
-				sl.gatePtr, sl.upPtr, sl.downPtr, sl.gateStride, sl.upStride, sl.downStride,
-				hEIDs, hOffsets, hRowIDs, hTokM, hTokW,
-				pb.pCollapsed, pb.pMoEOut, P, topK, lp.MoE.MoEInter, g.hidden); err != nil {
-				return nil, nil, err
+			eids := make([]int, 0, len(byExpert))
+			for eid := range byExpert {
+				eids = append(eids, eid)
 			}
-		} else if g.hybrid != nil {
-			xHost := g.be.Read(pb.pCollapsed)[:P*g.hidden]
-			if err := runSharedBatch(); err != nil {
-				return nil, nil, err
-			}
-			cpuOut := g.hybrid.runOffloadedPrefillCPU(l, eids, byExpert, xHost, P)
-			compute.UploadConstantParam(pb.pMoEOut, cpuOut, 0, nil)
-		} else {
-			if !g.pool.runLayerPrefillExpertsGPU(g.s.M, g.ops, l, eids, byExpert,
-				pb.pCollapsed, pb.pMoEOut, pb.pGatherX, pb.pExpG, pb.pExpU, pb.pExpMid, pb.pExpDown, pb.pDevRowIDs, pb.pDevWeights,
-				P, lp.MoE.MoEInter, g.hidden) {
-				return nil, nil, fmt.Errorf("qwen4moe spec: layer %d batched verify expert dispatch failed", l)
-			}
-			if err := runSharedBatch(); err != nil {
-				return nil, nil, err
+			sort.Ints(eids)
+			if g.hybrid != nil {
+				xHost := g.be.Read(pb.pCollapsed)[:P*g.hidden]
+				if err := runSharedBatch(); err != nil {
+					return nil, nil, err
+				}
+				cpuOut := g.hybrid.runOffloadedPrefillCPU(l, eids, byExpert, xHost, P)
+				compute.UploadConstantParam(pb.pMoEOut, cpuOut, 0, nil)
+			} else {
+				if !g.pool.runLayerPrefillExpertsGPU(g.s.M, g.ops, l, eids, byExpert,
+					pb.pCollapsed, pb.pMoEOut, pb.pGatherX, pb.pExpG, pb.pExpU, pb.pExpMid, pb.pExpDown, pb.pDevRowIDs, pb.pDevWeights,
+					P, lp.MoE.MoEInter, g.hidden) {
+					return nil, nil, fmt.Errorf("qwen4moe spec: layer %d batched verify expert dispatch failed", l)
+				}
+				if err := runSharedBatch(); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if gl.hasShared {

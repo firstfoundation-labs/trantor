@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -455,7 +456,21 @@ func (s *Store) GarbageCollect(id InstallationID) (GCReceipt, error) {
 	defer unlock()
 	inst, err := s.readInstallation(id)
 	if err != nil {
+		receipt.Status = "failed"
+		receipt.Reason = err.Error()
 		return receipt, err
+	}
+	if inst.Effective == "" {
+		receipt.Status = "refused"
+		receipt.Reason = "effective generation is empty"
+		return receipt, errors.New("managed harness: " + receipt.Reason)
+	}
+	for _, pin := range inst.Pins {
+		if err := validatePin(pin); err != nil {
+			receipt.Status = "refused"
+			receipt.Reason = fmt.Sprintf("corrupted pin: %v", err)
+			return receipt, errors.New("managed harness: " + receipt.Reason)
+		}
 	}
 	receipt.Retained = RetainedGenerations(inst)
 	for _, generation := range receipt.Retained {
@@ -670,14 +685,55 @@ func readJSON(path string, v any) error {
 	return json.Unmarshal(b, v)
 }
 func atomicWrite(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPath := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}
+	_ = f.Chmod(0600)
+	if _, err := f.Write(b); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	var renameErr error
+	for i := 0; i < 25; i++ {
+		renameErr = os.Rename(tmpPath, path)
+		if renameErr == nil || !errors.Is(renameErr, os.ErrPermission) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if renameErr != nil {
+		_ = os.Remove(tmpPath)
+		return renameErr
+	}
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 const (
@@ -687,9 +743,12 @@ const (
 	storeLockPollDelay   = 5 * time.Millisecond
 )
 
+var storeLockSeq atomic.Uint64
+
 type storeLockMetadata struct {
 	PID       int       `json:"pid"`
 	CreatedAt time.Time `json:"created_at"`
+	Token     string    `json:"token,omitempty"`
 }
 
 func (s *Store) lock() (func(), error) {
@@ -711,12 +770,22 @@ func (s *Store) acquireFileLock() (func(), error) {
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err == nil {
-			meta := storeLockMetadata{PID: os.Getpid(), CreatedAt: time.Now().UTC()}
+			now := time.Now().UTC()
+			token := fmt.Sprintf("%d-%d-%d", os.Getpid(), now.UnixNano(), storeLockSeq.Add(1))
+			meta := storeLockMetadata{PID: os.Getpid(), CreatedAt: now, Token: token}
 			if blob, mErr := json.Marshal(meta); mErr == nil {
 				_, _ = f.Write(blob)
 			}
+			_ = f.Sync()
 			_ = f.Close()
-			return func() { removeLockFile(lockPath) }, nil
+			return func() { removeLockFile(lockPath, token) }, nil
+		}
+		if errors.Is(err, os.ErrPermission) {
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("managed harness: acquire store lock: %w", err)
+			}
+			time.Sleep(storeLockPollDelay)
+			continue
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("managed harness: acquire store lock: %w", err)
@@ -754,9 +823,21 @@ func isStaleLockFile(lockPath string, now time.Time, staleAfter time.Duration) b
 	return now.Sub(info.ModTime()) > staleAfter
 }
 
-func removeLockFile(lockPath string) {
+func removeLockFile(lockPath, token string) {
 	for i := 0; i < 25; i++ {
-		err := os.Remove(lockPath)
+		raw, err := os.ReadFile(lockPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		var meta storeLockMetadata
+		if json.Unmarshal(raw, &meta) == nil && meta.Token != "" && meta.Token != token {
+			return
+		}
+		err = os.Remove(lockPath)
 		if err == nil || errors.Is(err, os.ErrNotExist) {
 			return
 		}

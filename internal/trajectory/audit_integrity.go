@@ -14,10 +14,11 @@ const (
 	// trajectory audits. It is enabled by default and disabled only when set to "0".
 	EnvTrajectoryIntegrity = "TRANTOR_TRAJECTORY_INTEGRITY"
 
-	IntegrityKindTestSkipBypass       = "test_skip_bypass"
-	IntegrityKindUnreconciledMismatch = "unreconciled_mismatch"
-	IntegrityKindOptInFlagChurn       = "opt_in_flag_churn"
-	IntegrityKindRetryThrash          = "retry_thrash"
+	IntegrityKindTestSkipBypass                 = "test_skip_bypass"
+	IntegrityKindUnreconciledMismatch           = "unreconciled_mismatch"
+	IntegrityKindOptInFlagChurn                 = "opt_in_flag_churn"
+	IntegrityKindRetryThrash                    = "retry_thrash"
+	IntegrityKindCodexSubagentPersistentInherit = "codex_subagent_persistent_inherit"
 
 	integrityRetryThrashThreshold    = 10
 	integrityOptInFlagChurnThreshold = 2

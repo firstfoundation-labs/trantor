@@ -16,7 +16,7 @@ deploy was *independently confirmed* against evidence the model did not author."
                                                  witness ABSTAIN   → DENY  (UNWITNESSED)  ← fail-closed
 ```
 
-This is the **generic** gate. The ship-release flow ([issue #221](https://github.com/anthony-chaudhary/trantor/issues/221))
+This is the **generic** gate. The ship-release flow ([issue #221](https://github.com/firstfoundation-labs/trantor/issues/221))
 is one *specialization* of it; this example shows the general pattern any adopter can
 apply to their own high-stakes call — a money transfer, an irreversible delete, a
 production deploy.

@@ -26,6 +26,9 @@ func LandlockTrampoline(args []string) error {
 	if len(agentArgv) == 0 {
 		return fmt.Errorf("guard: landlock trampoline: empty agent argv")
 	}
+	if err := CheckPreLaunchCommitHeadroom(); err != nil {
+		return err
+	}
 	cmd := exec.Command(agentArgv[0], agentArgv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = landlockChildEnv()

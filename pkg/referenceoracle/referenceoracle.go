@@ -2,7 +2,7 @@
 // reference engine produced on a pinned checkpoint, so a model bring-up can diff
 // trantor against it token by token and layer by layer.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/referenceoracle)
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/referenceoracle)
 // so any bring-up tooling, in this repository or outside it, reads one schema
 // instead of a per-model copy.
 //

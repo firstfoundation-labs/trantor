@@ -5,7 +5,7 @@ description: "Decision record for #5255: the 71%-duplicated instructions class i
 
 # Setup-reinjection dedupe: refuted (#5255, 2026-08-09)
 
-[#5255](https://github.com/anthony-chaudhary/trantor/issues/5255) read the
+[#5255](https://github.com/firstfoundation-labs/trantor/issues/5255) read the
 `instructions` class's 71% `dup_bytes` share as re-paid context and asked for a
 dedupe. The 2026-08-03 attribution on the issue thread refuted that reading; this
 note pins the decision in-repo so the counter is not re-mined into the same

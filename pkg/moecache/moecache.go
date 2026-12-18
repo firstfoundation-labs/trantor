@@ -2,7 +2,7 @@
 // one typed record whose metrics are either MEASURED or UNKNOWN-with-reason, and
 // NEVER a fabricated zero.
 //
-// It is a PUBLIC package (github.com/anthony-chaudhary/trantor/pkg/moecache) on
+// It is a PUBLIC package (github.com/firstfoundation-labs/trantor/pkg/moecache) on
 // purpose: the private serving repo may import trantor/pkg/* only and never
 // trantor/internal/* (Core Import Invariant), yet an expert-cache hit/recall record
 // must span BOTH repos - the public engine measures the ring, the private

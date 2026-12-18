@@ -84,20 +84,22 @@ type Message struct {
 	VisionPrompt         string             `json:"-"`
 	VisionImages         []VisionImageInput `json:"-"`
 
-	Role              string        `json:"role"`
-	Content           string        `json:"content,omitempty"`
-	ToolCalls         []ToolCall    `json:"tool_calls,omitzero"`
-	FunctionCall      *Func         `json:"function_call,omitempty"`
-	ToolCallID        string        `json:"tool_call_id,omitempty"`
-	Name              string        `json:"name,omitempty"`
-	ToolResultIsError bool          `json:"tool_result_is_error,omitempty"`
-	Witness           string        `json:"trantor_witness,omitempty"`
-	RefutesWitness    string        `json:"trantor_refutes_witness,omitempty"`
-	Thinking          string        `json:"thinking,omitempty"`
-	ThinkingSignature string        `json:"thinking_signature,omitempty"`
-	RedactedThinking  []string      `json:"redacted_thinking,omitempty"`
-	ReasoningContent  string        `json:"reasoning_content,omitempty"`
-	CacheControl      *CacheControl `json:"cache_control,omitempty"`
+	Role                  string          `json:"role"`
+	Content               string          `json:"content,omitempty"`
+	ToolCalls             []ToolCall      `json:"tool_calls,omitzero"`
+	FunctionCall          *Func           `json:"function_call,omitempty"`
+	ToolCallID            string          `json:"tool_call_id,omitempty"`
+	Name                  string          `json:"name,omitempty"`
+	ToolResultIsError     bool            `json:"tool_result_is_error,omitempty"`
+	Witness               string          `json:"trantor_witness,omitempty"`
+	RefutesWitness        string          `json:"trantor_refutes_witness,omitempty"`
+	Thinking              string          `json:"thinking,omitempty"`
+	ThinkingSignature     string          `json:"thinking_signature,omitempty"`
+	RedactedThinking      []string        `json:"redacted_thinking,omitempty"`
+	ReasoningContent      string          `json:"reasoning_content,omitempty"`
+	CacheControl          *CacheControl   `json:"cache_control,omitempty"`
+	ResponsesRawInput     json.RawMessage `json:"-"`
+	ResponsesCustomOutput bool            `json:"-"`
 }
 
 func (m *Message) UnmarshalJSON(raw []byte) error {

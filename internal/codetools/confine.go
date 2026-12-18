@@ -82,6 +82,15 @@ func (t *Toolset) resolve(arg string) (Resolved, *Refusal) {
 // second call inside the target lock detects an alias or ancestor that moved after the
 // caller first resolved it; final symlinks are refused instead of replaced or followed.
 func (t *Toolset) resolveMutation(arg string) (mutationTarget, *Refusal) {
+	root, release, r := t.acquireMutationRoot()
+	if r != nil {
+		return mutationTarget{}, r
+	}
+	defer release()
+	return t.resolveMutationRoot(root, arg)
+}
+
+func (t *Toolset) resolveMutationRoot(root *os.Root, arg string) (mutationTarget, *Refusal) {
 	res, r := t.resolve(arg)
 	if r != nil {
 		return mutationTarget{}, r
@@ -89,11 +98,17 @@ func (t *Toolset) resolveMutation(arg string) (mutationTarget, *Refusal) {
 	if protectedMutationPath(res.Rel) {
 		return mutationTarget{}, refuse(CodeProtectedPath, "mutation target is inside a protected control subtree")
 	}
-	if info, err := os.Lstat(res.Abs); err == nil {
+	if root == nil {
+		return mutationTarget{}, refuse(CodeDefaultDeny, "toolset closed")
+	}
+	if info, err := root.Lstat(res.Rel); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return mutationTarget{}, refuse(CodeSymlinkEscape, "mutation refuses a symlink target")
 		}
 	} else if !os.IsNotExist(err) {
+		if isRootEscapeErr(err) {
+			return mutationTarget{}, refuse(CodeSymlinkEscape, err.Error())
+		}
 		return mutationTarget{}, refuse(CodeIO, err.Error())
 	}
 
@@ -114,6 +129,43 @@ func (t *Toolset) resolveMutation(arg string) (mutationTarget, *Refusal) {
 		return mutationTarget{}, refuse(CodeSymlinkEscape, "canonical mutation target escapes the workspace root")
 	}
 	return mutationTarget{Resolved: Resolved{Abs: abs, Rel: res.Rel}, Key: abs}, nil
+}
+
+func (t *Toolset) acquireMutationRoot() (*os.Root, func(), *Refusal) {
+	t.lifeMu.Lock()
+	defer t.lifeMu.Unlock()
+	if t.closing || t.closed {
+		return nil, nil, refuse(CodeDefaultDeny, "toolset closed")
+	}
+	if t.fsRoot == nil {
+		root, err := os.OpenRoot(t.evalRoot)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil, refuse(CodeNotFound, err.Error())
+			}
+			return nil, nil, refuse(CodeIO, err.Error())
+		}
+		t.fsRoot = root
+	}
+	t.rootUsers++
+	root := t.fsRoot
+	return root, func() {
+		t.lifeMu.Lock()
+		t.rootUsers--
+		if t.rootUsers == 0 && t.fsRoot != nil {
+			_ = t.fsRoot.Close()
+			t.fsRoot = nil
+		}
+		t.lifeMu.Unlock()
+	}, nil
+}
+
+func isRootEscapeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "escapes from parent") || strings.Contains(msg, "outside root")
 }
 
 func protectedMutationPath(rel string) bool {

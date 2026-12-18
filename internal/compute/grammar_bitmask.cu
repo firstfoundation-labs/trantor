@@ -10,16 +10,15 @@
 // Re-expressed against trantor conventions (extern "C" fcuda_* entry, int status
 // returns, explicit stream argument); no upstream code copied.
 //
-// Not yet #included into cuda_kernels.cu: that one-line build wiring is a
-// follow-on ticket beyond this candidate's path cap. The Go oracle in
-// grammar_bitmask.go pins the observable contract (packing, tail-word guard,
+// Wired into cuda_kernels.cu via #include "grammar_bitmask.cu". The Go oracle
+// in grammar_bitmask.go pins the observable contract (packing, tail-word guard,
 // row-index addressing, -inf placement).
 //
 // Deltas from upstream:
 //   - The triton program grid (num_masks, cdiv(vocab_size, BLOCK_SIZE=8192))
-//     becomes a CUDA grid (num_rows, cdiv(words_per_row, 128)): one thread
-//     owns one packed word and its 32 tokens, mirroring upstream's one-word
-//     load per 32-token chunk.
+//     becomes a CUDA grid (cdiv(vocab_size, 256), num_rows) with 256 threads
+//     per block: one thread owns one vocab token for coalesced warp writes
+//     and unsigned bit-31 extraction.
 //   - Upstream decomposes the flat-logit mapping via MASK_STRIDE +
 //     cu_num_logits to skip adaptively-trimmed draft positions; here the
 //     caller pre-folds that decomposition into the row-index vector, so the
@@ -36,24 +35,20 @@
 #define GB_BAD_ARGS 1
 #define GB_CUDA_ERROR 4
 
-// One thread owns one packed word and its 32 consecutive tokens; the column
-// guard keeps the tail word from writing past vocab_size.
+// One thread owns one vocab token for coalesced warp writes and unsigned bit-31
+// extraction; the column guard keeps tail threads from writing past vocab_size.
 __global__ void k_grammar_bitmask_apply(float* __restrict__ logits,
                                         const int32_t* __restrict__ rows,
                                         const int32_t* __restrict__ bitmask,
                                         int vocab_size, int words_per_row) {
-  const int row = blockIdx.x;
-  const int word_idx = blockIdx.y * blockDim.x + threadIdx.x;
-  if (word_idx >= words_per_row) return;
-  const int col0 = word_idx * 32;
-  if (col0 >= vocab_size) return;
-  const int32_t word = bitmask[(size_t)row * words_per_row + word_idx];
-  float* orow = logits + (size_t)rows[row] * vocab_size;
-#pragma unroll
-  for (int i = 0; i < 32; ++i) {
-    const int col = col0 + i;
-    if (col < vocab_size && (((word >> i) & 1) == 0))
-      orow[col] = __int_as_float(0xff800000);  // -inf, exact
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= vocab_size) return;
+  const int row = blockIdx.y;
+  const uint32_t word =
+      static_cast<uint32_t>(bitmask[(size_t)row * words_per_row + (col >> 5)]);
+  if (((word >> (col & 31)) & 1u) == 0u) {
+    float* orow = logits + (size_t)rows[row] * vocab_size;
+    orow[col] = __int_as_float(0xff800000);  // -inf, exact
   }
 }
 
@@ -68,10 +63,10 @@ extern "C" int fcuda_grammar_bitmask_apply(float* logits,
   if (!logits || !rows || !bitmask || num_rows <= 0 || vocab_size <= 0)
     return GB_BAD_ARGS;
   const int words_per_row = (vocab_size + 31) / 32;
-  dim3 grid(num_rows, (words_per_row + 127) / 128);
-  cudaError_t err = k_grammar_bitmask_apply<<<grid, 128, 0, stream>>>(
+  const dim3 block(256);
+  const dim3 grid((vocab_size + 255) / 256, num_rows);
+  k_grammar_bitmask_apply<<<grid, block, 0, stream>>>(
       logits, rows, bitmask, vocab_size, words_per_row);
-  if (err != cudaSuccess) return GB_CUDA_ERROR;
   return cudaPeekAtLastError() == cudaSuccess ? GB_OK : GB_CUDA_ERROR;
 }
 

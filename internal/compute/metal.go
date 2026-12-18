@@ -90,6 +90,7 @@ func metalDeviceMemoryTotal() int64 {
 type metalBuf struct {
 	ptr      unsafe.Pointer        // id<MTLBuffer> handle (shared storage on unified memory)
 	n        int                   // bytes
+	class    MemoryClass           // allocation memory class (preserved across CloneTensor)
 	host     uintptr               // source host pointer if this came from a cached Upload (0 otherwise)
 	hostKeep HostBuffer            // CUDA ownership pattern: keep pointer-keyed upload source alive until Free
 	hostDt   Dtype                 // source host dtype for cache keying
@@ -174,7 +175,7 @@ func (c *metalBackend) dallocClass(nbytes int, class MemoryClass, site string) *
 	if p == nil {
 		panic(&DeviceAllocError{Bytes: nbytes, Site: site, Class: class})
 	}
-	return &metalBuf{ptr: unsafe.Pointer(p), n: nbytes}
+	return &metalBuf{ptr: unsafe.Pointer(p), n: nbytes, class: class}
 }
 
 func (c *metalBackend) dallocKV(nbytes int, site string) *metalBuf {
@@ -346,6 +347,47 @@ func (c *metalBackend) Read(t Tensor) []float32 {
 	return c.readFloatsUnlocked(t)
 }
 
+// CloneTensor makes an independently owned device-to-device copy via Metal's
+// blit command encoder. The blit command buffer is submitted on the shared
+// Metal queue and waited to completion before returning, so freeing the source
+// or mutating either tensor never affects the other.
+func (c *metalBackend) CloneTensor(t Tensor) (Tensor, error) {
+	metalMu.Lock()
+	defer metalMu.Unlock()
+	b, ok := t.buf.(*metalBuf)
+	var src metalCloneSource
+	if ok && b != nil {
+		src = metalCloneSource{
+			ptr:   b.ptr,
+			bytes: b.n,
+			class: b.class,
+			isQ2:  b.q2w != nil,
+		}
+	}
+	return cloneMetalTensorCore(c, t, src, ok && b != nil, metalCloneOps{
+		alloc: func(bytes int, class MemoryClass, site string) (unsafe.Pointer, error) {
+			p := C.fmetal_malloc(C.size_t(bytes))
+			if p == nil {
+				return nil, &DeviceAllocError{Bytes: bytes, Site: site, Class: class}
+			}
+			return unsafe.Pointer(p), nil
+		},
+		copyD2D: func(dst, src unsafe.Pointer, bytes int) error {
+			if C.fmetal_d2d(dst, src, C.size_t(bytes)) == 0 {
+				return &MetalCommandError{Op: "CloneTensor", Site: "blit-d2d"}
+			}
+			return nil
+		},
+		free: func(ptr unsafe.Pointer) {
+			C.fmetal_free(ptr)
+		},
+	}, func(ptr unsafe.Pointer, bytes int, class MemoryClass) Buffer {
+		return &metalBuf{ptr: ptr, n: bytes, class: class}
+	})
+}
+
+var _ TensorCloner = (*metalBackend)(nil)
+
 // Free releases the tensor's device buffer, evicting it from the upload cache so a
 // later re-upload of the same host buffer re-stages it. A no-op for a host tensor.
 func (c *metalBackend) Free(t Tensor) {
@@ -429,6 +471,19 @@ func (o *metalCommandOwner) encodeAdd(dst, src unsafe.Pointer, n int) error {
 	}
 	if C.fmetal_command_encode_add_f32(o.ptr, dst, src, C.int(n)) == 0 {
 		return errors.New("compute: Metal add encode failed")
+	}
+	return o.lifecycle.encode()
+}
+
+func (o *metalCommandOwner) encodeCopyBuffer(dst unsafe.Pointer, dstOff int, src unsafe.Pointer, srcOff int, bytes int) error {
+	if o == nil || o.ptr == nil || o.lifecycle.state != metalOwnerOpen {
+		return errMetalOwnerTerminal
+	}
+	if dstOff < 0 || srcOff < 0 || bytes <= 0 {
+		return errors.New("compute: Metal copy buffer invalid range")
+	}
+	if C.fmetal_command_encode_copy_buffer(o.ptr, dst, C.size_t(dstOff), src, C.size_t(srcOff), C.size_t(bytes)) == 0 {
+		return errors.New("compute: Metal copy buffer encode failed")
 	}
 	return o.lifecycle.encode()
 }

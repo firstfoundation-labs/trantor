@@ -24,6 +24,7 @@ type Descriptor struct {
 	Quantization, Storage, Tokenizer, Tools, Multimodal, Backends, Kernels, Envelopes, Oracles, Readiness, Migration []string
 	NativeEngine                                                                                                     string
 	Forbidden                                                                                                        [][]string
+	StateContracts                                                                                                   []StateContract `json:"state_contracts,omitempty"`
 }
 type Candidate struct {
 	Descriptor                                                                                   Descriptor
@@ -51,6 +52,13 @@ func Digest(d Descriptor) (string, error) {
 	d.Aliases = sorted(d.Aliases)
 	d.Topology = sorted(d.Topology)
 	d.Quantization = sorted(d.Quantization)
+	if len(d.StateContracts) > 0 {
+		norm, err := NormalizeStateContracts(d.StateContracts)
+		if err != nil {
+			return "", err
+		}
+		d.StateContracts = norm
+	}
 	b, e := json.Marshal(d)
 	if e != nil {
 		return "", e
@@ -82,6 +90,11 @@ func Validate(d Descriptor) error {
 		}
 		if all {
 			return ErrMismatch
+		}
+	}
+	if len(d.StateContracts) > 0 {
+		if _, err := NormalizeStateContracts(d.StateContracts); err != nil {
+			return err
 		}
 	}
 	return nil

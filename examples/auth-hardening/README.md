@@ -21,7 +21,7 @@ flowchart TD
 It is the deployment-surface companion to
 [`../../GETTING-STARTED.md`](../../GETTING-STARTED.md) §3 ("Auth" + "Harden it for
 real use"), which describes the flag; this directory *runs* it. (The doc reference
-shipped in [#138](https://github.com/anthony-chaudhary/trantor/issues/138).)
+shipped in [#138](https://github.com/firstfoundation-labs/trantor/issues/138).)
 
 ## Run it
 
@@ -91,9 +91,9 @@ secret good enough to query the gateway is required to reconfigure or observe it
 
 | Route | Method | What it does |
 |---|---|---|
-| `/v1/trantor/policy/reload` | `POST` | hot-reload the capability floor ([#229](https://github.com/anthony-chaudhary/trantor/issues/229)) |
-| `/v1/trantor/trace/reset`   | `POST` | reset a trace's IFC taint high-water mark ([#230](https://github.com/anthony-chaudhary/trantor/issues/230)) |
-| `/metrics`              | `GET`  | Prometheus scrape ([#237](https://github.com/anthony-chaudhary/trantor/issues/237)) |
+| `/v1/trantor/policy/reload` | `POST` | hot-reload the capability floor ([#229](https://github.com/firstfoundation-labs/trantor/issues/229)) |
+| `/v1/trantor/trace/reset`   | `POST` | reset a trace's IFC taint high-water mark ([#230](https://github.com/firstfoundation-labs/trantor/issues/230)) |
+| `/metrics`              | `GET`  | Prometheus scrape ([#237](https://github.com/firstfoundation-labs/trantor/issues/237)) |
 | `/debug/vars`           | `GET`  | expvar-style diagnostics |
 
 Witnesses 5–6 demonstrate this on `/metrics`: no token → `401`, correct token →
@@ -119,5 +119,5 @@ Witnesses 5–6 demonstrate this on `/metrics`: no token → `401`, correct toke
 
 - **The flag, in context:** [`../../GETTING-STARTED.md`](../../GETTING-STARTED.md) §3 — "Auth" + "Harden it for real use"
 - **Full serve/env reference:** [`../../docs/serve-config.md`](../../docs/serve-config.md)
-- **The closed doc reference that shipped first:** [#138](https://github.com/anthony-chaudhary/trantor/issues/138)
-- **Operator routes that inherit this gate:** [#229](https://github.com/anthony-chaudhary/trantor/issues/229) (reload) · [#230](https://github.com/anthony-chaudhary/trantor/issues/230) (trace reset) · [#237](https://github.com/anthony-chaudhary/trantor/issues/237) (observability)
+- **The closed doc reference that shipped first:** [#138](https://github.com/firstfoundation-labs/trantor/issues/138)
+- **Operator routes that inherit this gate:** [#229](https://github.com/firstfoundation-labs/trantor/issues/229) (reload) · [#230](https://github.com/firstfoundation-labs/trantor/issues/230) (trace reset) · [#237](https://github.com/firstfoundation-labs/trantor/issues/237) (observability)

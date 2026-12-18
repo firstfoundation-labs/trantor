@@ -132,6 +132,7 @@ type AttributionSourceCoverage struct {
 	RootPresent          bool                         `json:"root_present"`
 	FilesDiscovered      int                          `json:"files_discovered"`
 	FilesScanned         int                          `json:"files_scanned"`
+	FilesVanished        int                          `json:"files_vanished,omitempty"`
 	FixtureFilesExcluded int                          `json:"fixture_files_excluded"`
 	Records              int                          `json:"records"`
 	SubtypesObserved     int                          `json:"subtypes_observed"`
@@ -276,13 +277,14 @@ func runBoundedAttributionAudit(sources []AuditSource, budget AttributionBudget,
 			return result, evidence, fmt.Errorf("unsupported source")
 		}
 
-		files, present, err := attributionAuditFiles(source, budget.duration(), now, budget.MaxWalkEntriesPerSource)
+		files, present, vanished, err := attributionAuditFiles(source, budget.duration(), now, budget.MaxWalkEntriesPerSource)
 		if err != nil {
 			result.Denominators = append(result.Denominators, denominator)
 			return result, evidence, err
 		}
 		denominator.RootPresent = present
 		denominator.FilesDiscovered = len(files)
+		denominator.FilesVanished = vanished
 		var sourceBytes int64
 		for index, candidate := range files {
 			if index >= budget.MaxFilesPerSource || candidate.size > budget.MaxBytesPerFile || candidate.size > budget.MaxBytesPerSource-sourceBytes {
@@ -294,6 +296,10 @@ func runBoundedAttributionAudit(sources []AuditSource, budget AttributionBudget,
 			readLimit := min(budget.MaxBytesPerFile, remaining)
 			contents, readErr := readAttributionCandidate(candidate, readLimit)
 			if readErr != nil {
+				if errors.Is(readErr, fs.ErrNotExist) {
+					denominator.FilesVanished++
+					continue
+				}
 				result.Denominators = append(result.Denominators, denominator)
 				return result, evidence, readErr
 			}
@@ -368,21 +374,26 @@ func runBoundedAttributionAudit(sources []AuditSource, budget AttributionBudget,
 	return result, evidence, nil
 }
 
-func attributionAuditFiles(source AuditSource, window time.Duration, now time.Time, maxWalkEntries int) ([]attributionAuditFile, bool, error) {
+func attributionAuditFiles(source AuditSource, window time.Duration, now time.Time, maxWalkEntries int) ([]attributionAuditFile, bool, int, error) {
 	info, err := os.Stat(source.Root)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, false, nil
+			return nil, false, 0, nil
 		}
-		return nil, false, fmt.Errorf("stat source root: %w", err)
+		return nil, false, 0, fmt.Errorf("stat source root: %w", err)
 	}
 	if !info.IsDir() {
-		return nil, false, errors.New("source root is not a directory")
+		return nil, false, 0, errors.New("source root is not a directory")
 	}
 	var files []attributionAuditFile
 	visited := 0
+	vanished := 0
 	err = filepath.WalkDir(source.Root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				vanished++
+				return nil
+			}
 			return walkErr
 		}
 		visited++
@@ -394,6 +405,10 @@ func attributionAuditFiles(source AuditSource, window time.Duration, now time.Ti
 		}
 		stat, statErr := entry.Info()
 		if statErr != nil {
+			if errors.Is(statErr, fs.ErrNotExist) {
+				vanished++
+				return nil
+			}
 			return statErr
 		}
 		if stat.ModTime().Before(now.Add(-window)) {
@@ -407,7 +422,7 @@ func attributionAuditFiles(source AuditSource, window time.Duration, now time.Ti
 		return nil
 	})
 	if err != nil {
-		return nil, true, fmt.Errorf("discover source transcripts: %w", err)
+		return nil, true, vanished, fmt.Errorf("discover source transcripts: %w", err)
 	}
 	sort.Slice(files, func(i, j int) bool {
 		if !files[i].modTime.Equal(files[j].modTime) {
@@ -415,7 +430,7 @@ func attributionAuditFiles(source AuditSource, window time.Duration, now time.Ti
 		}
 		return files[i].rel < files[j].rel
 	})
-	return files, true, nil
+	return files, true, vanished, nil
 }
 
 func readAttributionCandidate(candidate attributionAuditFile, limit int64) ([]byte, error) {
@@ -569,7 +584,7 @@ func parseAttributionAuditBytes(source string, contents []byte, transcriptName, 
 	state.row.ToolDistribution = toolDistributionRows(state.distribution.tools)
 	state.row.ToolResults = state.distribution.toolResultRows()
 	state.row.StorageDistribution = storageDistributionRows(state.distribution.storage)
-	if source == AuditSourceCodex && state.codexRawTotal != nil {
+	if source == AuditSourceCodex && state.hasCodexUsage() {
 		state.row.UsageRecords++
 		denominator.UsageRecordsApplied++
 	}
@@ -595,6 +610,7 @@ func foldAttributionReceipt(receipt AttributionReceipt, result AuditResult, evid
 			Source: denominator.Source, Root: denominator.Root, RootPresent: denominator.RootPresent,
 			RootFingerprint: evidence.rootFingerprints[denominator.Source],
 			FilesDiscovered: denominator.FilesDiscovered, FilesScanned: denominator.FilesScanned,
+			FilesVanished:        denominator.FilesVanished,
 			FixtureFilesExcluded: denominator.FixtureFilesExcluded, Records: denominator.Records,
 			RecordTypes: []AttributionSubtypeCoverage{},
 		}

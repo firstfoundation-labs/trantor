@@ -5,7 +5,7 @@ description: "Counterfactual replay of the shipped cross-turn fold over all 3,28
 
 # Repeated tool-result dedup: the replayed bound (2026-08-07)
 
-This is the **measurable half** of [#5254](https://github.com/anthony-chaudhary/trantor/issues/5254)
+This is the **measurable half** of [#5254](https://github.com/firstfoundation-labs/trantor/issues/5254)
 item 3. It is not the DoD's own witness, and it does not claim to be — see
 "What this does NOT establish" at the bottom, which restates the unmeetable dimensions as
 `n/a` with reasons rather than inflating them.

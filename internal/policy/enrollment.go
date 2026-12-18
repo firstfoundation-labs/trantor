@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"firstfoundation.si/trantor/internal/abi"
+	"firstfoundation.si/trantor/internal/pathutil"
 )
 
 // OrgEnrollmentSchema tags the persisted enrollment record. A record carrying
@@ -180,24 +181,24 @@ func enrollmentSum(e OrgEnrollment) string {
 // to something explicit rather than an empty path a caller might treat as "off".
 // OrgAuditBufferPath stores privacy-screened receipts beside the enrollment anchor.
 func OrgAuditBufferPath() string {
-	return orgStatePath("TRANTOR_ORG_AUDIT_BUFFER_PATH", "org-audit-buffer.jsonl")
+	return orgStatePath("TRANTOR_ORG_AUDIT_BUFFER_PATH", "TRANTOR_ORG_AUDIT_BUFFER_PATH", "org-audit-buffer.jsonl")
 }
 
 func OrgEnrollmentPath() string {
-	return orgStatePath(OrgEnrollmentPathEnv, "org-enrollment.json")
+	return orgStatePath("TRANTOR_ORG_ENROLLMENT_PATH", OrgEnrollmentPathEnv, "org-enrollment.json")
 }
 
-func orgStatePath(env, filename string) string {
-	if value := strings.TrimSpace(os.Getenv(env)); value != "" {
+func orgStatePath(primaryEnv, legacyEnv, filename string) string {
+	if value := pathutil.DualEnv(os.Getenv, primaryEnv, legacyEnv); value != "" {
 		return value
 	}
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "trantor", filename)
+	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return pathutil.DualUserConfigPath(filename)
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".trantor", filename)
+	if p := pathutil.DualHomeDotPath(filename); p != "" {
+		return p
 	}
-	return filepath.Join(".trantor", filename)
+	return pathutil.DualWorkspaceDotPath("", filename)
 }
 
 // LoadOrgEnrollment reads the enrollment store.
